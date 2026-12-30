@@ -229,3 +229,7 @@ PEERMUX_TEST_HOST=user@host [PEERMUX_TEST_HOST2=user@inner] cargo test -- --igno
 `real_agent` and `real_restore` need peermux installed on that host.
 `PEERMUX_TEST_SSH` names an ssh command to use instead of `ssh` (for example
 a wrapper passing `-F` for a throwaway container).
+
+## Licence
+
+MIT; see `LICENSE`.
