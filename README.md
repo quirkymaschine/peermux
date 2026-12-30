@@ -9,6 +9,7 @@ so the prefix is pressed once whatever the depth. There is no nesting.
 peermux                      # attach (starts the server if needed)
 peermux open db              # open a host as a tab
 peermux open 'bastion>db'    # a host behind a bastion (any number of hops)
+peermux alias add work 'bastion>db'   # save a route; then: peermux open +work
 peermux install db           # optional: let db hold its panes across disconnects
 peermux new -s work          # another session in the same server
 peermux attach -t work
@@ -32,6 +33,7 @@ The defaults are tmux's. Prefix `C-b`, then:
 | `Space`, `M-1`…`M-5` | next layout; even-horizontal, even-vertical, main-horizontal, main-vertical, tiled |
 | `{` `}` `!` | swap panes, break pane into a window |
 | `[`, `PgUp` | copy mode (below) |
+| `A` | save the focused pane's route as an alias (below) |
 | `,` `$` | rename window, rename session |
 | `w`, `s` | choose a session or window from a list |
 | `(` `)` | previous, next session |
@@ -115,6 +117,28 @@ prompts all work as usual; password and host-key prompts appear in the pane.
 Peermux passes its options on ssh's command line and never writes to your ssh
 configuration. Each route gets one shared connection (in peermux's runtime
 directory), so further panes on a host open at once.
+
+### Saved aliases
+
+A route can be saved under a name and used again as `+name`: alone, or as
+part of a chain (`+work>db` is `db` behind whatever `+work` leads to). The
+mark keeps an alias apart from a host of the same name.
+
+- Prefix `A` in a pane on another host saves that pane's route, bastions
+  included. It offers a name of four words (`amber-otter-maple-drift`);
+  press Enter to keep it or type your own first. Names are letters, digits
+  and dashes.
+- `save-alias [-f] [name]`, `rename-alias <old> <new>` and
+  `delete-alias <name>` at the command prompt; `-f` replaces an alias that
+  already exists.
+- `peermux alias` lists them; `peermux alias add [-f] <name> <route>`,
+  `peermux alias mv <old> <new>`, `peermux alias rm <name>`.
+- The welcome screen lists them with their routes.
+
+They are kept in `aliases.toml` beside peermux's configuration, one
+`name = "bastion>host"` a line. Aliases belong to this machine: a request
+for a tab that arrives as an escape sequence (below) cannot name one, so
+`peermux open +name` works in a local pane and not on another host.
 
 ## No nesting
 

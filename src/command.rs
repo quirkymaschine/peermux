@@ -80,6 +80,14 @@ pub enum Command {
     ChooseTree,
     SendPrefix,
     DisplayMessage(String),
+    /// Save the focused pane's route under a name. Without one the client
+    /// asks, offering a generated name.
+    SaveAlias {
+        name: Option<String>,
+        force: bool,
+    },
+    DeleteAlias(String),
+    RenameAlias(String, String),
 }
 
 /// Split a command line into words; single and double quotes group, backslash
@@ -273,6 +281,21 @@ pub fn parse(words: &[String]) -> Result<Command> {
         }
         "list-keys" | "lsk" => none(Command::ListKeys),
         "send-prefix" => none(Command::SendPrefix),
+        "save-alias" => match args.as_slice() {
+            [] => Ok(Command::SaveAlias { name: None, force: false }),
+            ["-f"] => Ok(Command::SaveAlias { name: None, force: true }),
+            ["-f", n] | [n, "-f"] => Ok(Command::SaveAlias { name: Some(n.to_string()), force: true }),
+            [n] if !n.starts_with('-') => Ok(Command::SaveAlias { name: Some(n.to_string()), force: false }),
+            _ => fail!("command.usage.save_alias"),
+        },
+        "delete-alias" => match args.as_slice() {
+            [n] => Ok(Command::DeleteAlias(n.to_string())),
+            _ => fail!("command.usage.delete_alias"),
+        },
+        "rename-alias" => match args.as_slice() {
+            [old, new] => Ok(Command::RenameAlias(old.to_string(), new.to_string())),
+            _ => fail!("command.usage.rename_alias"),
+        },
         "display-message" | "display" => Ok(Command::DisplayMessage(args.join(" "))),
         other => fail!("command.unknown", command = other),
     }
@@ -292,6 +315,13 @@ mod tests {
     fn commands() {
         assert_eq!(parse_str("split-window -h").unwrap(), Command::SplitWindow { horizontal: true, target: None, relative: false });
         assert_eq!(parse_str("new-window -r 'a>b'").unwrap(), Command::NewWindow { target: Some("a>b".into()), relative: true });
+        assert_eq!(parse_str("save-alias").unwrap(), Command::SaveAlias { name: None, force: false });
+        assert_eq!(parse_str("save-alias -f '+work'").unwrap(), Command::SaveAlias { name: Some("+work".into()), force: true });
+        assert_eq!(parse_str("save-alias a-b").unwrap(), Command::SaveAlias { name: Some("a-b".into()), force: false });
+        assert!(parse_str("save-alias a b").is_err() && parse_str("save-alias -x").is_err());
+        assert_eq!(parse_str("delete-alias work").unwrap(), Command::DeleteAlias("work".into()));
+        assert_eq!(parse_str("rename-alias a b").unwrap(), Command::RenameAlias("a".into(), "b".into()));
+        assert!(parse_str("delete-alias").is_err() && parse_str("rename-alias a").is_err());
         assert_eq!(parse_str("select-pane -t :.+").unwrap(), Command::SelectPane(PaneSel::Next));
         assert_eq!(parse_str("select-window -t 3").unwrap(), Command::SelectWindow(3));
         assert_eq!(parse_str("resize-pane -L 5").unwrap(), Command::ResizePane(Dir::Left, 5));

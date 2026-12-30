@@ -104,7 +104,9 @@ fn terminal_answers(got: &[u8]) -> (bool, bool, bool) {
 /// `peermux open <target>`: from inside a pane, ask the peermux that owns the
 /// pane; otherwise open it in the local server and attach.
 pub async fn open(name: &str, target: &str, absolute: bool) -> Result<()> {
-    let route = Route::parse(target)?;
+    // A target with an alias in it is for the peermux that owns the
+    // aliases to work out: here it may be another machine's.
+    let label = if target.contains(crate::alias::MARK) { target.trim().to_string() } else { Route::parse(target)?.label() };
     if let Some(sock) = std::env::var_os("PEERMUX") {
         let from_pane = std::env::var("PEERMUX_PANE").ok().and_then(|p| p.parse().ok());
         let mut s = connect(Path::new(&sock), None).await?;
@@ -113,10 +115,15 @@ pub async fn open(name: &str, target: &str, absolute: bool) -> Result<()> {
     }
     let info = probe_terminal();
     if info.peermux {
+        // Asked through the terminal, an alias is refused: the request
+        // could have come from any host.
+        if target.contains(crate::alias::MARK) {
+            fail!("alias.not_by_request");
+        }
         let mode = if absolute { "abs" } else { "rel" };
         print!("\x1b]{};open;{};{}\x07", crate::term::OSC, mode, target);
         std::io::stdout().flush()?;
-        println!("{}", msg!("client.asked_open", target = route.label()));
+        println!("{}", msg!("client.asked_open", target = label));
         return Ok(());
     }
     let path = socket_path(name)?;
@@ -334,6 +341,7 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
     ui.screen_cols = Some(own_cols);
     if welcome && cfg.welcome {
         ui.hosts = crate::config::ssh_hosts();
+        ui.aliases = crate::alias::listed();
         ui.welcome();
     }
     let mut scanner = Scanner::default();
@@ -856,7 +864,7 @@ mod tests {
         draw(&ui, area, &mut buf);
         assert_eq!(buf[(6, 0)].fg, Color::Indexed(1));
         let last = (0..60).map(|x| buf[(x, 15)].symbol().to_string()).collect::<String>();
-        assert!(last.starts_with(" C-b  c new tab  S ssh host  F ssh from here  % \" split"), "{last}");
+        assert!(last.starts_with(" C-b  c new tab  S ssh host  F ssh from here  A save alias"), "{last}");
         // Smaller than the view: must not panic.
         let area = Rect::new(0, 0, 3, 2);
         draw(&ui, area, &mut Buffer::empty(area));

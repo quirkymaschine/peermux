@@ -1,6 +1,7 @@
 #[macro_use]
 mod i18n;
 mod agent;
+mod alias;
 mod client;
 mod command;
 mod config;
@@ -15,6 +16,7 @@ mod ssh;
 mod term;
 mod ui;
 mod util;
+mod words;
 
 use clap::{Parser, Subcommand};
 use proto::SessionReq;
@@ -58,6 +60,12 @@ enum Cmd {
         #[arg(long)]
         absolute: bool,
     },
+    /// Saved names for routes: `+name` then stands for the route. Without
+    /// a subcommand, lists them.
+    Alias {
+        #[command(subcommand)]
+        cmd: Option<AliasCmd>,
+    },
     /// Stop the server and everything in it.
     KillServer,
     /// Copy peermux to a host so its panes survive disconnects.
@@ -82,6 +90,24 @@ enum Cmd {
     },
 }
 
+#[derive(Subcommand)]
+enum AliasCmd {
+    /// List the aliases.
+    Ls,
+    /// Save ROUTE (`host`, `bastion>host`, or with aliases in it) as ALIAS.
+    Add {
+        /// Replace an alias of that name.
+        #[arg(short = 'f')]
+        force: bool,
+        alias: String,
+        route: String,
+    },
+    /// Delete an alias.
+    Rm { alias: String },
+    /// Rename an alias.
+    Mv { old: String, new: String },
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -90,6 +116,12 @@ async fn main() {
         Cmd::New { session } => client::attach(&cli.name, cli.nest, SessionReq::New(session)).await,
         Cmd::Ls => client::list(&cli.name).await,
         Cmd::Open { target, absolute } => client::open(&cli.name, &target, absolute).await,
+        Cmd::Alias { cmd } => alias::cli(match cmd {
+            None | Some(AliasCmd::Ls) => alias::Cli::List,
+            Some(AliasCmd::Add { force, alias, route }) => alias::Cli::Add { name: alias, route, force },
+            Some(AliasCmd::Rm { alias }) => alias::Cli::Remove { name: alias },
+            Some(AliasCmd::Mv { old, new }) => alias::Cli::Rename { old, new },
+        }),
         Cmd::KillServer => client::kill_server(&cli.name).await,
         Cmd::Install { target, binary } => install::install(&target, binary).await,
         Cmd::Server => server::run(&cli.name).await,

@@ -559,6 +559,138 @@ fn welcome_screen_and_hints_bar() {
 }
 
 #[test]
+fn saved_aliases() {
+    let env = Env::new("");
+    let file = || std::fs::read_to_string(env.dir.join("aliases.toml")).unwrap_or_default();
+    // The file is kept in the order of the names.
+    let sorted = |text: &str| {
+        let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+        lines.sort();
+        lines
+    };
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.send(&format!("{PREFIX}Salpha\r"));
+    c.wait_for("alpha password:");
+    c.send("secret\r");
+    c.wait_for("alpha ● ssh");
+    c.send(&format!("{PREFIX}Fdb\r"));
+    c.wait_for("db password:");
+    c.send("secret\r");
+    c.wait_for("alpha›db ● ssh");
+
+    // Saving offers a name of four words; Enter keeps it.
+    c.send(&format!("{PREFIX}A"));
+    c.wait_for("(alias) ");
+    let status = c.status();
+    let name = status.split("(alias) ").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    assert!(name.split('-').count() == 4 && name.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-'), "{status}");
+    c.send("\r");
+    c.wait_for(&format!("saved +{name} = alpha›db"));
+    assert_eq!(file(), format!("{name} = \"alpha>db\"\n"));
+    let mode = std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(env.dir.join("aliases.toml")).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o600);
+
+    // Or the name is changed before it is saved.
+    c.send(&format!("{PREFIX}A"));
+    c.wait_for("(alias) ");
+    c.send("\x15work\r");
+    c.wait_for("saved +work = alpha›db");
+
+    // A name that is taken is not replaced without -f; a single host is
+    // saved the same way; a local pane has nothing to save.
+    c.send(&format!("{PREFIX}1"));
+    c.wait_for("▸1 alpha ");
+    c.send(&format!("{PREFIX}:save-alias work\r"));
+    c.wait_for("+work is already alpha›db; -f replaces it");
+    c.send(&format!("{PREFIX}:save-alias +solo\r"));
+    c.wait_for("saved +solo = alpha");
+    c.send(&format!("{PREFIX}0"));
+    c.wait_for("▸0 sh ");
+    c.send(&format!("{PREFIX}:save-alias here\r"));
+    c.wait_for("there is no route to save");
+    assert!(file().contains("solo = \"alpha\"\n") && file().contains("work = \"alpha>db\"\n") && !file().contains("here"), "{}", file());
+
+    // An alias opens what it was saved for, alone or as part of a chain.
+    c.send(&format!("{PREFIX}:new-window +work\r"));
+    c.wait("the alias as a tab", |t| t.lines().last().unwrap().contains("▸3 alpha›db "));
+    c.send("echo on-$FAKE_HOST-$((1+1))\r");
+    c.wait_for("on-db-2");
+    c.send(&format!("{PREFIX}:new-window '+solo>gamma'\r"));
+    c.wait_for("gamma password:");
+    assert!(c.status().contains("▸4 alpha›gamma "), "{}", c.status());
+    c.send(&format!("{PREFIX}:new-window +nope\r"));
+    c.wait_for("no alias +nope");
+    c.send(&format!("{PREFIX}:rename-alias work 'not ok'\r"));
+    c.wait_for("not ok is not an alias name");
+    c.send(&format!("{PREFIX}:rename-alias work prod\r"));
+    c.wait_for("+work is now +prod");
+    c.send(&format!("{PREFIX}:delete-alias solo\r"));
+    c.wait_for("deleted +solo");
+    assert_eq!(sorted(&file()), sorted(&format!("{name} = \"alpha>db\"\nprod = \"alpha>db\"\n")));
+
+    // Aliases are this machine's. What a pane prints cannot ask for one,
+    // though it can ask for a host as before.
+    c.send(&format!("{PREFIX}1"));
+    c.wait_for("▸1 alpha ");
+    c.send("clear; printf '\\033]7717;open;abs;+prod\\007\\033]7717;open;rel;+prod\\007'; echo done-$((1+1))\r");
+    c.wait_for("done-2");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!c.text().contains("asks to open") && !c.status().contains("·5 "), "{}", c.text());
+    c.send("clear; printf '\\033]7717;open;abs;delta\\007'; echo done-$((2+2))\r");
+    c.wait_for("alpha asks to open delta — press C-b to answer");
+    c.send(&format!("{PREFIX}n"));
+    c.wait("question gone", |t| !t.contains("asks to open"));
+
+    // Nor from a local pane, where the bytes may be another host's; and
+    // `open` without the server's socket says so.
+    c.send(&format!("{PREFIX}0"));
+    c.wait_for("▸0 sh ");
+    c.send("clear; printf '\\033]7717;open;abs;+prod\\007'; env -u PEERMUX -u PEERMUX_PANE peermux open +prod; echo rc-$?\r");
+    c.wait_for("an alias cannot be opened from here");
+    c.wait_for("rc-1");
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(!c.text().contains("asks to open") && !c.status().contains("·5 "), "{}", c.text());
+    // With the socket at hand, `open` in a local pane opens it.
+    c.send("clear; peermux open +prod\r");
+    c.wait("the alias opened from a pane", |t| t.lines().last().unwrap().contains("▸5 alpha›db "));
+
+    // The command line works on the same file.
+    let listed = env.output(&["alias"]);
+    assert!(listed.contains(&format!("+{name}")) && listed.contains("+prod") && listed.contains("alpha›db"), "{listed}");
+    assert_eq!(env.output(&["alias", "ls"]), listed);
+    assert!(env.output(&["alias", "add", "two", "+prod>x"]).contains("saved +two = alpha›db›x"));
+    assert!(env.output(&["alias", "add", "two", "y"]).contains("+two is already alpha›db›x; -f replaces it"));
+    assert!(env.output(&["alias", "add", "-f", "+two", "y"]).contains("saved +two = y"));
+    assert!(env.output(&["alias", "add", "a_b", "y"]).contains("a_b is not an alias name"));
+    assert!(env.output(&["alias", "add", "bad", "a;b"]).contains("invalid host"));
+    assert!(env.output(&["alias", "add", "bad", "+nope>x"]).contains("no alias +nope"));
+    assert!(env.output(&["alias", "add", "bad", "local"]).contains("there is no route to save"));
+    assert!(env.output(&["alias", "mv", "two", "prod"]).contains("+prod is already alpha›db\n"));
+    assert!(env.output(&["alias", "mv", "two", "three"]).contains("+two is now +three"));
+    assert!(env.output(&["alias", "rm", "+three"]).contains("deleted +three"));
+    assert!(env.output(&["alias", "rm", "three"]).contains("no alias +three"));
+    assert_eq!(sorted(&file()), sorted(&format!("{name} = \"alpha>db\"\nprod = \"alpha>db\"\n")));
+    // A change made there reaches the running server.
+    assert!(env.output(&["alias", "add", "late", "beta"]).contains("saved +late = beta"));
+    c.send(&format!("{PREFIX}:new-window +late\r"));
+    c.wait_for("beta password:");
+}
+
+#[test]
+fn aliases_on_the_welcome_screen() {
+    let env = Env::new("welcome = true\nhints = false\n");
+    assert!(env.output(&["alias"]).contains("no aliases saved"));
+    assert!(env.output(&["alias", "add", "work", "alpha>db"]).contains("saved +work = alpha›db"));
+    let mut c = env.attach();
+    c.wait_for("Local shells and SSH hosts");
+    c.wait("the alias and its route", |t| t.lines().any(|l| l.contains("alias") && l.contains("+work") && l.contains("alpha›db")));
+    c.send("+wo\r");
+    c.wait_for("alpha password:");
+    c.wait("the alias as a tab", |t| t.lines().last().unwrap().contains("▸1 alpha›db "));
+}
+
+#[test]
 fn messages_in_another_language() {
     let env = Env::new("");
     std::fs::create_dir_all(env.dir.join("locales")).unwrap();

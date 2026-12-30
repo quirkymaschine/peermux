@@ -114,6 +114,8 @@ pub struct Ui {
     pub screen_cols: Option<u16>,
     /// Hosts the welcome screen offers.
     pub hosts: Vec<String>,
+    /// Saved aliases for the welcome screen: name and route.
+    pub aliases: Vec<(String, String)>,
     repeat: Vec<String>,
     /// Goes up each time repeat mode is (re)entered, to restart its timer.
     pub repeat_seq: u64,
@@ -173,6 +175,7 @@ impl Ui {
             defaults: crate::keys::default_bindings(),
             hints_on: cfg.hints,
             hosts: Vec::new(),
+            aliases: Vec::new(),
             repeat: cfg.repeat.clone(),
             repeat_seq: 0,
             mouse_on: cfg.mouse,
@@ -207,10 +210,13 @@ impl Ui {
         let arrows = "←↑↓→";
         match &self.mode {
             Mode::Normal | Mode::Prefix => {
-                let list: [(Option<String>, String); 11] = [
+                // Only a pane on another host has a route to save.
+                let remote = self.focused().is_some_and(|p| p.state != "local");
+                let list: [(Option<String>, String); 12] = [
                     (self.key_for("c"), msg!("hint.new_tab")),
                     (self.key_for("S"), msg!("hint.ssh")),
                     (self.key_for("F"), msg!("hint.ssh_here")),
+                    (self.key_for("A").filter(|_| remote), msg!("hint.save_alias")),
                     (self.keys_for(&["%", "\""], " "), msg!("hint.split")),
                     (self.keys_for(&["Left", "Up", "Down", "Right"], ""), msg!("hint.pane")),
                     (self.keys_for(&["n", "p"], " "), msg!("hint.next_prev")),
@@ -269,6 +275,7 @@ impl Ui {
         let show = |cmd: &String| match command::parse_str(cmd) {
             Ok(Command::CommandPrompt { template: Some(t), .. }) => t.replace("'%%'", "…").replace("%%", "…"),
             Ok(Command::ConfirmBefore { command, .. }) => format!("{} ?", command.join(" ")),
+            Ok(Command::SaveAlias { name: None, .. }) => format!("{cmd} …"),
             _ => cmd.clone(),
         };
         self.bindings.iter().map(|(k, v)| (pretty(k), show(v))).collect()
@@ -300,6 +307,7 @@ impl Ui {
     pub fn welcome_items(&self, input: &str) -> Vec<WelcomeItem> {
         let mut items = Vec::new();
         let (session, local, ssh) = (msg!("welcome.kind.session"), msg!("welcome.kind.local"), msg!("welcome.kind.ssh"));
+        let alias = msg!("welcome.kind.alias");
         for s in &self.view.sessions {
             let here = s.name == self.view.session;
             items.push(WelcomeItem {
@@ -324,13 +332,23 @@ impl Ui {
             note,
             command: Some(Command::NewWindow { target: Some(host.to_string()), relative: false }),
         };
+        items.extend(self.aliases.iter().map(|(name, route)| {
+            let target = format!("{}{name}", crate::alias::MARK);
+            WelcomeItem {
+                kind: alias.clone(),
+                text: target.clone(),
+                note: route.clone(),
+                command: Some(Command::NewWindow { target: Some(target), relative: false }),
+            }
+        }));
         items.extend(self.hosts.iter().map(|h| open(h, msg!("welcome.from_ssh_config"))));
         let needle = input.trim().to_lowercase();
         if !needle.is_empty() {
-            items.retain(|i| i.text.to_lowercase().contains(&needle));
+            // An alias is found by its route as well as by its name.
+            items.retain(|i| i.text.to_lowercase().contains(&needle) || (i.kind == alias && i.note.to_lowercase().contains(&needle)));
             // Something was typed: hosts are the likelier meaning.
-            items.sort_by_key(|i| i.kind != ssh);
-            if !self.hosts.iter().any(|h| h == input.trim()) {
+            items.sort_by_key(|i| i.kind != ssh && i.kind != alias);
+            if !self.hosts.iter().any(|h| h == input.trim()) && !items.iter().any(|i| i.kind == alias && i.text == input.trim()) {
                 items.push(open(input.trim(), msg!("welcome.as_typed")));
             }
         }
@@ -587,6 +605,15 @@ impl Ui {
                 self.mode = Mode::Confirm { text, action: Confirming::Local(command) };
             }
             Command::ListKeys => self.mode = Mode::Keys { scroll: 0 },
+            // A name is offered, to keep or to change, before anything is
+            // saved.
+            Command::SaveAlias { name: None, force } => {
+                self.mode = Mode::Prompt {
+                    label: msg!("prompt.alias"),
+                    input: crate::alias::suggest(),
+                    template: Some(if force { "save-alias -f '%%'" } else { "save-alias '%%'" }.into()),
+                }
+            }
             Command::ChooseTree => {
                 let mut items = Vec::new();
                 let mut sel = 0;
@@ -1217,8 +1244,12 @@ mod tests {
         assert_eq!(ui.hints().lead.as_deref(), Some("C-b"));
         assert_eq!(
             keys(&ui),
-            "c new tab | S ssh host | F ssh from here | % \" split | ←↑↓→ pane | n p next/previous tab | z zoom | [ scroll and copy | w sessions | d detach | ? all keys"
+            "c new tab | S ssh host | F ssh from here | A save alias | % \" split | ←↑↓→ pane | n p next/previous tab | z zoom | [ scroll and copy | w sessions | d detach | ? all keys"
         );
+        // Only a pane on another host has a route to save.
+        ui.view.focus = 2;
+        assert!(keys(&ui).starts_with("c new tab | S ssh host | F ssh from here | % \" split | "), "{}", keys(&ui));
+        ui.view.focus = 1;
         feed(&mut ui, &[b"\x02["]);
         assert_eq!(keys(&ui), "←↑↓→ hjkl move | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q quit");
         feed(&mut ui, &[b"q\x02:"]);
@@ -1230,7 +1261,45 @@ mod tests {
         // A key that was moved shows where it is now; one that was removed
         // is not offered.
         let ui = ui_with("[keys]\n\"c\" = \"\"\n\"t\" = \"new-window\"\n\"S\" = \"\"\n\"%\" = \"\"");
-        assert!(keys(&ui).starts_with("t new tab | F ssh from here | \" split | "), "{}", keys(&ui));
+        assert!(keys(&ui).starts_with("t new tab | F ssh from here | A save alias | \" split | "), "{}", keys(&ui));
+    }
+
+    #[test]
+    fn saving_an_alias_offers_a_name() {
+        let mut ui = ui();
+        feed(&mut ui, &[b"\x02A"]);
+        let Mode::Prompt { label, input, template } = &ui.mode else { panic!("{:?}", ui.mode) };
+        assert_eq!((label.as_str(), template.as_deref()), ("(alias)", Some("save-alias '%%'")));
+        let offered = input.clone();
+        assert!(offered.split('-').count() == 4 && crate::alias::valid_name(&offered), "{offered}");
+        // Enter keeps the name offered.
+        assert_eq!(feed(&mut ui, &[b"\r"]), [cmd(Command::SaveAlias { name: Some(offered), force: false })]);
+        // Or it is changed first: C-u clears the field.
+        assert_eq!(feed(&mut ui, &[b"\x02A", b"\x15work-db\r"]), [cmd(Command::SaveAlias { name: Some("work-db".into()), force: false })]);
+        // Escape saves nothing.
+        feed(&mut ui, &[b"\x02A"]);
+        let mut s = Scanner::default();
+        let mut out = vec![];
+        s.feed(b"\x1b");
+        while let Some(u) = s.next(true) {
+            ui.on_unit(&u, &mut out);
+        }
+        assert_eq!((out, &ui.mode), (vec![], &Mode::Normal));
+        // The welcome screen lists aliases with their routes, before hosts.
+        ui.hosts = vec!["alpha".into()];
+        ui.aliases = vec![("work".into(), "bastion›db".into())];
+        ui.welcome();
+        let items = ui.welcome_items("");
+        let at = items.iter().position(|i| i.text == "+work").unwrap();
+        assert_eq!((items[at].kind.as_str(), items[at].note.as_str()), ("alias", "bastion›db"));
+        assert_eq!(items[at].command, Some(Command::NewWindow { target: Some("+work".into()), relative: false }));
+        assert_eq!(items[at + 1].text, "alpha");
+        // Found by name or by route; typed in full it is not offered twice.
+        let texts = |ui: &Ui, input: &str| ui.welcome_items(input).into_iter().map(|i| i.text).collect::<Vec<_>>();
+        assert_eq!(texts(&ui, "+wo"), ["+work", "+wo"]);
+        assert_eq!(texts(&ui, "bastion"), ["+work", "bastion"]);
+        assert_eq!(texts(&ui, "+work"), ["+work"]);
+        assert_eq!(texts(&ui, "+work>db"), ["+work>db"]);
     }
 
     #[test]
@@ -1240,6 +1309,7 @@ mod tests {
         let find = |k: &str| list.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str()).unwrap();
         assert_eq!(find("c"), "new-window");
         assert_eq!(find("S"), "new-window …");
+        assert_eq!(find("A"), "save-alias …");
         assert_eq!(find("$"), "rename-session …");
         assert_eq!(find("x"), "kill-pane ?");
         assert_eq!(find("←"), "select-pane -L");

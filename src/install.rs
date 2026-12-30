@@ -2,7 +2,6 @@
 //! panes are held by an agent and survive disconnects. Only ever run by hand.
 
 use crate::config::{Config, runtime_dir};
-use crate::route::Route;
 use crate::ssh::Ssh;
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -63,7 +62,7 @@ fn find_dist(dirs: &[PathBuf], os: &str, arch: &str) -> Option<PathBuf> {
 }
 
 pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
-    let route = Route::parse(target)?;
+    let route = crate::alias::resolve(target)?;
     if route.is_local() {
         fail!("install.needs_remote");
     }

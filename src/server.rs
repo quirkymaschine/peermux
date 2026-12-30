@@ -482,7 +482,7 @@ impl Server {
             C2S::Open { proto, target, relative, from_pane } => {
                 let res = check_proto(proto).and_then(|_| {
                     let base = from_pane.and_then(|p| self.panes.get(&p)).map(|p| p.route.clone()).unwrap_or_default();
-                    let r = Route::parse(&target)?;
+                    let r = crate::alias::resolve(&target)?;
                     let r = if relative { r.relative_to(&base) } else { r };
                     if self.sessions.is_empty() {
                         self.new_session(None, r.clone())?;
@@ -1280,6 +1280,10 @@ impl Server {
         if verb != "open" || !(mode == "rel" || mode == "abs") {
             return;
         }
+        // Aliases are this machine's, and what a pane prints may come from
+        // anywhere (a plain ssh in a local shell, a file shown): a request
+        // never names one, so none can be used or probed this way. No
+        // route holds the mark, so parsing refuses it.
         let Ok(r) = Route::parse(target) else { return };
         let route = if mode == "rel" { r.relative_to(&p.route) } else { r };
         if route.is_local() {
@@ -1315,7 +1319,7 @@ impl Server {
             None if relative || default_here => here,
             None => Route::local(),
             Some(t) => {
-                let r = Route::parse(&t)?;
+                let r = crate::alias::resolve(&t)?;
                 if relative { r.relative_to(&here) } else { r }
             }
         })
@@ -1443,6 +1447,31 @@ impl Server {
             Command::RenameSession(name) => {
                 self.check_session_name(&name)?;
                 self.sessions[self.cur].name = name;
+            }
+            Command::SaveAlias { name, force } => {
+                let route = self.panes.get(&focus).map(|p| p.route.clone()).unwrap_or_default();
+                if route.is_local() {
+                    fail!("alias.local");
+                }
+                let name = crate::alias::change(|all| {
+                    let name = match &name {
+                        Some(n) => crate::alias::name_of(n)?,
+                        None => all.generate()?,
+                    };
+                    all.add(&name, route.clone(), force)?;
+                    Ok(name)
+                })?;
+                self.send(client, S2C::Message(msg!("alias.saved", name = &name, route = route.label())));
+            }
+            Command::DeleteAlias(name) => {
+                let name = crate::alias::name_of(&name)?;
+                crate::alias::change(|all| all.remove(&name))?;
+                self.send(client, S2C::Message(msg!("alias.deleted", name = &name)));
+            }
+            Command::RenameAlias(old, new) => {
+                let (old, new) = (crate::alias::name_of(&old)?, crate::alias::name_of(&new)?);
+                crate::alias::change(|all| all.rename(&old, &new))?;
+                self.send(client, S2C::Message(msg!("alias.renamed", old = &old, new = &new)));
             }
             Command::KillSession => {
                 let ids: Vec<PaneId> = self.sessions[self.cur].windows.iter().flat_map(|w| w.root.panes()).collect();

@@ -505,6 +505,7 @@ mod tests {
         }
         let sources = [
             include_str!("agent.rs"),
+            include_str!("alias.rs"),
             include_str!("client.rs"),
             include_str!("command.rs"),
             include_str!("config.rs"),
