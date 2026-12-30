@@ -490,8 +490,13 @@ impl Server {
                     self.size = (rows, cols);
                     self.set_kitty(kitty);
                     match session {
-                        SessionReq::Default if self.sessions.is_empty() => self.new_session(None, Route::local()),
-                        SessionReq::Default => Ok(self.sessions[0].id),
+                        // Not into a session made for outside programs: what
+                        // is typed and shown there is theirs to read. That
+                        // one is entered by name only.
+                        SessionReq::Default => match self.sessions.iter().find(|s| !s.outside) {
+                            Some(s) => Ok(s.id),
+                            None => self.new_session(None, Route::local()),
+                        },
                         SessionReq::Named(n) => {
                             self.sessions.iter().find(|s| s.name == n).map(|s| s.id).ok_or_else(|| err!("server.no_session", name = n))
                         }
@@ -518,13 +523,13 @@ impl Server {
                     let base = from_pane.and_then(|p| self.panes.get(&p)).map(|p| p.route.clone()).unwrap_or_default();
                     let r = crate::alias::resolve(&target)?;
                     let r = if relative { r.relative_to(&base) } else { r };
-                    if self.sessions.is_empty() {
-                        self.new_session(None, r.clone())?;
-                    } else {
-                        if !from_pane.is_some_and(|p| self.enter(p)) {
-                            self.cur = 0;
-                        }
+                    if from_pane.is_some_and(|p| self.enter(p)) {
                         self.add_window(r.clone());
+                    } else if let Some(i) = self.sessions.iter().position(|s| !s.outside) {
+                        self.cur = i;
+                        self.add_window(r.clone());
+                    } else {
+                        self.new_session(None, r.clone())?;
                     }
                     Ok(r.label())
                 });
@@ -678,11 +683,19 @@ impl Server {
             fail!("server.auth_nobody");
         };
         let Some(i) = self.sessions.iter().position(|s| s.id == sid) else { fail!("server.auth_nobody") };
+        // The tab does not take the keyboard: what the user is typing just
+        // now must not end up in a password prompt. They go to it
+        // themselves; it is the last window, so `last-window` leads there.
         self.cur = i;
+        let before = self.sessions[i].windows[self.sessions[i].active].index;
         self.add_window(route.clone());
-        let s = &self.sessions[i];
+        let s = &mut self.sessions[i];
         let (pane, window, session) = (s.windows[s.active].focus, s.windows[s.active].index, s.name.clone());
-        let notice = msg!("server.auth_notice", target = route.label());
+        if let Some(pos) = s.windows.iter().position(|w| w.index == before) {
+            s.active = pos;
+            s.last_active = Some(window);
+        }
+        let notice = msg!("server.auth_notice", target = route.label(), window = window);
         for c in self.clients.values().filter(|c| c.attached && c.session == sid) {
             let _ = c.tx.send(S2C::Message(notice.clone()));
         }
@@ -770,11 +783,19 @@ impl Server {
             self.save_state();
             return;
         }
-        // A client whose session is gone lands in the first one.
-        let first = self.sessions[0].id;
+        // A client whose session is gone lands in the first one of the
+        // user's own. If only sessions made for outside programs are left,
+        // it is over for that client: it is not moved into one of those.
+        let first = self.sessions.iter().find(|s| !s.outside).map(|s| s.id);
         for c in self.clients.values_mut().filter(|c| c.attached) {
             if self.sessions.iter().all(|s| s.id != c.session) {
-                c.session = first;
+                match first {
+                    Some(id) => c.session = id,
+                    None => {
+                        c.attached = false;
+                        let _ = c.tx.send(S2C::Exit(msg!("server.bye.exited")));
+                    }
+                }
             }
         }
         let keep = self.cur.min(self.sessions.len() - 1);

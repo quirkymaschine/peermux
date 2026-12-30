@@ -9,6 +9,7 @@ mod control;
 mod install;
 mod keys;
 mod layout;
+mod mcp;
 mod proto;
 mod pty;
 mod route;
@@ -160,6 +161,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: Option<AliasCmd>,
     },
+    /// Serve the commands for programs (run, hosts, ls, open --detached,
+    /// send-keys, capture-pane, wait-for, kill-pane) as tools of a Model
+    /// Context Protocol server on standard input and output, for AI
+    /// clients.
+    Mcp,
     /// Stop the server and everything in it.
     KillServer,
     /// Copy peermux to a host so its panes survive disconnects.
@@ -235,6 +241,7 @@ async fn main() {
             Some(AliasCmd::Rm { alias }) => alias::Cli::Remove { name: alias },
             Some(AliasCmd::Mv { old, new }) => alias::Cli::Rename { old, new },
         }),
+        Cmd::Mcp => mcp::serve(&cli.name).await,
         Cmd::KillServer => client::kill_server(&cli.name).await,
         Cmd::Install { target, binary } => install::install(&target, binary).await,
         Cmd::Server => server::run(&cli.name).await,

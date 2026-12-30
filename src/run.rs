@@ -221,15 +221,20 @@ pub async fn cli(server: &str, target: &str, words: &[String], timeout: Option<u
     }
 }
 
+/// What can be named as a target, for programs.
+pub fn targets() -> Result<serde_json::Value> {
+    let aliases = crate::alias::Aliases::load(&crate::alias::path()?)?;
+    Ok(serde_json::json!({ "aliases": aliases.json(), "hosts": crate::config::ssh_hosts() }))
+}
+
 /// `peermux hosts`: what can be named as a target.
 pub fn hosts(json: bool) -> Result<()> {
-    let aliases = crate::alias::Aliases::load(&crate::alias::path()?)?;
-    let hosts = crate::config::ssh_hosts();
     if json {
-        let doc = serde_json::json!({ "aliases": aliases.json(), "hosts": hosts });
-        println!("{doc}");
+        println!("{}", targets()?);
         return Ok(());
     }
+    let aliases = crate::alias::Aliases::load(&crate::alias::path()?)?;
+    let hosts = crate::config::ssh_hosts();
     for (name, route) in &aliases.0 {
         println!("{}{name}\t{}", crate::alias::MARK, route.label());
     }

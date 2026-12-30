@@ -141,7 +141,7 @@
   "run.waiting": "waiting for you to sign in to {target} in peermux",
   "server.already_running": "a peermux server is already running on {path}",
   "server.auth_nobody": "nobody is attached to peermux",
-  "server.auth_notice": "a program is waiting for you to sign in to {target}: this tab",
+  "server.auth_notice": "a program is waiting for you to sign in to {target}: tab {window}",
   "server.bad_session_name": "bad session name: \"{name}\"",
   "server.break_one_pane": "can't break with only one pane",
   "server.bye.exited": "[exited]",

@@ -905,6 +905,17 @@ fn a_tab_from_outside_starts_the_server() {
     let pane = out.trim().to_string();
     assert_eq!(run_plain(&env, &["send-keys", "-t", &pane, "echo alone-$((4+4))", "Enter"]).0, 0);
     assert_eq!(run_plain(&env, &["wait-for", "-t", &pane, "--text", "alone-8", "--timeout", "10"]).0, 0);
+    // A person who starts peermux now gets a session of their own, not
+    // the one a program is working in.
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    assert!(!c.text().contains("alone-8"), "{}", c.text());
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    let mut c = env.run(&["open", "local"]);
+    c.wait_for(" 0 ·0 sh ▸1 sh ");
+    c.send(&format!("{PREFIX}:kill-session\r"));
+    c.wait_exit();
     // Its last pane closed, the server is gone.
     assert_eq!(run_plain(&env, &["kill-pane", "-t", &pane]).0, 0);
     let end = Instant::now() + Duration::from_secs(5);
@@ -942,8 +953,14 @@ fn run_waits_for_the_user_to_sign_in() {
             (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
         })
     };
+    // The tab does not take the keyboard: what is being typed stays where
+    // it was, and the user goes to the tab themselves.
+    c.wait_for("a program is waiting for you to sign in to alpha›beta: tab 1");
+    c.send("echo mine-$((5+5))\r");
+    c.wait_for("mine-10");
+    assert!(!c.text().contains("alpha password:"), "{}", c.text());
+    c.send(&format!("{PREFIX}l"));
     c.wait_for("alpha password:");
-    c.wait_for("a program is waiting for you to sign in to alpha›beta: this tab");
     c.send("secret\r");
     c.wait_for("beta password:");
     c.send("secret\r");
@@ -961,9 +978,95 @@ fn run_waits_for_the_user_to_sign_in() {
     let (code, _, err) = run_plain(&env, &["run", "--wait-auth", "--timeout", "1", "gamma", "true"]);
     assert!(code == 255 && err.contains("nobody signed in to gamma within 1 second"), "{err}");
     assert!(begun.elapsed() < Duration::from_secs(10));
+    c.send(&format!("{PREFIX}2"));
     c.wait_for("gamma password:");
     c.send("wrong\r");
     c.wait_for("could not connect");
+}
+
+#[test]
+fn mcp_server_over_pipes() {
+    use std::io::{BufRead, BufReader};
+    let env = Env::new("");
+    env.touch("known.alpha");
+    let mut child = std::process::Command::new(BIN)
+        .arg("mcp")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", env.dir.join("home"))
+        .env("PEERMUX_RUNTIME_DIR", env.dir.join("rt"))
+        .env("PEERMUX_CONFIG", env.dir.join("config.toml"))
+        .env("PEERMUX_STATE_DIR", env.dir.join("state"))
+        .env("FAKE_SSH_DIR", env.dir.join("ssh"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut to = child.stdin.take().unwrap();
+    let mut from = BufReader::new(child.stdout.take().unwrap());
+    let mut next = 0;
+    // Every line that comes back is one whole message.
+    let mut ask = |method: &str, params: serde_json::Value| -> serde_json::Value {
+        next += 1;
+        writeln!(to, "{}", serde_json::json!({ "jsonrpc": "2.0", "id": next, "method": method, "params": params })).unwrap();
+        let mut line = String::new();
+        from.read_line(&mut line).unwrap();
+        let answer: serde_json::Value = serde_json::from_str(&line).unwrap_or_else(|e| panic!("{e}: {line:?}"));
+        assert_eq!(answer["id"], next, "{answer}");
+        answer
+    };
+    let a = ask(
+        "initialize",
+        serde_json::json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
+    );
+    assert_eq!((a["result"]["protocolVersion"].as_str(), a["result"]["serverInfo"]["name"].as_str()), (Some("2025-11-25"), Some("peermux")));
+    assert_eq!(ask("tools/list", serde_json::json!({}))["result"]["tools"].as_array().unwrap().len(), 8);
+    let mut tool = |name: &str, args: serde_json::Value| -> (bool, String) {
+        let a = ask("tools/call", serde_json::json!({ "name": name, "arguments": args }));
+        (a["result"]["isError"].as_bool().unwrap(), a["result"]["content"][0]["text"].as_str().unwrap().to_string())
+    };
+    let parsed = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}")) };
+
+    // A command on a host, and on one that would have to ask.
+    let (failed, text) = tool("run", serde_json::json!({ "target": "alpha", "command": ["sh", "-c", "echo on-$FAKE_HOST; exit 5"] }));
+    assert!(!failed, "{text}");
+    assert_eq!(parsed(&text), serde_json::json!({ "exit": 5, "stdout": "on-alpha\n", "stderr": "", "timed_out": false, "truncated": false }));
+    let (_, text) = tool("run", serde_json::json!({ "target": "beta", "command": ["true"] }));
+    assert!(parsed(&text)["exit"] == 255 && text.contains("could not connect to beta"), "{text}");
+    let (_, text) = tool("targets", serde_json::json!({}));
+    assert!(parsed(&text)["aliases"].is_array() && parsed(&text)["hosts"].is_array(), "{text}");
+    // No server yet: said in a result, not a broken connection.
+    let (failed, text) = tool("list", serde_json::json!({}));
+    assert!(failed && text.contains("no peermux server"), "{text}");
+
+    // A tab: open, type, wait, read, close.
+    let (failed, text) = tool("open", serde_json::json!({ "target": "alpha" }));
+    assert!(!failed, "{text}");
+    let pane = parsed(&text)["pane"].as_u64().unwrap();
+    assert_eq!(parsed(&text)["session"], "agent");
+    let (_, text) = tool("wait", serde_json::json!({ "pane": pane, "state": "ssh", "timeout_seconds": 10 }));
+    assert_eq!(parsed(&text)["met"], true, "{text}");
+    assert_eq!(tool("send_keys", serde_json::json!({ "pane": pane, "keys": ["echo typed-$((6+7))", "Enter"] })), (false, "typed".into()));
+    let (_, text) = tool("wait", serde_json::json!({ "pane": format!("%{pane}"), "text": "typed-13", "timeout_seconds": 10 }));
+    assert_eq!(parsed(&text)["met"], true, "{text}");
+    let (_, text) = tool("capture", serde_json::json!({ "pane": pane }));
+    assert!(parsed(&text)["text"].as_str().unwrap().lines().any(|l| l == "typed-13"), "{text}");
+    let (_, text) = tool("wait", serde_json::json!({ "pane": pane, "text": "never-shown", "timeout_seconds": 1 }));
+    assert_eq!(parsed(&text)["met"], false, "{text}");
+    let (_, text) = tool("list", serde_json::json!({}));
+    assert_eq!(parsed(&text)["sessions"][0]["windows"][0]["panes"][0]["outside"], true, "{text}");
+    assert_eq!(tool("close", serde_json::json!({ "pane": pane })), (false, "closed".into()));
+    let (failed, text) = tool("capture", serde_json::json!({ "pane": pane }));
+    assert!(failed, "{text}");
+
+    // The client hangs up: the server ends.
+    drop(to);
+    let end = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().unwrap().is_none() {
+        assert!(Instant::now() < end, "peermux mcp stayed after its input closed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
