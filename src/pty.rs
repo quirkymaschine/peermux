@@ -28,7 +28,7 @@ impl Pty {
         on_output: impl Fn(Vec<u8>) + Send + 'static,
         on_exit: impl FnOnce(Option<u32>) + Send + 'static,
     ) -> Result<Pty> {
-        let pair = native_pty_system().openpty(size(rows, cols)).context("opening a pty")?;
+        let pair = native_pty_system().openpty(size(rows, cols)).context(msg!("pty.opening"))?;
         let mut cmd = CommandBuilder::new(&argv[0]);
         cmd.args(&argv[1..]);
         cmd.env("TERM", "xterm-256color");
@@ -39,7 +39,7 @@ impl Pty {
         if let Some(home) = std::env::var_os("HOME") {
             cmd.cwd(home);
         }
-        let mut child = pair.slave.spawn_command(cmd).with_context(|| format!("starting {}", argv[0]))?;
+        let mut child = pair.slave.spawn_command(cmd).with_context(|| msg!("pty.starting", program = &argv[0]))?;
         drop(pair.slave);
         let killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader()?;

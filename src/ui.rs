@@ -55,6 +55,40 @@ pub enum Mode {
         items: Vec<TreeItem>,
         sel: usize,
     },
+    /// The first screen: what to open. `input` narrows the list, or names
+    /// a host that is not on it.
+    Welcome {
+        input: String,
+        sel: usize,
+    },
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct WelcomeItem {
+    pub kind: String,
+    pub text: String,
+    pub note: String,
+    /// What choosing it asks of the server; nothing for "stay here".
+    pub command: Option<Command>,
+}
+
+/// What the keys do in the current mode, for the hints bar: an optional
+/// leading key (the prefix) and then (keys, what they do).
+pub struct Hints {
+    pub lead: Option<String>,
+    pub items: Vec<(String, String)>,
+}
+
+fn pretty(key: &str) -> String {
+    match key {
+        "Left" => "←".into(),
+        "Right" => "→".into(),
+        "Up" => "↑".into(),
+        "Down" => "↓".into(),
+        "PPage" => "PgUp".into(),
+        "NPage" => "PgDn".into(),
+        k => k.to_string(),
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -70,6 +104,11 @@ pub struct Ui {
     prefix: Vec<u8>,
     pub prefix_name: String,
     pub bindings: BTreeMap<String, String>,
+    defaults: BTreeMap<String, String>,
+    /// Draw the hints bar.
+    pub hints_on: bool,
+    /// Hosts the welcome screen offers.
+    pub hosts: Vec<String>,
     repeat: Vec<String>,
     /// Goes up each time repeat mode is (re)entered, to restart its timer.
     pub repeat_seq: u64,
@@ -126,6 +165,9 @@ impl Ui {
             prefix: key_bytes(&cfg.prefix).unwrap_or_else(|| vec![2]),
             prefix_name: cfg.prefix.clone(),
             bindings: cfg.bindings(),
+            defaults: crate::keys::default_bindings(),
+            hints_on: cfg.hints,
+            hosts: Vec::new(),
             repeat: cfg.repeat.clone(),
             repeat_seq: 0,
             mouse_on: cfg.mouse,
@@ -137,6 +179,126 @@ impl Ui {
             message: None,
             confirms: VecDeque::new(),
         }
+    }
+
+    /// The key that now does what `default_key` does out of the box.
+    fn key_for(&self, default_key: &str) -> Option<String> {
+        let cmd = self.defaults.get(default_key)?;
+        if self.bindings.get(default_key) == Some(cmd) {
+            return Some(pretty(default_key));
+        }
+        self.bindings.iter().find(|(_, v)| *v == cmd).map(|(k, _)| pretty(k))
+    }
+
+    /// Several default keys as one hint: all that are still bound.
+    fn keys_for(&self, default_keys: &[&str], sep: &str) -> Option<String> {
+        let keys: Vec<String> = default_keys.iter().filter_map(|k| self.key_for(k)).collect();
+        (!keys.is_empty()).then(|| keys.join(sep))
+    }
+
+    pub fn hints(&self) -> Hints {
+        let fixed = |items: &[(&str, String)]| items.iter().map(|(k, l)| (k.to_string(), l.clone())).collect::<Vec<_>>();
+        let arrows = "←↑↓→";
+        match &self.mode {
+            Mode::Normal | Mode::Prefix => {
+                let list: [(Option<String>, String); 11] = [
+                    (self.key_for("c"), msg!("hint.new_tab")),
+                    (self.key_for("S"), msg!("hint.ssh")),
+                    (self.key_for("F"), msg!("hint.ssh_here")),
+                    (self.keys_for(&["%", "\""], " "), msg!("hint.split")),
+                    (self.keys_for(&["Left", "Up", "Down", "Right"], ""), msg!("hint.pane")),
+                    (self.keys_for(&["n", "p"], " "), msg!("hint.next_prev")),
+                    (self.key_for("z"), msg!("hint.zoom")),
+                    (self.key_for("["), msg!("hint.copy_mode")),
+                    (self.key_for("w"), msg!("hint.sessions")),
+                    (self.key_for("d"), msg!("hint.detach")),
+                    (self.key_for("?"), msg!("hint.all_keys")),
+                ];
+                Hints { lead: Some(self.prefix_name.clone()), items: list.into_iter().filter_map(|(k, l)| Some((k?, l))).collect() }
+            }
+            Mode::Repeat => Hints {
+                lead: None,
+                items: fixed(&[(&format!("C-{arrows}"), msg!("hint.resize")), (&format!("M-{arrows}"), msg!("hint.resize_more"))])
+                    .into_iter()
+                    .filter(|(k, _)| self.repeat.iter().any(|r| r.starts_with(&k[..2])))
+                    .collect(),
+            },
+            Mode::Prompt { .. } => {
+                Hints { lead: None, items: fixed(&[("Enter", msg!("hint.run")), ("Esc", msg!("hint.cancel")), ("C-u", msg!("hint.clear"))]) }
+            }
+            Mode::Confirm { .. } => Hints { lead: None, items: vec![("y".into(), msg!("hint.yes")), (msg!("hint.other_key"), msg!("hint.no"))] },
+            Mode::Copy(_) => Hints {
+                lead: None,
+                items: fixed(&[
+                    (&format!("{arrows} hjkl"), msg!("hint.move")),
+                    ("w b", msg!("hint.word")),
+                    ("0 $", msg!("hint.line_ends")),
+                    ("g G", msg!("hint.top_bottom")),
+                    ("Space", msg!("hint.select")),
+                    ("Enter", msg!("hint.copy")),
+                    ("q", msg!("hint.quit")),
+                ]),
+            },
+            Mode::Keys => Hints { lead: None, items: vec![(msg!("hint.any_key"), msg!("hint.close"))] },
+            Mode::Tree { .. } => {
+                Hints { lead: None, items: fixed(&[("↑↓", msg!("hint.move")), ("Enter", msg!("hint.switch")), ("q", msg!("hint.close"))]) }
+            }
+            Mode::Welcome { .. } => Hints {
+                lead: None,
+                items: fixed(&[
+                    ("↑↓", msg!("hint.move")),
+                    ("Enter", msg!("hint.open")),
+                    ("a-z", msg!("hint.type_host")),
+                    ("Esc", msg!("hint.close")),
+                ]),
+            },
+        }
+    }
+
+    /// Start on the welcome screen.
+    pub fn welcome(&mut self) {
+        self.mode = Mode::Welcome { input: String::new(), sel: 0 };
+    }
+
+    /// What the welcome screen lists for what has been typed.
+    pub fn welcome_items(&self, input: &str) -> Vec<WelcomeItem> {
+        let mut items = Vec::new();
+        let (session, local, ssh) = (msg!("welcome.kind.session"), msg!("welcome.kind.local"), msg!("welcome.kind.ssh"));
+        for s in &self.view.sessions {
+            let here = s.name == self.view.session;
+            items.push(WelcomeItem {
+                kind: session.clone(),
+                text: if here { msg!("welcome.continue", name = &s.name) } else { msg!("welcome.switch", name = &s.name) },
+                note: msg!("welcome.windows", count = s.windows.len()),
+                command: (!here).then(|| Command::SwitchClient(SwitchTo::Target { session: s.name.clone(), window: None })),
+            });
+        }
+        // The session being shown comes first: Enter alone carries on.
+        items.sort_by_key(|i| i.command.is_some());
+        items.push(WelcomeItem {
+            kind: local.clone(),
+            text: msg!("welcome.new_tab"),
+            note: String::new(),
+            command: Some(Command::NewWindow { target: None, relative: false }),
+        });
+        items.push(WelcomeItem { kind: session, text: msg!("welcome.new_session"), note: String::new(), command: Some(Command::NewSession(None)) });
+        let open = |host: &str, note: String| WelcomeItem {
+            kind: ssh.clone(),
+            text: host.to_string(),
+            note,
+            command: Some(Command::NewWindow { target: Some(host.to_string()), relative: false }),
+        };
+        items.extend(self.hosts.iter().map(|h| open(h, msg!("welcome.from_ssh_config"))));
+        let needle = input.trim().to_lowercase();
+        if !needle.is_empty() {
+            items.retain(|i| i.text.to_lowercase().contains(&needle));
+            // Something was typed: hosts are the likelier meaning.
+            items.sort_by_key(|i| i.kind != ssh);
+            if !self.hosts.iter().any(|h| h == input.trim()) {
+                items.push(open(input.trim(), msg!("welcome.as_typed")));
+            }
+        }
+        items
     }
 
     pub fn focused(&self) -> Option<&PaneInfo> {
@@ -232,6 +394,38 @@ impl Ui {
             }
             Mode::Copy(state) => self.copy_key(state, key_name(unit).as_deref(), out),
             Mode::Keys => {}
+            Mode::Welcome { mut input, mut sel } => {
+                let items = self.welcome_items(&input);
+                sel = sel.min(items.len().saturating_sub(1));
+                match key_name(unit).as_deref() {
+                    Some("Enter") => {
+                        if let Some(cmd) = items.get(sel).and_then(|i| i.command.clone()) {
+                            out.push(Effect::Send(C2S::Command(cmd)));
+                        }
+                    }
+                    Some("Escape") | Some("C-c") => {}
+                    key => {
+                        match key {
+                            Some("Up") | Some("C-p") => sel = sel.saturating_sub(1),
+                            Some("Down") | Some("C-n") | Some("Tab") => sel = (sel + 1).min(items.len().saturating_sub(1)),
+                            Some("BSpace") => {
+                                input.pop();
+                                sel = 0;
+                            }
+                            Some("C-u") => {
+                                input.clear();
+                                sel = 0;
+                            }
+                            Some(k) if k.chars().count() == 1 => {
+                                input.push_str(k);
+                                sel = 0;
+                            }
+                            _ => {}
+                        }
+                        self.mode = Mode::Welcome { input, sel };
+                    }
+                }
+            }
             Mode::Tree { items, mut sel } => match key_name(unit).as_deref() {
                 Some("Enter") => {
                     if let Some(it) = items.get(sel) {
@@ -304,7 +498,7 @@ impl Ui {
                 self.mode = Mode::Prompt { label: prompt.unwrap_or_else(|| ":".into()), input: initial.unwrap_or_default(), template }
             }
             Command::ConfirmBefore { prompt, command } => {
-                let text = prompt.unwrap_or_else(|| format!("Confirm '{}'? (y/n)", command.join(" ")));
+                let text = prompt.unwrap_or_else(|| msg!("ui.confirm", command = command.join(" ")));
                 self.mode = Mode::Confirm { text, action: Confirming::Local(command) };
             }
             Command::ListKeys => self.mode = Mode::Keys,
@@ -315,7 +509,11 @@ impl Ui {
                     if s.name == self.view.session {
                         sel = items.len();
                     }
-                    items.push(TreeItem { session: s.name.clone(), window: None, text: format!("{}: {} windows", s.name, s.windows.len()) });
+                    items.push(TreeItem {
+                        session: s.name.clone(),
+                        window: None,
+                        text: msg!("tree.session", name = &s.name, count = s.windows.len()),
+                    });
                     for (index, name) in &s.windows {
                         if s.name == self.view.session && self.view.windows.iter().any(|w| w.active && w.index == *index) {
                             sel = items.len();
@@ -439,7 +637,7 @@ impl Ui {
             Some("Enter") | Some("y") => {
                 if st.sel.is_some() {
                     let text = self.copy_text(&st);
-                    self.message = Some(format!("copied {} characters", text.chars().count()));
+                    self.message = Some(msg!("ui.copied", count = text.chars().count()));
                     out.push(Effect::Copy(text));
                 }
                 stay = false;
@@ -833,13 +1031,68 @@ mod tests {
     }
 
     #[test]
+    fn welcome_screen() {
+        let mut ui = ui();
+        ui.hosts = vec!["alpha".into(), "alice".into(), "db".into()];
+        ui.welcome();
+        let texts = |ui: &Ui, input: &str| ui.welcome_items(input).into_iter().map(|i| i.text).collect::<Vec<_>>();
+        assert_eq!(texts(&ui, ""), ["Continue in session 0", "Switch to session work", "New local tab", "New session", "alpha", "alice", "db"]);
+        assert_eq!(ui.welcome_items("")[0].note, "2 windows");
+        assert_eq!(ui.welcome_items("")[1].note, "1 window");
+        // Typing narrows the list; what was typed is itself a host to try.
+        assert_eq!(texts(&ui, "al"), ["alpha", "alice", "New local tab", "al"]);
+        assert_eq!(texts(&ui, "db"), ["db"]);
+        assert_eq!(texts(&ui, "new"), ["New local tab", "New session", "new"]);
+        // Keys go to the screen, not the pane. Enter alone carries on.
+        assert_eq!(feed(&mut ui, &[b"\r"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        ui.welcome();
+        assert_eq!(feed(&mut ui, &[b"alx\x7f\x1b[B\r"]), [cmd(Command::NewWindow { target: Some("alice".into()), relative: false })]);
+        assert_eq!(ui.mode, Mode::Normal);
+        ui.welcome();
+        assert_eq!(feed(&mut ui, &[b"u@h>x\r"]), [cmd(Command::NewWindow { target: Some("u@h>x".into()), relative: false })]);
+        ui.welcome();
+        assert_eq!(feed(&mut ui, &[b"\x1b[B\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "work".into(), window: None }))]);
+        ui.welcome();
+        assert_eq!(
+            feed(&mut ui, &[b"\x1b[B\x1b[B\x1b[B\x1b[A\x1b[A\x1b[A\x1b[A\x1b[B\x1b[B\r"]),
+            [cmd(Command::NewWindow { target: None, relative: false })]
+        );
+        ui.welcome();
+        assert_eq!(feed(&mut ui, &[b"\x03x"]), [input(b"x")]);
+    }
+
+    #[test]
+    fn hints_follow_the_mode_and_the_bindings() {
+        let mut ui = ui();
+        let keys = |ui: &Ui| ui.hints().items.into_iter().map(|(k, l)| format!("{k} {l}")).collect::<Vec<_>>().join(" | ");
+        assert_eq!(ui.hints().lead.as_deref(), Some("C-b"));
+        assert_eq!(
+            keys(&ui),
+            "c new tab | S ssh host | F ssh from here | % \" split | ←↑↓→ pane | n p next/previous tab | z zoom | [ scroll and copy | w sessions | d detach | ? all keys"
+        );
+        feed(&mut ui, &[b"\x02["]);
+        assert_eq!(keys(&ui), "←↑↓→ hjkl move | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q quit");
+        feed(&mut ui, &[b"q\x02:"]);
+        assert_eq!(keys(&ui), "Enter run | Esc cancel | C-u clear");
+        feed(&mut ui, &[b"\x03\x02x"]);
+        assert_eq!(keys(&ui), "y yes | any other key no");
+        feed(&mut ui, &[b"n\x02\x1b[1;5A"]);
+        assert_eq!(keys(&ui), "C-←↑↓→ resize | M-←↑↓→ resize by 5");
+        // A key that was moved shows where it is now; one that was removed
+        // is not offered.
+        let ui = ui_with("[keys]\n\"c\" = \"\"\n\"t\" = \"new-window\"\n\"S\" = \"\"\n\"%\" = \"\"");
+        assert!(keys(&ui).starts_with("t new tab | F ssh from here | \" split | "), "{}", keys(&ui));
+    }
+
+    #[test]
     fn choose_tree_switches_session_and_window() {
         let mut ui = ui();
         feed(&mut ui, &[b"\x02w"]);
         let Mode::Tree { items, sel } = &ui.mode else { panic!() };
         assert_eq!(
             items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
-            ["0: 2 windows", "    0: sh", "    1: db", "work: 1 windows", "    0: vim"]
+            ["0: 2 windows", "    0: sh", "    1: db", "work: 1 window", "    0: vim"]
         );
         assert_eq!(*sel, 2);
         assert_eq!(feed(&mut ui, &[b"jj\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "work".into(), window: Some(0) }))]);

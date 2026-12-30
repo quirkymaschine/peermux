@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 const BIN: &str = env!("CARGO_BIN_EXE_peermux");
 static N: AtomicU32 = AtomicU32::new(0);
 
+/// Most tests look at the panes and the bar alone.
+const QUIET: &str = "welcome = false\nhints = false\n";
+
 struct Env {
     dir: PathBuf,
     /// Use the real ssh, with the user's own keys and configuration.
@@ -37,7 +40,15 @@ impl Env {
         }
         std::fs::set_permissions(dir.join("rt"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let shim = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-ssh.sh");
-        std::fs::write(dir.join("config.toml"), format!("{}\n[ssh]\ncommand = '{shim}'\n", config.replace("@DIR@", &dir.to_string_lossy()))).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            format!(
+                "{}{}\n[ssh]\ncommand = '{shim}'\n",
+                if config.contains("welcome") { "" } else { QUIET },
+                config.replace("@DIR@", &dir.to_string_lossy())
+            ),
+        )
+        .unwrap();
         Env { dir, real: false, kitty: false }
     }
 
@@ -46,7 +57,7 @@ impl Env {
         // PEERMUX_TEST_SSH: an ssh command to use in place of `ssh`, such as
         // a wrapper that passes `-F` for a test host.
         let config = std::env::var("PEERMUX_TEST_SSH").map(|c| format!("[ssh]\ncommand = '{c}'\n")).unwrap_or_default();
-        std::fs::write(env.dir.join("config.toml"), config).unwrap();
+        std::fs::write(env.dir.join("config.toml"), format!("{QUIET}{config}")).unwrap();
         env.real = true;
         env
     }
@@ -82,9 +93,13 @@ impl Env {
     }
 
     fn run(&self, args: &[&str]) -> Client {
+        self.spawn(self.command(args))
+    }
+
+    fn spawn(&self, cmd: CommandBuilder) -> Client {
         let (rows, cols) = (24, 100);
         let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
-        let child = pair.slave.spawn_command(self.command(args)).unwrap();
+        let child = pair.slave.spawn_command(cmd).unwrap();
         drop(pair.slave);
         let screen = Arc::new(Mutex::new(vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0)));
         let mut reader = pair.master.try_clone_reader().unwrap();
@@ -416,6 +431,91 @@ fn agent_pane_survives_a_dropped_link() {
 }
 
 #[test]
+fn welcome_screen_and_hints_bar() {
+    let env = Env::new("welcome = true\nhints = true\n");
+    std::fs::create_dir_all(env.dir.join("home/.ssh/config.d")).unwrap();
+    std::fs::write(env.dir.join("home/.ssh/config"), "Host alpha\n  User me\nHost *.example beta\nInclude config.d/*\n").unwrap();
+    std::fs::write(env.dir.join("home/.ssh/config.d/more"), "Host gamma\n").unwrap();
+    let last2 = |t: &str| t.lines().rev().take(2).map(String::from).collect::<Vec<_>>();
+
+    // A plain start opens on the welcome screen, with the hosts ssh knows.
+    let mut c = env.attach();
+    c.wait_for("Local shells and SSH hosts");
+    c.wait_for("Continue in session 0");
+    c.wait("hosts from the ssh configuration", |t| t.contains("alpha") && t.contains("beta") && t.contains("gamma") && !t.contains("example"));
+    c.wait("hints for this screen", |t| last2(t)[0].contains("Enter open") && last2(t)[1].contains(" 0 ▸0 sh "));
+
+    // Typing narrows the list; Enter opens the host as a tab.
+    c.send("gam");
+    c.wait("narrowed", |t| t.contains("gamma") && !t.contains("alpha") && !t.contains("Continue"));
+    c.send("\r");
+    c.wait_for("gamma password:");
+    c.send("secret\r");
+    c.wait_for("gamma ● ssh");
+    assert!(!c.text().contains("Local shells and SSH hosts"));
+    c.wait("the bar, then the hints under it", |t| last2(t)[1].contains("▸1 gamma") && last2(t)[0].starts_with(" C-b  c new tab  S ssh host"));
+    // The panes get the rows above both bars.
+    c.send("stty size\r");
+    c.wait_for("22 100");
+
+    // The hints follow what the keys mean.
+    c.send(&format!("{PREFIX}["));
+    c.wait("copy-mode hints", |t| last2(t)[0].contains("Space select") && last2(t)[0].contains("Enter copy"));
+    c.send("q");
+    c.send(&format!("{PREFIX}:"));
+    c.wait("prompt hints", |t| last2(t)[0].contains("Enter run") && last2(t)[0].contains("Esc cancel"));
+    c.send("\x1b");
+    c.wait("back to the usual hints", |t| last2(t)[0].contains("c new tab"));
+
+    // Coming back: the screen again, Escape leaves it as it was.
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    let mut c = env.attach();
+    c.wait_for("Continue in session 0");
+    assert!(c.text().contains("2 windows"), "{}", c.text());
+    c.send("\x1b");
+    c.wait("the panes again", |t| !t.contains("Local shells and SSH hosts") && t.contains("22 100"));
+    // Naming a session skips it.
+    let other = env.run(&["attach", "-t", "0"]);
+    other.wait_for("▸1 gamma");
+    assert!(!other.text().contains("Local shells and SSH hosts"));
+}
+
+#[test]
+fn messages_in_another_language() {
+    let env = Env::new("");
+    std::fs::create_dir_all(env.dir.join("locales")).unwrap();
+    std::fs::write(
+        env.dir.join("locales/fr.json"),
+        r#"{"server.session_line": "{name} : {count, plural, one {# fenêtre} other {# fenêtres}}{attached, select, yes { (attachée)} other {}}",
+            "server.duplicate_session": "session en double : {name}", "client.bye.detached": "[détaché]", "state.local": "ici"}"#,
+    )
+    .unwrap();
+    let french = |cmd: &mut CommandBuilder| cmd.env("LANG", "fr_FR.UTF-8");
+    let mut cmd = env.command(&[]);
+    french(&mut cmd);
+    let mut c = env.spawn(cmd);
+    // What the catalogue has is used; the rest stays English.
+    c.wait_for("local ● ici");
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("▸1 sh");
+    c.send(&format!("{PREFIX}:new-session -s 0\r"));
+    c.wait_for("session en double : 0");
+    c.send(&format!("{PREFIX}:nope\r"));
+    c.wait_for("unknown command: nope");
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    assert!(c.raw().contains("[détaché]"), "{}", c.raw());
+    let mut ls = std::process::Command::new(BIN);
+    ls.arg("ls")
+        .env("PEERMUX_RUNTIME_DIR", env.dir.join("rt"))
+        .env("PEERMUX_CONFIG", env.dir.join("config.toml"))
+        .env("PEERMUX_STATE_DIR", env.dir.join("state"));
+    let out = String::from_utf8_lossy(&ls.output().unwrap().stdout).into_owned();
+    assert_eq!(out.trim(), "0 : 2 fenêtres");
+}
+
+#[test]
 fn sessions() {
     let env = Env::new("");
     let mut c = env.attach();
@@ -437,7 +537,7 @@ fn sessions() {
     c.wait_for(" 0 ▸0 sh ");
     c.wait_for("first-2");
     c.send(&format!("{PREFIX}s"));
-    c.wait_for("work: 1 windows");
+    c.wait_for("work: 1 window");
     c.send("jj\r");
     c.wait_for(" work ▸0 sh ");
     c.wait_for("second-2");
@@ -451,14 +551,14 @@ fn sessions() {
     other.wait_for(" 0 ▸0 sh ");
     other.wait_for("first-2");
     let ls = env.output(&["ls"]);
-    assert_eq!(ls.trim(), "0: 1 windows (attached)\nplay: 1 windows (attached)");
+    assert_eq!(ls.trim(), "0: 1 window (attached)\nplay: 1 window (attached)");
     let missing = env.run(&["attach", "-t", "nope"]);
     missing.wait_for("can't find session: nope");
 
     // Ending a session moves its client to one that is left.
     c.send("exit\r");
     c.wait_for(" 0 ▸0 sh ");
-    assert_eq!(env.output(&["ls"]).trim(), "0: 1 windows (attached)");
+    assert_eq!(env.output(&["ls"]).trim(), "0: 1 window (attached)");
     other.send(&format!("{PREFIX}d"));
     other.wait_exit();
 
@@ -468,7 +568,7 @@ fn sessions() {
     let fresh = env.run(&["new", "-s", "third"]);
     fresh.wait_for(" third ▸0 sh ");
     // In the same server, next to the session that was there.
-    assert_eq!(env.output(&["ls"]).trim(), "0: 1 windows\nthird: 1 windows (attached)");
+    assert_eq!(env.output(&["ls"]).trim(), "0: 1 window\nthird: 1 window (attached)");
 }
 
 #[test]

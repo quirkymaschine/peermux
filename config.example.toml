@@ -6,6 +6,8 @@ prefix = "C-b"               # tmux notation: C-a, M-a, `
 scrollback = 2000            # lines of history per pane
 split_inherits_route = true  # a split opens on the focused pane's host
 mouse = false                # click to focus a pane or select a window, wheel scrolls history
+hints = true                 # a second bar that says what the keys do right now
+welcome = true               # start on a screen listing sessions and hosts to open
 # Keys that work again without the prefix, for repeat_time milliseconds
 # after the last one. Add "Up", "Down", "Left", "Right" for tmux's behaviour
 # on the pane-selection arrows.

@@ -48,7 +48,7 @@ pub async fn stdio() -> Result<()> {
                 match UnixStream::connect(&sock).await {
                     Ok(s) => break s,
                     Err(e) if tries > 100 => {
-                        return Err(e).context("the peermux agent did not start");
+                        return Err(e).context(msg!("agent.not_started"));
                     }
                     Err(_) => tries += 1,
                 }
@@ -127,7 +127,7 @@ pub async fn daemon() -> Result<()> {
         return Ok(());
     }
     let _ = std::fs::remove_file(&sock);
-    let listener = UnixListener::bind(&sock).with_context(|| format!("binding {}", sock.display()))?;
+    let listener = UnixListener::bind(&sock).with_context(|| msg!("io.binding", path = sock.display()))?;
     let (tx, mut rx) = mpsc::channel::<Ev>(1024);
     let accept_tx = tx.clone();
     tokio::spawn(async move {

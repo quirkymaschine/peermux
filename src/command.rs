@@ -1,7 +1,7 @@
 //! Commands, named and shaped after tmux's so bindings and the `:` prompt
 //! feel the same.
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -101,16 +101,16 @@ pub fn split_words(s: &str) -> Result<Vec<String>> {
                 have = true;
                 loop {
                     match chars.next() {
-                        None => bail!("unterminated quote"),
+                        None => fail!("command.unterminated_quote"),
                         Some(q) if q == c => break,
-                        Some('\\') if c == '"' => cur.push(chars.next().ok_or_else(|| anyhow!("trailing backslash"))?),
+                        Some('\\') if c == '"' => cur.push(chars.next().ok_or_else(|| err!("command.trailing_backslash"))?),
                         Some(x) => cur.push(x),
                     }
                 }
             }
             '\\' => {
                 have = true;
-                cur.push(chars.next().ok_or_else(|| anyhow!("trailing backslash"))?);
+                cur.push(chars.next().ok_or_else(|| err!("command.trailing_backslash"))?);
             }
             c => {
                 have = true;
@@ -139,10 +139,10 @@ pub fn parse_str(s: &str) -> Result<Command> {
 }
 
 pub fn parse(words: &[String]) -> Result<Command> {
-    let (name, args) = words.split_first().ok_or_else(|| anyhow!("empty command"))?;
+    let (name, args) = words.split_first().ok_or_else(|| err!("command.empty"))?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let none = |c: Command| {
-        if args.is_empty() { Ok(c) } else { Err(anyhow!("{name}: unexpected argument {:?}", args[0])) }
+        if args.is_empty() { Ok(c) } else { Err(err!("command.unexpected_argument", command = name, argument = &args[0])) }
     };
     match name.as_str() {
         "new-window" | "neww" | "open" => {
@@ -151,9 +151,9 @@ pub fn parse(words: &[String]) -> Result<Command> {
             for a in &args {
                 match *a {
                     "-r" => relative = true,
-                    a if a.starts_with('-') => bail!("{name}: unknown flag {a}"),
+                    a if a.starts_with('-') => fail!("command.unknown_flag", command = name, flag = a),
                     a if target.is_none() => target = Some(a.to_string()),
-                    a => bail!("{name}: unexpected argument {a:?}"),
+                    a => fail!("command.unexpected_argument", command = name, argument = a),
                 }
             }
             Ok(Command::NewWindow { target, relative })
@@ -167,9 +167,9 @@ pub fn parse(words: &[String]) -> Result<Command> {
                     "-h" => horizontal = true,
                     "-v" => horizontal = false,
                     "-r" => relative = true,
-                    a if a.starts_with('-') => bail!("{name}: unknown flag {a}"),
+                    a if a.starts_with('-') => fail!("command.unknown_flag", command = name, flag = a),
                     a if target.is_none() => target = Some(a.to_string()),
-                    a => bail!("{name}: unexpected argument {a:?}"),
+                    a => fail!("command.unexpected_argument", command = name, argument = a),
                 }
             }
             Ok(Command::SplitWindow { horizontal, target, relative })
@@ -180,15 +180,15 @@ pub fn parse(words: &[String]) -> Result<Command> {
             ["-t", ":.+"] => Ok(Command::SelectPane(PaneSel::Next)),
             ["-t", ":.-"] => Ok(Command::SelectPane(PaneSel::Prev)),
             ["-t", id] if id.starts_with('%') && id[1..].parse::<u64>().is_ok() => Ok(Command::SelectPane(PaneSel::Id(id[1..].parse().unwrap()))),
-            _ => bail!("select-pane: expected -U, -D, -L, -R, -l, or -t :.+ / :.-"),
+            _ => fail!("command.usage.select_pane"),
         },
         "last-pane" | "lastp" => none(Command::SelectPane(PaneSel::Last)),
         "next-window" | "next" => none(Command::NextWindow),
         "previous-window" | "prev" => none(Command::PreviousWindow),
         "last-window" | "last" => none(Command::LastWindow),
         "select-window" | "selectw" => match args.as_slice() {
-            ["-t", n] | [n] => Ok(Command::SelectWindow(n.trim_start_matches(':').parse().map_err(|_| anyhow!("select-window: bad index {n:?}"))?)),
-            _ => bail!("select-window: expected -t <index>"),
+            ["-t", n] | [n] => Ok(Command::SelectWindow(n.trim_start_matches(':').parse().map_err(|_| err!("command.bad_index", value = *n))?)),
+            _ => fail!("command.usage.select_window"),
         },
         "kill-pane" | "killp" => none(Command::KillPane),
         "kill-window" | "killw" => none(Command::KillWindow),
@@ -197,64 +197,64 @@ pub fn parse(words: &[String]) -> Result<Command> {
             ["-Z"] => Ok(Command::Zoom),
             [f] if dir_flag(f).is_some() => Ok(Command::ResizePane(dir_flag(f).unwrap(), 1)),
             [f, n] if dir_flag(f).is_some() => {
-                Ok(Command::ResizePane(dir_flag(f).unwrap(), n.parse().map_err(|_| anyhow!("resize-pane: bad amount {n:?}"))?))
+                Ok(Command::ResizePane(dir_flag(f).unwrap(), n.parse().map_err(|_| err!("command.bad_amount", value = *n))?))
             }
-            _ => bail!("resize-pane: expected -Z, or -U/-D/-L/-R [n]"),
+            _ => fail!("command.usage.resize_pane"),
         },
         "rename-window" | "renamew" => match args.as_slice() {
             [n] => Ok(Command::RenameWindow(n.to_string())),
-            _ => bail!("rename-window: expected a name"),
+            _ => fail!("command.usage.rename_window"),
         },
         "swap-pane" | "swapp" => match args.as_slice() {
             ["-U"] => Ok(Command::SwapPane { up: true }),
             ["-D"] => Ok(Command::SwapPane { up: false }),
-            _ => bail!("swap-pane: expected -U or -D"),
+            _ => fail!("command.usage.swap_pane"),
         },
         "break-pane" | "breakp" => none(Command::BreakPane),
         "respawn-pane" | "respawnp" => none(Command::RespawnPane),
         "new-session" | "new" => match args.as_slice() {
             [] => Ok(Command::NewSession(None)),
             ["-s", n] => Ok(Command::NewSession(Some(n.to_string()))),
-            _ => bail!("new-session: expected nothing or -s <name>"),
+            _ => fail!("command.usage.new_session"),
         },
         "switch-client" | "switchc" => match args.as_slice() {
             ["-n"] => Ok(Command::SwitchClient(SwitchTo::Next)),
             ["-p"] => Ok(Command::SwitchClient(SwitchTo::Prev)),
             ["-t", t] => {
                 let (session, window) = match t.split_once(':') {
-                    Some((s, w)) => (s, Some(w.parse().map_err(|_| anyhow!("switch-client: bad window {w:?}"))?)),
+                    Some((s, w)) => (s, Some(w.parse().map_err(|_| err!("command.bad_window", value = w))?)),
                     None => (*t, None),
                 };
                 Ok(Command::SwitchClient(SwitchTo::Target { session: session.to_string(), window }))
             }
-            _ => bail!("switch-client: expected -n, -p or -t <session>[:<window>]"),
+            _ => fail!("command.usage.switch_client"),
         },
         "rename-session" | "rename" => match args.as_slice() {
             [n] => Ok(Command::RenameSession(n.to_string())),
-            _ => bail!("rename-session: expected a name"),
+            _ => fail!("command.usage.rename_session"),
         },
         "kill-session" => none(Command::KillSession),
         "next-layout" | "nextl" => none(Command::SelectLayout(None)),
         "select-layout" | "selectl" => match args.as_slice() {
             [n] => Ok(Command::SelectLayout(Some(n.to_string()))),
-            _ => bail!("select-layout: expected a layout name"),
+            _ => fail!("command.usage.select_layout"),
         },
         "choose-tree" => Ok(Command::ChooseTree),
         "detach-client" | "detach" => none(Command::DetachClient),
         "copy-mode" => match args.as_slice() {
             [] => Ok(Command::CopyMode { page_up: false }),
             ["-u"] => Ok(Command::CopyMode { page_up: true }),
-            _ => bail!("copy-mode: expected nothing or -u"),
+            _ => fail!("command.usage.copy_mode"),
         },
         "command-prompt" => {
             let (mut prompt, mut initial, mut template) = (None, None, None);
             let mut it = args.iter();
             while let Some(a) = it.next() {
                 match *a {
-                    "-p" => prompt = Some(it.next().ok_or_else(|| anyhow!("command-prompt: -p needs a value"))?.to_string()),
-                    "-I" => initial = Some(it.next().ok_or_else(|| anyhow!("command-prompt: -I needs a value"))?.to_string()),
+                    "-p" => prompt = Some(it.next().ok_or_else(|| err!("command.needs_value", flag = "-p"))?.to_string()),
+                    "-I" => initial = Some(it.next().ok_or_else(|| err!("command.needs_value", flag = "-I"))?.to_string()),
                     a if template.is_none() => template = Some(a.to_string()),
-                    a => bail!("command-prompt: unexpected argument {a:?}"),
+                    a => fail!("command.unexpected_argument", command = "command-prompt", argument = a),
                 }
             }
             Ok(Command::CommandPrompt { prompt, initial, template })
@@ -265,7 +265,7 @@ pub fn parse(words: &[String]) -> Result<Command> {
                 rest => (None, rest),
             };
             if rest.is_empty() {
-                bail!("confirm-before: expected a command");
+                fail!("command.usage.confirm_before");
             }
             let command: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
             parse(&command)?;
@@ -274,7 +274,7 @@ pub fn parse(words: &[String]) -> Result<Command> {
         "list-keys" | "lsk" => none(Command::ListKeys),
         "send-prefix" => none(Command::SendPrefix),
         "display-message" | "display" => Ok(Command::DisplayMessage(args.join(" "))),
-        other => bail!("unknown command: {other}"),
+        other => fail!("command.unknown", command = other),
     }
 }
 

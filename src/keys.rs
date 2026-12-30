@@ -244,6 +244,11 @@ pub fn parse_mouse(unit: &[u8]) -> Option<Mouse> {
 
 /// The default table: tmux's own bindings for everything tmux has, and keys
 /// tmux leaves unbound (`S`, `F`) for what only peermux has.
+/// A prompt's text, safe inside the single quotes of a binding.
+fn label(text: String) -> String {
+    text.replace('\'', "’")
+}
+
 pub fn default_bindings() -> BTreeMap<String, String> {
     let mut m = BTreeMap::new();
     let mut b = |k: &str, v: &str| {
@@ -264,15 +269,15 @@ pub fn default_bindings() -> BTreeMap<String, String> {
     for i in 0..10 {
         b(&i.to_string(), &format!("select-window -t {i}"));
     }
-    b("x", "confirm-before -p 'kill-pane? (y/n)' kill-pane");
-    b("&", "confirm-before -p 'kill-window? (y/n)' kill-window");
+    b("x", &format!("confirm-before -p '{}' kill-pane", label(msg!("prompt.kill_pane"))));
+    b("&", &format!("confirm-before -p '{}' kill-window", label(msg!("prompt.kill_window"))));
     b("z", "resize-pane -Z");
     b("d", "detach-client");
     b("[", "copy-mode");
     b("PPage", "copy-mode -u");
     b(":", "command-prompt");
-    b(",", "command-prompt -p '(rename-window)' \"rename-window '%%'\"");
-    b("'", "command-prompt -p '(index)' \"select-window -t '%%'\"");
+    b(",", &format!("command-prompt -p '{}' \"rename-window '%%'\"", label(msg!("prompt.rename_window"))));
+    b("'", &format!("command-prompt -p '{}' \"select-window -t '%%'\"", label(msg!("prompt.index"))));
     for (k, f) in [("Up", "-U"), ("Down", "-D"), ("Left", "-L"), ("Right", "-R")] {
         b(&format!("C-{k}"), &format!("resize-pane {f}"));
         b(&format!("M-{k}"), &format!("resize-pane {f} 5"));
@@ -287,11 +292,11 @@ pub fn default_bindings() -> BTreeMap<String, String> {
     }
     b("w", "choose-tree");
     b("s", "choose-tree");
-    b("$", "command-prompt -p '(rename-session)' \"rename-session '%%'\"");
+    b("$", &format!("command-prompt -p '{}' \"rename-session '%%'\"", label(msg!("prompt.rename_session"))));
     b("(", "switch-client -p");
     b(")", "switch-client -n");
-    b("S", "command-prompt -p '(ssh)' \"new-window '%%'\"");
-    b("F", "command-prompt -p '(ssh from here)' \"new-window -r '%%'\"");
+    b("S", &format!("command-prompt -p '{}' \"new-window '%%'\"", label(msg!("prompt.ssh"))));
+    b("F", &format!("command-prompt -p '{}' \"new-window -r '%%'\"", label(msg!("prompt.ssh_here"))));
     m
 }
 

@@ -1,7 +1,7 @@
 //! Targets and routes. A route is the chain of SSH hops from this machine to
 //! a pane's host; the empty route is the local machine.
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -35,12 +35,12 @@ impl Route {
         for hop in s.split(['>', '›']) {
             let hop = hop.trim();
             if !valid_hop(hop) {
-                bail!("invalid host {hop:?} in target {s:?}");
+                fail!("route.invalid_host", hop = hop, target = s);
             }
             hops.push(hop.to_string());
         }
         if hops.len() > 16 {
-            bail!("too many hops in {s:?}");
+            fail!("route.too_many_hops", target = s);
         }
         Ok(Route(hops))
     }

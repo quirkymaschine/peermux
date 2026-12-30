@@ -1,3 +1,5 @@
+#[macro_use]
+mod i18n;
 mod agent;
 mod client;
 mod command;

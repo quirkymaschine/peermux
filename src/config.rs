@@ -2,7 +2,7 @@
 //! is ever written: ssh options go on ssh's command line.
 
 use crate::keys;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
@@ -27,6 +27,10 @@ pub struct Config {
     /// Shell command that receives copied text on its standard input. The
     /// text is also sent to the terminal's clipboard (OSC 52).
     pub copy_command: Option<String>,
+    /// A second bar, under the first, saying what the keys do right now.
+    pub hints: bool,
+    /// Start on a screen that lists sessions and hosts to open.
+    pub welcome: bool,
     pub ssh: Ssh,
     pub osc: Osc,
     /// Additions to the default table; an empty command unbinds the key.
@@ -60,6 +64,8 @@ impl Default for Config {
             repeat: ["C-Up", "C-Down", "C-Left", "C-Right", "M-Up", "M-Down", "M-Left", "M-Right"].map(String::from).to_vec(),
             repeat_time: 500,
             copy_command: cfg!(target_os = "macos").then(|| "pbcopy".to_string()),
+            hints: true,
+            welcome: true,
             ssh: Ssh::default(),
             osc: Osc::default(),
             keys: BTreeMap::new(),
@@ -71,6 +77,57 @@ impl Default for Ssh {
     fn default() -> Self {
         Ssh { command: "ssh".into(), control_persist: "10m".into(), agent: true }
     }
+}
+
+/// The hosts an ssh configuration names (no patterns), and the files it
+/// includes.
+fn hosts_in(text: &str) -> (Vec<String>, Vec<String>) {
+    let (mut hosts, mut includes) = (Vec::new(), Vec::new());
+    for line in text.lines() {
+        let line = line.trim().replacen('=', " ", 1);
+        let mut words = line.split_whitespace();
+        match words.next().map(str::to_lowercase).as_deref() {
+            Some("host") => hosts.extend(words.map(|w| w.trim_matches('"')).filter(|w| !w.contains(['*', '?', '!'])).map(String::from)),
+            Some("include") => includes.extend(words.map(|w| w.trim_matches('"').to_string())),
+            _ => {}
+        }
+    }
+    (hosts, includes)
+}
+
+/// Hosts to offer on the welcome screen, from the user's ssh configuration.
+/// It is only read.
+pub fn ssh_hosts() -> Vec<String> {
+    let Some(home) = std::env::var_os("HOME").map(PathBuf::from) else { return vec![] };
+    let dir = home.join(".ssh");
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).map(|t| hosts_in(&t)).unwrap_or_default();
+    let (mut hosts, includes) = read(&dir.join("config"));
+    for inc in includes {
+        let path = match inc.strip_prefix("~/") {
+            Some(rest) => home.join(rest),
+            None => dir.join(&inc),
+        };
+        // One `*` in the file name is the only pattern followed.
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match name.split_once('*') {
+            Some((pre, post)) => {
+                let mut files: Vec<PathBuf> = std::fs::read_dir(path.parent().unwrap_or(&dir))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(pre) && n.to_string_lossy().ends_with(post)))
+                    .collect();
+                files.sort();
+                files.iter().for_each(|p| hosts.extend(read(p).0));
+            }
+            None => hosts.extend(read(&path).0),
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
+    hosts.retain(|h| seen.insert(h.clone()));
+    hosts.truncate(200);
+    hosts
 }
 
 pub fn config_path() -> Option<PathBuf> {
@@ -90,7 +147,7 @@ impl Config {
         cfg.prefix_bytes()?;
         for (k, v) in &cfg.keys {
             if !v.trim().is_empty() {
-                crate::command::parse_str(v).with_context(|| format!("binding for {k:?}"))?;
+                crate::command::parse_str(v).with_context(|| msg!("config.binding", key = k))?;
             }
         }
         Ok(cfg)
@@ -101,14 +158,14 @@ impl Config {
             return Ok(Self::default());
         };
         match std::fs::read_to_string(&path) {
-            Ok(text) => Self::parse(&text).with_context(|| format!("in {}", path.display())),
+            Ok(text) => Self::parse(&text).with_context(|| msg!("config.in_file", path = path.display())),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+            Err(e) => Err(e).with_context(|| msg!("config.reading", path = path.display())),
         }
     }
 
     pub fn prefix_bytes(&self) -> Result<Vec<u8>> {
-        keys::key_bytes(&self.prefix).with_context(|| format!("unsupported prefix key {:?}", self.prefix))
+        keys::key_bytes(&self.prefix).with_context(|| msg!("config.bad_prefix", key = &self.prefix))
     }
 
     pub fn bindings(&self) -> BTreeMap<String, String> {
@@ -136,11 +193,11 @@ pub fn runtime_dir() -> Result<PathBuf> {
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e).with_context(|| format!("creating {}", dir.display())),
+        Err(e) => return Err(e).with_context(|| msg!("io.creating", path = dir.display())),
     }
     let meta = std::fs::symlink_metadata(&dir)?;
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        bail!("{} must be a directory owned by you with mode 0700", dir.display());
+        fail!("config.runtime_dir", path = dir.display());
     }
     Ok(dir)
 }
@@ -151,9 +208,9 @@ pub fn state_dir() -> Result<PathBuf> {
         (Some(d), _, _) if !d.is_empty() => PathBuf::from(d),
         (_, Some(x), _) if !x.is_empty() => PathBuf::from(x).join("peermux"),
         (_, _, Some(h)) => PathBuf::from(h).join(".local/state/peermux"),
-        _ => bail!("no home directory"),
+        _ => fail!("config.no_home"),
     };
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| msg!("io.creating", path = dir.display()))?;
     Ok(dir)
 }
 
@@ -184,12 +241,19 @@ mod tests {
         let d = Config::default();
         assert_eq!(c.bindings(), d.bindings());
         assert_eq!((c.prefix, c.scrollback, c.split_inherits_route, c.mouse), (d.prefix, d.scrollback, d.split_inherits_route, d.mouse));
+        assert_eq!((c.hints, c.welcome), (d.hints, d.welcome));
         assert_eq!((c.repeat, c.repeat_time), (d.repeat, d.repeat_time));
         assert_eq!((c.ssh.command, c.ssh.control_persist, c.ssh.agent), (d.ssh.command, d.ssh.control_persist, d.ssh.agent));
         // Every default binding is a command that parses.
         for (key, cmd) in Config::default().bindings() {
             assert!(crate::command::parse_str(&cmd).is_ok(), "{key}: {cmd}");
         }
+    }
+
+    #[test]
+    fn hosts_from_an_ssh_configuration() {
+        let text = "Host alpha beta *.corp !gamma\n  HostName 10.0.0.1\nhost=delta\nInclude config.d/* \"~/more\"\nMatch host x\n# Host no\n";
+        assert_eq!(hosts_in(text), (vec!["alpha".to_string(), "beta".into(), "delta".into()], vec!["config.d/*".to_string(), "~/more".into()]));
     }
 
     #[test]

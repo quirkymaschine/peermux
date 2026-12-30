@@ -9,7 +9,7 @@ use crate::pty::{Pty, shell_argv};
 use crate::route::Route;
 use crate::ssh::{Ssh, run_quiet};
 use crate::term::Term;
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -148,7 +148,7 @@ struct Server {
 
 pub fn socket_path(name: &str) -> Result<PathBuf> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
-        bail!("invalid server name {name:?}");
+        fail!("server.invalid_name", name = name);
     }
     Ok(crate::config::runtime_dir()?.join(format!("{name}.sock")))
 }
@@ -157,10 +157,10 @@ pub async fn run(name: &str) -> Result<()> {
     let cfg = Config::load()?;
     let socket = socket_path(name)?;
     if UnixStream::connect(&socket).await.is_ok() {
-        bail!("a peermux server is already running on {}", socket.display());
+        fail!("server.already_running", path = socket.display());
     }
     let _ = std::fs::remove_file(&socket);
-    let listener = UnixListener::bind(&socket).with_context(|| format!("binding {}", socket.display()))?;
+    let listener = UnixListener::bind(&socket).with_context(|| msg!("io.binding", path = socket.display()))?;
     let (tx, mut rx) = mpsc::channel::<Event>(1024);
 
     let accept_tx = tx.clone();
@@ -405,10 +405,10 @@ impl Server {
 
     fn check_session_name(&self, name: &str) -> Result<()> {
         if name.is_empty() || name.contains([':', '.']) || name.chars().any(char::is_control) {
-            bail!("bad session name: {name:?}");
+            fail!("server.bad_session_name", name = name);
         }
         if self.sessions.iter().any(|s| s.name == name) {
-            bail!("duplicate session: {name}");
+            fail!("server.duplicate_session", name = name);
         }
         Ok(())
     }
@@ -451,7 +451,7 @@ impl Server {
                         SessionReq::Default if self.sessions.is_empty() => self.new_session(None, Route::local()),
                         SessionReq::Default => Ok(self.sessions[0].id),
                         SessionReq::Named(n) => {
-                            self.sessions.iter().find(|s| s.name == n).map(|s| s.id).ok_or_else(|| anyhow!("can't find session: {n}"))
+                            self.sessions.iter().find(|s| s.name == n).map(|s| s.id).ok_or_else(|| err!("server.no_session", name = n))
                         }
                         SessionReq::New(n) => self.new_session(n, Route::local()),
                     }
@@ -495,7 +495,7 @@ impl Server {
                     .iter()
                     .map(|s| {
                         let attached = self.clients.values().any(|c| c.attached && c.session == s.id);
-                        format!("{}: {} windows{}", s.name, s.windows.len(), if attached { " (attached)" } else { "" })
+                        msg!("server.session_line", name = &s.name, count = s.windows.len(), attached = attached)
                     })
                     .collect();
                 self.send(id, S2C::Sessions(lines));
@@ -581,7 +581,7 @@ impl Server {
         if self.sessions.is_empty() {
             if self.started {
                 for c in self.clients.values() {
-                    let _ = c.tx.send(S2C::Exit("[exited]".into()));
+                    let _ = c.tx.send(S2C::Exit(msg!("server.bye.exited")));
                 }
                 self.quit = true;
             }
@@ -885,7 +885,7 @@ impl Server {
     }
 
     fn note(&mut self, id: PaneId, msg: &str) {
-        let text = format!("\r\n\x1b[m\x1b[1;33m[peermux: {msg}]\x1b[m\r\n").into_bytes();
+        let text = format!("\r\n\x1b[m\x1b[1;33m{}\x1b[m\r\n", msg!("pane.note", message = msg)).into_bytes();
         if let Some(p) = self.panes.get_mut(&id) {
             p.term.feed(&text);
             self.to_viewers(id, S2C::Output { pane: id, data: text });
@@ -897,7 +897,7 @@ impl Server {
             p.stage = Stage::Dead;
             p.pty = None;
         }
-        self.note(id, &format!("{msg} — press Enter to reconnect"));
+        self.note(id, &msg!("pane.reconnect_hint", reason = msg));
     }
 
     // ---- pane lifecycle --------------------------------------------------
@@ -948,7 +948,7 @@ impl Server {
         p.hop = 0;
         let label = p.route.label();
         self.routes.extend(p.route.prefixes());
-        self.note(id, &format!("connecting to {label}"));
+        self.note(id, &msg!("pane.connecting", host = &label));
         self.connect_step(id);
     }
 
@@ -1074,8 +1074,8 @@ impl Server {
                 self.panes.get_mut(&id).unwrap().hop += 1;
                 return self.connect_step(id);
             }
-            (Stage::Connecting, _) => self.die(id, "could not connect"),
-            (Stage::Ssh, c) if c != Some(0) => self.die(id, "connection lost"),
+            (Stage::Connecting, _) => self.die(id, &msg!("pane.could_not_connect")),
+            (Stage::Ssh, c) if c != Some(0) => self.die(id, &msg!("pane.connection_lost")),
             (Stage::Local | Stage::Ssh, _) => self.close_pane(id),
             _ => return,
         }
@@ -1142,7 +1142,7 @@ impl Server {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.agent_spawned = false;
                     p.agent_live = false;
-                    self.die(id, "the remote session is gone");
+                    self.die(id, &msg!("pane.session_gone"));
                     self.sync();
                 }
             }
@@ -1171,7 +1171,7 @@ impl Server {
                 }
                 p.stage = Stage::Reconnecting;
                 waiting = true;
-                self.note(id, "connection lost; reconnecting (Enter to retry now)");
+                self.note(id, &msg!("pane.link_lost"));
             }
         }
         if waiting {
@@ -1246,7 +1246,7 @@ impl Server {
             self.sync();
         } else if self.pending.len() < 8 {
             self.next_id += 1;
-            let text = format!("a program on {from} asks to open {} — allow? (y/n)", route.label());
+            let text = msg!("server.osc_confirm", from = &from, target = route.label());
             for c in self.clients.values().filter(|c| c.attached) {
                 let _ = c.tx.send(S2C::Confirm { id: self.next_id, text: text.clone() });
             }
@@ -1316,11 +1316,11 @@ impl Server {
                     .windows
                     .iter()
                     .position(|w| Some(w.index) == self.sessions[self.cur].last_active)
-                    .ok_or_else(|| anyhow!("no last window"))?;
+                    .ok_or_else(|| err!("server.no_last_window"))?;
                 self.select(pos);
             }
             Command::SelectWindow(n) => {
-                let pos = self.sessions[self.cur].windows.iter().position(|w| w.index == n).ok_or_else(|| anyhow!("can't find window: {n}"))?;
+                let pos = self.sessions[self.cur].windows.iter().position(|w| w.index == n).ok_or_else(|| err!("server.no_window", index = n))?;
                 self.select(pos);
             }
             Command::KillPane => self.close_pane(focus),
@@ -1354,7 +1354,7 @@ impl Server {
             Command::BreakPane => {
                 let w = self.win();
                 if w.root.panes().len() < 2 {
-                    bail!("can't break with only one pane");
+                    fail!("server.break_one_pane");
                 }
                 w.root = std::mem::replace(&mut w.root, Node::Leaf(0)).remove(focus).unwrap();
                 w.zoomed = false;
@@ -1363,7 +1363,7 @@ impl Server {
             }
             Command::RespawnPane => match self.panes[&focus].stage {
                 Stage::Dead | Stage::Reconnecting => self.start_pane(focus),
-                _ => bail!("pane is still active"),
+                _ => fail!("server.pane_active"),
             },
             Command::NewSession(name) => {
                 let sid = self.new_session(name, Route::local())?;
@@ -1377,9 +1377,10 @@ impl Server {
                     SwitchTo::Next => (self.cur + 1) % n,
                     SwitchTo::Prev => (self.cur + n - 1) % n,
                     SwitchTo::Target { session, window } => {
-                        let i = self.sessions.iter().position(|s| s.name == session).ok_or_else(|| anyhow!("can't find session: {session}"))?;
+                        let i = self.sessions.iter().position(|s| s.name == session).ok_or_else(|| err!("server.no_session", name = &session))?;
                         if let Some(w) = window {
-                            let pos = self.sessions[i].windows.iter().position(|x| x.index == w).ok_or_else(|| anyhow!("can't find window: {w}"))?;
+                            let pos =
+                                self.sessions[i].windows.iter().position(|x| x.index == w).ok_or_else(|| err!("server.no_window", index = w))?;
                             self.cur = i;
                             self.select(pos);
                         }
@@ -1404,14 +1405,14 @@ impl Server {
             Command::SelectLayout(name) => {
                 let w = self.win();
                 let idx = match &name {
-                    Some(n) => LAYOUTS.iter().position(|l| l == n).ok_or_else(|| anyhow!("unknown layout: {n}"))?,
+                    Some(n) => LAYOUTS.iter().position(|l| l == n).ok_or_else(|| err!("server.unknown_layout", name = n))?,
                     None => (w.layout + 1) % LAYOUTS.len(),
                 };
                 w.root = Node::preset(LAYOUTS[idx], &w.root.panes()).unwrap();
                 w.layout = idx;
                 w.zoomed = false;
             }
-            other => bail!("not a server command: {other:?}"),
+            other => fail!("server.not_server_command", command = format!("{other:?}")),
         }
         Ok(())
     }
@@ -1420,7 +1421,7 @@ impl Server {
     /// stay with their agents and the saved state says where they are.
     fn shutdown(&mut self, kill: bool) {
         for c in self.clients.values() {
-            let _ = c.tx.send(S2C::Exit("[server exited]".into()));
+            let _ = c.tx.send(S2C::Exit(msg!("server.bye.server_exited")));
         }
         if kill {
             for (id, p) in &self.panes {

@@ -4,7 +4,7 @@
 use crate::config::{Config, runtime_dir};
 use crate::route::Route;
 use crate::ssh::Ssh;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::process::Stdio;
 
@@ -60,7 +60,7 @@ fn find_dist(dirs: &[PathBuf], os: &str, arch: &str) -> Option<PathBuf> {
 pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
     let route = Route::parse(target)?;
     if route.is_local() {
-        bail!("install needs a remote target");
+        fail!("install.needs_remote");
     }
     let cfg = Config::load()?;
     let ssh = Ssh::new(&cfg, &runtime_dir()?);
@@ -75,9 +75,9 @@ pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
         .stderr(Stdio::inherit())
         .output()
         .await
-        .context("running ssh")?;
+        .context(msg!("install.running_ssh"))?;
     if !out.status.success() {
-        bail!("could not reach {}", route.label());
+        fail!("install.unreachable", host = route.label());
     }
     let uname = String::from_utf8_lossy(&out.stdout);
     let mut parts = uname.split_whitespace();
@@ -89,14 +89,10 @@ pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
         None if ros == los && rarch == larch => std::env::current_exe()?,
         None => match find_dist(&dist_dirs(), ros, rarch) {
             Some(b) => b,
-            None => bail!(
-                "{} is {ros} {rarch} and this binary is {los} {larch}: build peermux for it (scripts/dist.sh in the source makes peermux-{ros}-{rarch}) and \
-                 point PEERMUX_DIST at the directory, or pass the file with --binary",
-                route.label()
-            ),
+            None => fail!("install.no_binary", host = route.label(), remote_os = ros, remote_arch = rarch, local_os = &los, local_arch = &larch),
         },
     };
-    let file = std::fs::File::open(&binary).with_context(|| format!("opening {}", binary.display()))?;
+    let file = std::fs::File::open(&binary).with_context(|| msg!("io.opening", path = binary.display()))?;
     let remote = r#"set -e; mkdir -p "$HOME/.local/bin"; cat > "$HOME/.local/bin/peermux.new"; chmod 755 "$HOME/.local/bin/peermux.new"; mv "$HOME/.local/bin/peermux.new" "$HOME/.local/bin/peermux"; "$HOME/.local/bin/peermux" agent --probe"#;
     let out = tokio::process::Command::new(&ssh.command)
         .args(base(&format!("sh -c '{remote}'")))
@@ -106,10 +102,10 @@ pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
         .await?;
     let answer = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() || !answer.starts_with("peermux-agent ") {
-        bail!("the copy to {} failed or the binary does not run there", route.label());
+        fail!("install.failed", host = route.label());
     }
-    println!("installed ~/.local/bin/peermux on {} ({}, {ros} {rarch})", route.label(), answer.trim());
-    println!("panes opened there from now on are held by the agent; restart the peermux server to re-check hosts it already knows");
+    println!("{}", msg!("install.done", host = route.label(), agent = answer.trim(), os = ros, arch = rarch));
+    println!("{}", msg!("install.done_note"));
     Ok(())
 }
 

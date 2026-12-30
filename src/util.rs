@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 /// Start this binary again as a background process in its own session, so it
 /// outlives the terminal (and the ssh connection) that started it.
 pub fn spawn_detached(args: &[&str], log: Option<&Path>) -> Result<()> {
-    let exe = std::env::current_exe().context("finding the peermux binary")?;
+    let exe = std::env::current_exe().context(msg!("util.find_binary"))?;
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null());
     match log.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
@@ -23,6 +23,6 @@ pub fn spawn_detached(args: &[&str], log: Option<&Path>) -> Result<()> {
             Ok(())
         });
     }
-    cmd.spawn().context("starting the background process")?;
+    cmd.spawn().context(msg!("util.spawn"))?;
     Ok(())
 }

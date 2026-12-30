@@ -16,13 +16,14 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
+use unicode_width::UnicodeWidthStr;
 use vt100::MouseProtocolMode;
 
 pub async fn connect(path: &Path, start: Option<&str>) -> Result<UnixStream> {
     if let Ok(s) = UnixStream::connect(path).await {
         return Ok(s);
     }
-    let Some(name) = start else { bail!("no peermux server on {}", path.display()) };
+    let Some(name) = start else { fail!("client.no_server", path = path.display()) };
     crate::util::spawn_detached(&["-L", name, "server"], Some(&path.with_extension("log")))?;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -30,7 +31,7 @@ pub async fn connect(path: &Path, start: Option<&str>) -> Result<UnixStream> {
             return Ok(s);
         }
     }
-    bail!("the peermux server did not start; see {}", path.with_extension("log").display())
+    fail!("client.server_not_started", log = path.with_extension("log").display())
 }
 
 /// What the terminal peermux was started in says about itself.
@@ -107,7 +108,7 @@ pub async fn open(name: &str, target: &str, absolute: bool) -> Result<()> {
     if let Some(sock) = std::env::var_os("PEERMUX") {
         let from_pane = std::env::var("PEERMUX_PANE").ok().and_then(|p| p.parse().ok());
         let mut s = connect(Path::new(&sock), None).await?;
-        println!("opened {}", open_on(&mut s, target, !absolute, from_pane).await?);
+        println!("{}", msg!("client.opened", target = open_on(&mut s, target, !absolute, from_pane).await?));
         return Ok(());
     }
     let info = probe_terminal();
@@ -115,14 +116,14 @@ pub async fn open(name: &str, target: &str, absolute: bool) -> Result<()> {
         let mode = if absolute { "abs" } else { "rel" };
         print!("\x1b]{};open;{};{}\x07", crate::term::OSC, mode, target);
         std::io::stdout().flush()?;
-        println!("asked peermux to open {} (confirm it there)", route.label());
+        println!("{}", msg!("client.asked_open", target = route.label()));
         return Ok(());
     }
     let path = socket_path(name)?;
     let mut s = connect(&path, Some(name)).await?;
     open_on(&mut s, target, false, None).await?;
     drop(s);
-    attach_with(name, SessionReq::Default, info).await
+    attach_with(name, SessionReq::Default, info, false).await
 }
 
 async fn open_on(s: &mut UnixStream, target: &str, relative: bool, from_pane: Option<PaneId>) -> Result<String> {
@@ -130,7 +131,7 @@ async fn open_on(s: &mut UnixStream, target: &str, relative: bool, from_pane: Op
     match read_frame::<_, S2C>(s).await? {
         Some(S2C::OpenResult(Ok(label))) => Ok(label),
         Some(S2C::OpenResult(Err(e))) => bail!("{e}"),
-        _ => bail!("unexpected answer from the server"),
+        _ => fail!("client.unexpected_answer"),
     }
 }
 
@@ -144,7 +145,7 @@ pub async fn list(name: &str) -> Result<()> {
     write_frame(&mut s, &C2S::List { proto: PROTO_VERSION }).await?;
     match read_frame::<_, S2C>(&mut s).await? {
         Some(S2C::Sessions(lines)) => lines.iter().for_each(|l| println!("{l}")),
-        _ => bail!("unexpected answer from the server"),
+        _ => fail!("client.unexpected_answer"),
     }
     Ok(())
 }
@@ -272,26 +273,33 @@ fn copy_out(cfg: &Config, text: String) -> Result<()> {
 
 pub async fn attach(name: &str, nest: bool, session: SessionReq) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        bail!("peermux needs a terminal");
+        fail!("client.needs_terminal");
     }
     let info = probe_terminal();
     if !nest && info.peermux {
-        bail!("this terminal is already a peermux pane: use `peermux open <host>` to open a tab next to it (or --nest to nest anyway)");
+        fail!("client.already_pane");
     }
-    attach_with(name, session, info).await
+    // The welcome screen is for a plain start, not for a named session.
+    let welcome = matches!(session, SessionReq::Default);
+    attach_with(name, session, info, welcome).await
 }
 
-async fn attach_with(name: &str, session: SessionReq, info: TermInfo) -> Result<()> {
+/// The rows the server lays panes and its bar out in: all but the hints bar.
+fn server_rows(hints: bool, rows: u16) -> u16 {
+    if hints && rows >= 4 { rows - 1 } else { rows }
+}
+
+async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: bool) -> Result<()> {
     let cfg = Config::load()?;
     let stream = connect(&socket_path(name)?, Some(name)).await?;
     let (mut rd, mut wr) = stream.into_split();
 
-    crossterm::terminal::enable_raw_mode().context("entering raw mode")?;
+    crossterm::terminal::enable_raw_mode().context(msg!("client.raw_mode"))?;
     let mut restore = Restore { outer: OUTER_OFF, kitty_ok: info.kitty };
     std::io::stdout().write_all(if info.kitty { b"\x1b[?1049h\x1b[>u" } else { b"\x1b[?1049h" })?;
     let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     let (cols, rows) = crossterm::terminal::size()?;
-    write_frame(&mut wr, &C2S::Hello { proto: PROTO_VERSION, rows, cols, kitty: info.kitty, session }).await?;
+    write_frame(&mut wr, &C2S::Hello { proto: PROTO_VERSION, rows: server_rows(cfg.hints, rows), cols, kitty: info.kitty, session }).await?;
 
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -319,6 +327,10 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo) -> Result<
     let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
 
     let mut ui = Ui::new(&cfg);
+    if welcome && cfg.welcome {
+        ui.hosts = crate::config::ssh_hosts();
+        ui.welcome();
+    }
     let mut scanner = Scanner::default();
     let mut effects = Vec::new();
     let mut repeat_seq = ui.repeat_seq;
@@ -329,7 +341,7 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo) -> Result<
         let flush = async { if scanner.pending() { tokio::time::sleep(Duration::from_millis(40)).await } else { std::future::pending().await } };
         tokio::select! {
             bytes = in_rx.recv() => {
-                let Some(bytes) = bytes else { bye = "[input closed]".to_string(); break };
+                let Some(bytes) = bytes else { bye = msg!("client.bye.input_closed"); break };
                 scanner.feed(&bytes);
                 while let Some(u) = scanner.next(false) {
                     ui.on_unit(&u, &mut effects);
@@ -341,7 +353,7 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo) -> Result<
                 }
             }
             msg = srv_rx.recv() => {
-                let Some(msg) = msg else { bye = "[lost server]".to_string(); break };
+                let Some(msg) = msg else { bye = msg!("client.bye.lost_server"); break };
                 ui.on_server(msg, &mut effects);
                 // Draw once for a burst of output.
                 for _ in 0..256 {
@@ -353,7 +365,7 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo) -> Result<
             }
             _ = winch.recv() => {
                 let (cols, rows) = crossterm::terminal::size()?;
-                effects.push(Effect::Send(C2S::Resize { rows, cols }));
+                effects.push(Effect::Send(C2S::Resize { rows: server_rows(cfg.hints, rows), cols }));
             }
             _ = tokio::time::sleep_until(repeat_until), if ui.mode == Mode::Repeat => ui.end_repeat(),
         }
@@ -366,7 +378,7 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo) -> Result<
                 Effect::Send(m) => write_frame(&mut wr, &m).await?,
                 Effect::Copy(text) => copy_out(&cfg, text)?,
                 Effect::Detach => {
-                    bye = "[detached]".to_string();
+                    bye = msg!("client.bye.detached");
                     break 'main;
                 }
                 Effect::Exit(reason) => {
@@ -435,7 +447,8 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     if w == 0 || h == 0 {
         return None;
     }
-    let body = h - 1;
+    let hints = ui.hints_on && h >= 4;
+    let body = h - 1 - hints as u16;
     let mut cursor = None;
 
     // Whatever no pane covers is a separator.
@@ -572,8 +585,12 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
     }
 
+    if let Mode::Welcome { input, sel } = &ui.mode {
+        cursor = welcome(ui, input, *sel, w, body, buf);
+    }
+
     // The bar.
-    let y = h - 1;
+    let y = body;
     let bar = Style::default().fg(BAR_FG).bg(BAR_BG);
     let chip = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
     let warn = Style::default().fg(Color::Black).bg(WARN).add_modifier(Modifier::BOLD);
@@ -616,13 +633,15 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             let note = match (mode, ui.focused_screen()) {
                 (Mode::Prefix, _) => Some((format!(" {} ", ui.prefix_name), chip)),
                 (Mode::Repeat, _) => Some((format!(" {}… ", ui.prefix_name), chip)),
-                (Mode::Copy(_), Some(s)) => Some((format!(" copy {}/{} ", s.scrollback(), s.scrollback_len()), warn)),
-                _ if ui.view.zoomed => Some((" zoom ".to_string(), warn)),
+                (Mode::Copy(_), Some(s)) => Some((format!(" {} ", msg!("bar.copy", offset = s.scrollback(), total = s.scrollback_len())), warn)),
+                _ if ui.view.zoomed => Some((format!(" {} ", msg!("bar.zoom")), warn)),
                 _ => None,
             };
             let (label, state) = ui.focused().map(|p| (format!(" {} ", p.label), p.state.clone())).unwrap_or_default();
             let dot = Style::default().fg(state_color(&state)).bg(BAR_BG);
-            let state = format!(" {state} ");
+            // The state's name in the user's language; its colour goes by
+            // the name the server uses.
+            let state = format!(" {} ", crate::i18n::lookup(&format!("state.{state}"), &[]).unwrap_or(state));
             let mut parts: Vec<(&str, Style)> = Vec::new();
             if let Some((text, style)) = &note {
                 parts.push((text, *style));
@@ -642,7 +661,87 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             row(buf, w - rw, &parts);
         }
     }
+    if hints {
+        let y = h - 1;
+        let bg = Color::Indexed(234);
+        let key = Style::default().fg(Color::White).bg(bg).add_modifier(Modifier::BOLD);
+        let label = Style::default().fg(Color::Indexed(245)).bg(bg);
+        put(buf, 0, y, &" ".repeat(w as usize), label);
+        let list = ui.hints();
+        let mut x = 0u16;
+        if let Some(lead) = &list.lead {
+            // Lit while peermux waits for the key after the prefix.
+            let style = if ui.mode == Mode::Prefix {
+                Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD)
+            };
+            let text = format!(" {lead} ");
+            put(buf, 0, y, &text, style);
+            x = text.width() as u16;
+        }
+        for (keys, what) in &list.items {
+            let need = (keys.width() + what.width() + 3) as u16;
+            if x + need > w {
+                break;
+            }
+            put(buf, x + 1, y, keys, key);
+            put(buf, x + 2 + keys.width() as u16, y, what, label);
+            x += need;
+        }
+    }
     cursor
+}
+
+/// The welcome screen, over the panes; returns where its cursor is.
+fn welcome(ui: &Ui, input: &str, sel: usize, w: u16, body: u16, buf: &mut Buffer) -> Option<Position> {
+    let plain = Style::default();
+    let dim = Style::default().fg(Color::Indexed(245));
+    for y in 0..body {
+        put(buf, 0, y, &" ".repeat(w as usize), plain);
+    }
+    if w < 20 || body < 6 {
+        return None;
+    }
+    let width = (w - 4).min(72);
+    let x0 = (w - width) / 2;
+    let items = ui.welcome_items(input);
+    let sel = sel.min(items.len().saturating_sub(1));
+    // Title, tagline, a gap, the input, a gap, the list, a gap, the footer.
+    let room = body.saturating_sub(7).max(1) as usize;
+    let shown = items.len().min(room);
+    let top = (body.saturating_sub(shown as u16 + 7) / 3).min(6);
+    put(buf, x0, top, "peermux", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    put(buf, x0 + 8, top, env!("CARGO_PKG_VERSION"), dim);
+    put(buf, x0, top + 1, &msg!("welcome.tagline"), dim);
+    let prompt = format!(" {} ", msg!("welcome.prompt"));
+    put(buf, x0, top + 3, &prompt, Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD));
+    let ix = x0 + prompt.width() as u16 + 1;
+    if input.is_empty() {
+        put(buf, ix, top + 3, &msg!("welcome.placeholder"), dim);
+    } else {
+        put(buf, ix, top + 3, input, plain);
+    }
+    let kinds = items.iter().map(|i| i.kind.width()).max().unwrap_or(0);
+    let first = sel.saturating_sub(shown.saturating_sub(1));
+    for (row, (i, item)) in items.iter().enumerate().skip(first).take(shown).enumerate() {
+        let y = top + 5 + row as u16;
+        let on = i == sel;
+        let line = if on { Style::default().fg(Color::Black).bg(ACCENT) } else { plain };
+        let side = if on { line } else { dim };
+        put(buf, x0, y, &" ".repeat(width as usize), line);
+        put(buf, x0 + 1, y, &item.kind, side);
+        put(buf, x0 + 3 + kinds as u16, y, &item.text, if on { line.add_modifier(Modifier::BOLD) } else { line });
+        let note = item.note.width() as u16;
+        if note > 0 && 4 + kinds as u16 + item.text.width() as u16 + note + 2 <= width {
+            put(buf, x0 + width - note - 1, y, &item.note, side);
+        }
+    }
+    let foot = top + 6 + shown as u16;
+    if foot < body {
+        put(buf, x0, foot, &msg!("welcome.footer"), dim);
+    }
+    Some(Position::new((ix + input.width() as u16).min(w - 1), top + 3))
 }
 
 #[cfg(test)]
@@ -651,7 +750,7 @@ mod tests {
 
     #[test]
     fn draws_panes_separator_and_status() {
-        let mut ui = Ui::new(&Config::default());
+        let mut ui = Ui::new(&Config::parse("hints = false").unwrap());
         let mut out = vec![];
         ui.on_server(S2C::Snapshot { pane: 1, rows: 3, cols: 5, data: b"left".to_vec() }, &mut out);
         ui.on_server(S2C::Snapshot { pane: 2, rows: 3, cols: 6, data: b"\x1b[31mright".to_vec() }, &mut out);
@@ -689,6 +788,28 @@ mod tests {
         let bar = (0..40).map(|x| buf[(x, 3)].symbol().to_string()).collect::<String>();
         assert_eq!(bar, format!(" 0 ▸0 zsh {:>30}", " db ● ssh "));
         assert_eq!(cursor, Some(Position::new(11, 0)));
+        // The hints bar takes the last row, under the bar; the welcome
+        // screen covers the panes.
+        ui.hints_on = true;
+        ui.hosts = vec!["alpha".into()];
+        ui.welcome();
+        let area = Rect::new(0, 0, 60, 16);
+        let mut buf = Buffer::empty(area);
+        let cursor = draw(&ui, area, &mut buf);
+        let line = |y: u16| (0..60).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
+        let all: Vec<String> = (0..16).map(line).collect();
+        assert!(all[14].starts_with(" 0 ▸0 zsh "), "{all:#?}");
+        assert!(all[15].starts_with(" ↑↓ move  Enter open  a-z type a host  Esc close"), "{all:#?}");
+        assert!(all.iter().any(|l| l.contains("Local shells and SSH hosts")), "{all:#?}");
+        assert!(all.iter().any(|l| l.contains("ssh") && l.contains("alpha") && l.contains("from your ssh config")), "{all:#?}");
+        assert!(!all.iter().any(|l| l.contains("left")), "{all:#?}");
+        let at = cursor.unwrap();
+        assert!(all[at.y as usize].contains("Open") && all[at.y as usize].contains("type a host, user@host"), "{all:#?}");
+        ui.mode = Mode::Normal;
+        let mut buf = Buffer::empty(area);
+        draw(&ui, area, &mut buf);
+        let last = (0..60).map(|x| buf[(x, 15)].symbol().to_string()).collect::<String>();
+        assert!(last.starts_with(" C-b  c new tab  S ssh host  F ssh from here  % \" split"), "{last}");
         // Smaller than the view: must not panic.
         let area = Rect::new(0, 0, 3, 2);
         draw(&ui, area, &mut Buffer::empty(area));

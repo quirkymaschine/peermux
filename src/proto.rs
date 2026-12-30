@@ -2,7 +2,7 @@
 //! server<->agent.
 
 use crate::command::Command;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -188,16 +188,16 @@ pub async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) ->
     }
     let len = u32::from_le_bytes(len) as usize;
     if len > MAX_FRAME {
-        bail!("frame of {len} bytes is too large");
+        fail!("proto.frame_too_large", len = len);
     }
     let mut body = vec![0u8; len];
-    r.read_exact(&mut body).await.context("truncated frame")?;
-    Ok(Some(postcard::from_bytes(&body).context("malformed frame")?))
+    r.read_exact(&mut body).await.context(msg!("proto.truncated"))?;
+    Ok(Some(postcard::from_bytes(&body).context(msg!("proto.malformed"))?))
 }
 
 pub fn check_proto(theirs: u32) -> Result<()> {
     if theirs != PROTO_VERSION {
-        bail!("protocol mismatch: ours {PROTO_VERSION}, theirs {theirs} (restart the peermux server or update the other side)");
+        fail!("proto.mismatch", ours = PROTO_VERSION, theirs = theirs);
     }
     Ok(())
 }

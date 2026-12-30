@@ -80,6 +80,26 @@ how it is held: grey dot local, blue ssh, green agent, yellow while
 connecting or reconnecting, red dead. Keys and commands are tmux's; the look
 is not.
 
+Under it, the **hints bar** says what the keys do right now:
+
+```
+ C-b  c new tab  S ssh host  F ssh from here  % " split  ←↑↓→ pane  d detach  ? all keys
+```
+
+After the prefix, in copy mode, in a prompt and so on, it changes to the keys
+that apply there. It follows your own bindings: a key you moved shows where
+it is now, one you removed is not offered. `hints = false` turns it off and
+gives the row back to the panes.
+
+## Welcome screen
+
+A plain `peermux` starts on a screen that lists what to open: the session you
+were in (Enter alone carries on), other sessions, a new local tab, a new
+session, and the hosts named in your `~/.ssh/config` (read, never written;
+`Include` is followed one level). Type to narrow the list, or type any target
+(`user@host`, `bastion>db`) and press Enter to open it. Escape closes it.
+`peermux attach -t`, `new` and `open` skip it; `welcome = false` turns it off.
+
 ## Sessions
 
 A server holds any number of sessions, each with its own windows; a client
@@ -141,6 +161,20 @@ protocol version and otherwise falls back to plain SSH panes.
 
 `~/.config/peermux/config.toml`; see `config.example.toml`. Sockets live in
 `/tmp/peermux-<uid>` (mode 0700), or `$PEERMUX_RUNTIME_DIR`.
+
+## Languages
+
+Every text peermux shows is a message in a catalogue, written in ICU
+MessageFormat 1 (`{name}`, `plural`, `select`, `selectordinal`).
+`locales/en.json` is built in. To translate, put `<lang>.json` (for example
+`fr.json`, or `pt_BR.json`) with the same keys in
+`~/.config/peermux/locales/` or in `$PEERMUX_LOCALE_DIR`; the language comes
+from `LC_ALL`, `LC_MESSAGES` or `LANG`, and any message a file lacks stays
+English. The formatter is peermux's own, not the ICU library: plural rules
+are built in for English-like languages, French and Portuguese, the Slavic
+languages, Arabic, Hebrew and the languages without plurals, and numbers are
+written without grouping. Command names, key names and `--help` are not
+translated.
 
 ## Not there yet
 
