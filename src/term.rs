@@ -8,35 +8,103 @@ use std::num::NonZeroU16;
 pub const OSC: &str = "7717";
 const MAX_REQUEST: usize = 1024;
 
+/// The kitty keyboard protocol flags a pane's program has asked for. The
+/// main and alternate screens each have their own stack.
+#[derive(Default, Clone, Debug)]
+pub struct Kitty {
+    main: Vec<u8>,
+    alt: Vec<u8>,
+}
+
+impl Kitty {
+    pub fn flags(&self, alt: bool) -> u8 {
+        (if alt { &self.alt } else { &self.main }).last().copied().unwrap_or(0)
+    }
+
+    /// Handle `CSI > f u` (push), `CSI < n u` (pop), `CSI = f ; m u` (set).
+    /// For the query `CSI ? u`, returns the flags to answer with.
+    pub fn csi(&mut self, alt: bool, i1: Option<u8>, params: &[&[u16]], c: char) -> Option<u8> {
+        if c != 'u' {
+            return None;
+        }
+        let p = |i: usize| params.get(i).and_then(|p| p.first()).copied();
+        let cur = self.flags(alt);
+        let stack = if alt { &mut self.alt } else { &mut self.main };
+        match i1 {
+            Some(b'>') => {
+                if stack.len() >= 16 {
+                    stack.remove(0);
+                }
+                stack.push(p(0).unwrap_or(0) as u8 & 31);
+            }
+            Some(b'<') => {
+                for _ in 0..p(0).unwrap_or(1).max(1) {
+                    stack.pop();
+                }
+            }
+            Some(b'=') => {
+                let f = p(0).unwrap_or(0) as u8 & 31;
+                let new = match p(1).unwrap_or(1) {
+                    2 => cur | f,
+                    3 => cur & !f,
+                    _ => f,
+                };
+                match stack.last_mut() {
+                    Some(top) => *top = new,
+                    None => stack.push(new),
+                }
+            }
+            Some(b'?') => return Some(cur),
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Callbacks for a parser that only mirrors a pane (the client's).
+#[derive(Default)]
+pub struct MirrorCb {
+    pub kitty: Kitty,
+}
+
+impl vt100::Callbacks for MirrorCb {
+    fn unhandled_csi(&mut self, screen: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, params: &[&[u16]], c: char) {
+        self.kitty.csi(screen.alternate_screen(), i1, params, c);
+    }
+}
+
+pub type Mirror = vt100::Parser<MirrorCb>;
+
 #[derive(Default)]
 struct Cb {
     replies: Vec<u8>,
     requests: Vec<Vec<String>>,
+    kitty: Kitty,
+    /// The user's terminal speaks the kitty protocol, so say so when asked.
+    kitty_ok: bool,
 }
 
 impl vt100::Callbacks for Cb {
-    fn unhandled_csi(
-        &mut self,
-        screen: &mut vt100::Screen,
-        i1: Option<u8>,
-        _i2: Option<u8>,
-        params: &[&[u16]],
-        c: char,
-    ) {
+    fn unhandled_csi(&mut self, screen: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, params: &[&[u16]], c: char) {
         let p0 = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+        if c == 'u' {
+            if let Some(flags) = self.kitty.csi(screen.alternate_screen(), i1, params, c)
+                && self.kitty_ok
+            {
+                self.replies.extend_from_slice(format!("\x1b[?{flags}u").as_bytes());
+            }
+            return;
+        }
         match (i1, c) {
             (None, 'n') if p0 == 5 => self.replies.extend_from_slice(b"\x1b[0n"),
             (None, 'n') if p0 == 6 => {
                 let (r, col) = screen.cursor_position();
-                self.replies
-                    .extend_from_slice(format!("\x1b[{};{}R", r + 1, col + 1).as_bytes());
+                self.replies.extend_from_slice(format!("\x1b[{};{}R", r + 1, col + 1).as_bytes());
             }
             (None, 'c') if p0 == 0 => self.replies.extend_from_slice(b"\x1b[?1;2c"),
             (Some(b'>'), 'c') if p0 == 0 => self.replies.extend_from_slice(b"\x1b[>84;0;0c"),
             // XTVERSION: how a peermux started inside a pane knows not to nest.
-            (Some(b'>'), 'q') if p0 == 0 => self.replies.extend_from_slice(
-                format!("\x1bP>|peermux {}\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes(),
-            ),
+            (Some(b'>'), 'q') if p0 == 0 => self.replies.extend_from_slice(format!("\x1bP>|peermux {}\x1b\\", env!("CARGO_PKG_VERSION")).as_bytes()),
             _ => {}
         }
     }
@@ -51,11 +119,7 @@ impl vt100::Callbacks for Cb {
         if rest.iter().map(|p| p.len()).sum::<usize>() > MAX_REQUEST || self.requests.len() >= 16 {
             return;
         }
-        let Ok(parts) = rest
-            .iter()
-            .map(|p| std::str::from_utf8(p).map(str::to_string))
-            .collect::<Result<Vec<_>, _>>()
-        else {
+        let Ok(parts) = rest.iter().map(|p| std::str::from_utf8(p).map(str::to_string)).collect::<Result<Vec<_>, _>>() else {
             return;
         };
         self.requests.push(parts);
@@ -82,15 +146,7 @@ fn nz(n: u16) -> NonZeroU16 {
 
 impl Term {
     pub fn new(rows: u16, cols: u16, scrollback: usize) -> Self {
-        Term {
-            parser: vt100::Parser::new_with_callbacks(
-                nz(rows),
-                nz(cols),
-                scrollback,
-                Cb::default(),
-            ),
-            resync_on_alt_exit: false,
-        }
+        Term { parser: vt100::Parser::new_with_callbacks(nz(rows), nz(cols), scrollback, Cb::default()), resync_on_alt_exit: false }
     }
 
     pub fn feed(&mut self, bytes: &[u8]) -> TermOut {
@@ -107,6 +163,10 @@ impl Term {
             self.resync_on_alt_exit = false;
         }
         out
+    }
+
+    pub fn set_kitty_ok(&mut self, ok: bool) {
+        self.parser.callbacks_mut().kitty_ok = ok;
     }
 
     pub fn resize(&mut self, rows: u16, cols: u16) {
@@ -159,14 +219,17 @@ impl Term {
             }
         }
         out.push_str(&self.parser.screen().state_formatted());
+        let flags = self.parser.callbacks().kitty.flags(self.parser.screen().alternate_screen());
+        if flags != 0 {
+            out.push_str(&format!("\x1b[={flags};1u"));
+        }
         out.into_bytes()
     }
 }
 
-/// Apply a snapshot to a plain parser (the client's, or the server's copy of
-/// an agent pane).
-pub fn plain_parser(rows: u16, cols: u16, scrollback: usize, data: &[u8]) -> vt100::Parser {
-    let mut p = vt100::Parser::new(nz(rows), nz(cols), scrollback);
+/// A mirror of a pane, built from a snapshot.
+pub fn mirror(rows: u16, cols: u16, scrollback: usize, data: &[u8]) -> Mirror {
+    let mut p = vt100::Parser::new_with_callbacks(nz(rows), nz(cols), scrollback, MirrorCb::default());
     p.process(data);
     p
 }
@@ -189,10 +252,7 @@ mod tests {
     fn osc_requests() {
         let mut t = Term::new(24, 80, 0);
         let out = t.feed(b"\x1b]7717;open;rel;db\x07x\x1b]7717;open;abs;a>b\x1b\\");
-        assert_eq!(
-            out.requests,
-            [vec!["open", "rel", "db"], vec!["open", "abs", "a>b"]]
-        );
+        assert_eq!(out.requests, [vec!["open", "rel", "db"], vec!["open", "abs", "a>b"]]);
         assert!(out.replies.is_empty());
         // Other OSC numbers, bad UTF-8, empty and oversized payloads are dropped.
         assert!(t.feed(b"\x1b]7718;open;rel;db\x07").requests.is_empty());
@@ -207,6 +267,26 @@ mod tests {
         assert_eq!(t.feed(b"en;rel;x\x07").requests, [vec!["open", "rel", "x"]]);
     }
 
+    #[test]
+    fn kitty_keyboard_flags() {
+        let mut t = Term::new(5, 20, 0);
+        // Asked before the terminal is known to support it: silence.
+        assert!(t.feed(b"\x1b[?u").replies.is_empty());
+        t.set_kitty_ok(true);
+        assert_eq!(t.feed(b"\x1b[?u").replies, b"\x1b[?0u");
+        assert_eq!(t.feed(b"\x1b[>1u\x1b[?u").replies, b"\x1b[?1u");
+        assert_eq!(t.feed(b"\x1b[=4;2u\x1b[?u").replies, b"\x1b[?5u");
+        assert_eq!(t.feed(b"\x1b[=1;3u\x1b[?u").replies, b"\x1b[?4u");
+        // The alternate screen has its own stack; a snapshot carries the flags.
+        assert_eq!(t.feed(b"\x1b[?1049h\x1b[?u").replies, b"\x1b[?0u");
+        t.feed(b"\x1b[>3u");
+        let m = mirror(5, 20, 0, &t.snapshot());
+        assert_eq!(m.callbacks().kitty.flags(true), 3);
+        assert_eq!(m.callbacks().kitty.flags(false), 0);
+        assert_eq!(t.feed(b"\x1b[<u\x1b[?1049l\x1b[?u").replies, b"\x1b[?4u");
+        assert_eq!(t.feed(b"\x1b[<5u\x1b[?u").replies, b"\x1b[?0u");
+    }
+
     fn text(p: &vt100::Screen) -> String {
         p.contents()
     }
@@ -219,25 +299,14 @@ mod tests {
         }
         t.feed(b"\x1b[31mred\x1b[m prompt$ ");
         let snap = t.snapshot();
-        let mut p = plain_parser(5, 20, 100, &snap);
+        let mut p = mirror(5, 20, 100, &snap);
         assert_eq!(text(p.screen()), text(t.screen()));
         assert_eq!(p.screen().cursor_position(), t.screen().cursor_position());
-        assert_eq!(
-            p.screen().cell(4, 0).unwrap().fgcolor(),
-            vt100::Color::Idx(1)
-        );
+        assert_eq!(p.screen().cell(4, 0).unwrap().fgcolor(), vt100::Color::Idx(1));
         // History: scroll all the way back and find the first line.
         p.screen_mut().set_scrollback(usize::MAX);
-        assert!(
-            p.screen().scrollback() >= 19,
-            "scrollback {}",
-            p.screen().scrollback()
-        );
-        assert!(
-            text(p.screen()).starts_with("line 0\nline 1\n"),
-            "{:?}",
-            text(p.screen())
-        );
+        assert!(p.screen().scrollback() >= 19, "scrollback {}", p.screen().scrollback());
+        assert!(text(p.screen()).starts_with("line 0\nline 1\n"), "{:?}", text(p.screen()));
         // The source was left at the bottom.
         assert_eq!(t.screen().scrollback(), 0);
     }
@@ -246,14 +315,14 @@ mod tests {
     fn snapshot_in_alternate_screen_resyncs_on_exit() {
         let mut t = Term::new(5, 20, 100);
         t.feed(b"shell\r\n\x1b[?1049h\x1b[Hvim");
-        let mut p = plain_parser(5, 20, 100, &t.snapshot());
+        let mut p = mirror(5, 20, 100, &t.snapshot());
         assert!(p.screen().alternate_screen());
         assert_eq!(text(p.screen()), "vim");
         assert!(!t.feed(b"x").resync);
         assert!(t.feed(b"\x1b[?1049l").resync);
         // Only once, and only if a snapshot was taken in the alternate screen.
         assert!(!t.feed(b"\x1b[?1049h\x1b[?1049l").resync);
-        p = plain_parser(5, 20, 100, &t.snapshot());
+        p = mirror(5, 20, 100, &t.snapshot());
         assert_eq!(text(p.screen()), "shell");
     }
 }

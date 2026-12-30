@@ -9,13 +9,7 @@ pub fn spawn_detached(args: &[&str], log: Option<&Path>) -> Result<()> {
     let exe = std::env::current_exe().context("finding the peermux binary")?;
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null());
-    match log.and_then(|p| {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(p)
-            .ok()
-    }) {
+    match log.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
         Some(f) => {
             cmd.stdout(f.try_clone()?).stderr(f);
         }

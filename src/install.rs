@@ -29,6 +29,34 @@ fn norm_arch(a: &str) -> &str {
     }
 }
 
+/// Where binaries for other platforms are looked for, named
+/// `peermux-<uname -s>-<arch>` as `scripts/dist.sh` makes them.
+fn dist_dirs() -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(d) = std::env::var_os("PEERMUX_DIST") {
+        dirs.push(PathBuf::from(d));
+    }
+    // Next to this binary, and `dist/` beside or above it (a source checkout).
+    if let Ok(exe) = std::env::current_exe() {
+        for (i, dir) in exe.ancestors().skip(1).take(4).enumerate() {
+            if i == 0 {
+                dirs.push(dir.to_path_buf());
+            }
+            dirs.push(dir.join("dist"));
+        }
+    }
+    let data =
+        std::env::var_os("XDG_DATA_HOME").map(PathBuf::from).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")));
+    if let Some(d) = data {
+        dirs.push(d.join("peermux/dist"));
+    }
+    dirs
+}
+
+fn find_dist(dirs: &[PathBuf], os: &str, arch: &str) -> Option<PathBuf> {
+    dirs.iter().map(|d| d.join(format!("peermux-{os}-{arch}"))).find(|p| p.is_file())
+}
+
 pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
     let route = Route::parse(target)?;
     if route.is_local() {
@@ -53,22 +81,22 @@ pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
     }
     let uname = String::from_utf8_lossy(&out.stdout);
     let mut parts = uname.split_whitespace();
-    let (ros, rarch) = (
-        parts.next().unwrap_or(""),
-        norm_arch(parts.next().unwrap_or("")),
-    );
+    let (ros, rarch) = (parts.next().unwrap_or(""), norm_arch(parts.next().unwrap_or("")));
     let (los, larch) = local_platform();
 
     let binary = match binary {
         Some(b) => b,
         None if ros == los && rarch == larch => std::env::current_exe()?,
-        None => bail!(
-            "{} is {ros} {rarch} and this binary is {los} {larch}: build peermux for that platform and pass it with --binary",
-            route.label()
-        ),
+        None => match find_dist(&dist_dirs(), ros, rarch) {
+            Some(b) => b,
+            None => bail!(
+                "{} is {ros} {rarch} and this binary is {los} {larch}: build peermux for it (scripts/dist.sh in the source makes peermux-{ros}-{rarch}) and \
+                 point PEERMUX_DIST at the directory, or pass the file with --binary",
+                route.label()
+            ),
+        },
     };
-    let file =
-        std::fs::File::open(&binary).with_context(|| format!("opening {}", binary.display()))?;
+    let file = std::fs::File::open(&binary).with_context(|| format!("opening {}", binary.display()))?;
     let remote = r#"set -e; mkdir -p "$HOME/.local/bin"; cat > "$HOME/.local/bin/peermux.new"; chmod 755 "$HOME/.local/bin/peermux.new"; mv "$HOME/.local/bin/peermux.new" "$HOME/.local/bin/peermux"; "$HOME/.local/bin/peermux" agent --probe"#;
     let out = tokio::process::Command::new(&ssh.command)
         .args(base(&format!("sh -c '{remote}'")))
@@ -78,18 +106,29 @@ pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
         .await?;
     let answer = String::from_utf8_lossy(&out.stdout);
     if !out.status.success() || !answer.starts_with("peermux-agent ") {
-        bail!(
-            "the copy to {} failed or the binary does not run there",
-            route.label()
-        );
+        bail!("the copy to {} failed or the binary does not run there", route.label());
     }
-    println!(
-        "installed ~/.local/bin/peermux on {} ({})",
-        route.label(),
-        answer.trim()
-    );
-    println!(
-        "panes opened there from now on are held by the agent; restart the peermux server to re-check hosts it already knows"
-    );
+    println!("installed ~/.local/bin/peermux on {} ({}, {ros} {rarch})", route.label(), answer.trim());
+    println!("panes opened there from now on are held by the agent; restart the peermux server to re-check hosts it already knows");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_the_binary_for_the_remote_platform() {
+        let dir = std::env::temp_dir().join(format!("peermux-dist-test-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("b")).unwrap();
+        std::fs::write(dir.join("b/peermux-Linux-x86_64"), "x").unwrap();
+        std::fs::create_dir_all(dir.join("a/peermux-Linux-arm64")).unwrap(); // a directory is not a binary
+        let dirs = [dir.join("a"), dir.join("b")];
+        assert_eq!(find_dist(&dirs, "Linux", "x86_64"), Some(dir.join("b/peermux-Linux-x86_64")));
+        assert_eq!(find_dist(&dirs, "Linux", "arm64"), None);
+        assert_eq!(find_dist(&dirs, "FreeBSD", "x86_64"), None);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(norm_arch("aarch64"), "arm64");
+        assert_eq!(norm_arch("amd64"), "x86_64");
+    }
 }

@@ -15,43 +15,38 @@ struct Env {
     dir: PathBuf,
     /// Use the real ssh, with the user's own keys and configuration.
     real: bool,
+    /// The test terminal answers the kitty keyboard protocol query.
+    kitty: bool,
 }
 
 struct Client {
     screen: Arc<Mutex<vt100::Parser>>,
-    writer: Box<dyn Write + Send>,
+    /// Everything the program wrote to the terminal.
+    raw: Arc<Mutex<Vec<u8>>>,
+    writer: Arc<Mutex<Box<dyn Write + Send>>>,
     child: Box<dyn Child + Send + Sync>,
     _master: Box<dyn MasterPty + Send>,
 }
 
 impl Env {
     fn new(config: &str) -> Env {
-        let dir = PathBuf::from(format!(
-            "/tmp/pmt-{}-{}",
-            std::process::id(),
-            N.fetch_add(1, Ordering::SeqCst)
-        ));
+        let dir = PathBuf::from(format!("/tmp/pmt-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
         let _ = std::fs::remove_dir_all(&dir);
-        for d in ["rt", "home", "ssh"] {
+        for d in ["rt", "home", "ssh", "state"] {
             std::fs::create_dir_all(dir.join(d)).unwrap();
         }
-        std::fs::set_permissions(
-            dir.join("rt"),
-            std::os::unix::fs::PermissionsExt::from_mode(0o700),
-        )
-        .unwrap();
+        std::fs::set_permissions(dir.join("rt"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let shim = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-ssh.sh");
-        std::fs::write(
-            dir.join("config.toml"),
-            format!("{config}\n[ssh]\ncommand = '{shim}'\n"),
-        )
-        .unwrap();
-        Env { dir, real: false }
+        std::fs::write(dir.join("config.toml"), format!("{}\n[ssh]\ncommand = '{shim}'\n", config.replace("@DIR@", &dir.to_string_lossy()))).unwrap();
+        Env { dir, real: false, kitty: false }
     }
 
     fn real() -> Env {
         let mut env = Env::new("");
-        std::fs::write(env.dir.join("config.toml"), "").unwrap();
+        // PEERMUX_TEST_SSH: an ssh command to use in place of `ssh`, such as
+        // a wrapper that passes `-F` for a test host.
+        let config = std::env::var("PEERMUX_TEST_SSH").map(|c| format!("[ssh]\ncommand = '{c}'\n")).unwrap_or_default();
+        std::fs::write(env.dir.join("config.toml"), config).unwrap();
         env.real = true;
         env
     }
@@ -75,6 +70,7 @@ impl Env {
         }
         cmd.env("PEERMUX_RUNTIME_DIR", self.dir.join("rt"));
         cmd.env("PEERMUX_CONFIG", self.dir.join("config.toml"));
+        cmd.env("PEERMUX_STATE_DIR", self.dir.join("state"));
         cmd.env("PEERMUX_AGENT_EXIT_WHEN_IDLE", "1");
         cmd.env("FAKE_SSH_DIR", self.dir.join("ssh"));
         cmd.cwd(&self.dir);
@@ -87,23 +83,17 @@ impl Env {
 
     fn run(&self, args: &[&str]) -> Client {
         let (rows, cols) = (24, 100);
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .unwrap();
+        let pair = native_pty_system().openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 }).unwrap();
         let child = pair.slave.spawn_command(self.command(args)).unwrap();
         drop(pair.slave);
-        let screen = Arc::new(Mutex::new(vt100::Parser::new(
-            rows.try_into().unwrap(),
-            cols.try_into().unwrap(),
-            0,
-        )));
+        let screen = Arc::new(Mutex::new(vt100::Parser::new(rows.try_into().unwrap(), cols.try_into().unwrap(), 0)));
         let mut reader = pair.master.try_clone_reader().unwrap();
         let sink = screen.clone();
+        let raw = Arc::new(Mutex::new(Vec::new()));
+        let raw_sink = raw.clone();
+        let writer: Arc<Mutex<Box<dyn Write + Send>>> = Arc::new(Mutex::new(pair.master.take_writer().unwrap()));
+        let answer = writer.clone();
+        let kitty = self.kitty;
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
             while let Ok(n) = reader.read(&mut buf) {
@@ -111,14 +101,28 @@ impl Env {
                     break;
                 }
                 sink.lock().unwrap().process(&buf[..n]);
+                raw_sink.lock().unwrap().extend_from_slice(&buf[..n]);
+                // Answer the start-up queries the way a terminal would.
+                if buf[..n].windows(3).any(|w| w == b"\x1b[c") {
+                    let reply: &[u8] = if kitty { b"\x1b[?0u\x1b[?62c" } else { b"\x1b[?62c" };
+                    let mut w = answer.lock().unwrap();
+                    let _ = w.write_all(reply);
+                    let _ = w.flush();
+                }
             }
         });
-        Client {
-            screen,
-            writer: pair.master.take_writer().unwrap(),
-            child,
-            _master: pair.master,
-        }
+        Client { screen, raw, writer, child, _master: pair.master }
+    }
+
+    /// Run to completion without a terminal and return what it printed.
+    fn output(&self, args: &[&str]) -> String {
+        let mut cmd = std::process::Command::new(BIN);
+        cmd.args(args)
+            .env("PEERMUX_RUNTIME_DIR", self.dir.join("rt"))
+            .env("PEERMUX_CONFIG", self.dir.join("config.toml"))
+            .env("PEERMUX_STATE_DIR", self.dir.join("state"));
+        let out = cmd.output().unwrap();
+        format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
     }
 
     fn ssh_log(&self) -> String {
@@ -132,14 +136,12 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self
-            .command(&["kill-server"])
-            .as_unix_command_line()
-            .map(|_| ());
+        let _ = self.command(&["kill-server"]).as_unix_command_line().map(|_| ());
         let mut cmd = std::process::Command::new(BIN);
         cmd.arg("kill-server")
             .env("PEERMUX_RUNTIME_DIR", self.dir.join("rt"))
-            .env("PEERMUX_CONFIG", self.dir.join("config.toml"));
+            .env("PEERMUX_CONFIG", self.dir.join("config.toml"))
+            .env("PEERMUX_STATE_DIR", self.dir.join("state"));
         let _ = cmd.output();
         std::thread::sleep(Duration::from_millis(200));
         let _ = std::fs::remove_dir_all(&self.dir);
@@ -152,8 +154,22 @@ impl Client {
     }
 
     fn send(&mut self, s: &str) {
-        self.writer.write_all(s.as_bytes()).unwrap();
-        self.writer.flush().unwrap();
+        let mut w = self.writer.lock().unwrap();
+        w.write_all(s.as_bytes()).unwrap();
+        w.flush().unwrap();
+    }
+
+    fn raw(&self) -> String {
+        String::from_utf8_lossy(&self.raw.lock().unwrap()).into_owned()
+    }
+
+    #[track_caller]
+    fn wait_raw(&self, needle: &str) {
+        let end = Instant::now() + Duration::from_secs(15);
+        while !self.raw().contains(needle) {
+            assert!(Instant::now() < end, "timed out waiting for {needle:?} in the terminal output; screen:\n{}", self.text());
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[track_caller]
@@ -184,11 +200,7 @@ impl Client {
     fn wait_exit(&mut self) {
         let end = Instant::now() + Duration::from_secs(10);
         while self.child.try_wait().unwrap().is_none() {
-            assert!(
-                Instant::now() < end,
-                "client did not exit; screen:\n{}",
-                self.text()
-            );
+            assert!(Instant::now() < end, "client did not exit; screen:\n{}", self.text());
             std::thread::sleep(Duration::from_millis(20));
         }
     }
@@ -200,7 +212,7 @@ const PREFIX: &str = "\x02";
 fn local_tabs_splits_detach_reattach() {
     let env = Env::new("");
     let mut c = env.attach();
-    c.wait_for("[peermux] 0:sh*");
+    c.wait_for("[0] 0:sh*");
     c.send("echo one-$((40+2))\r");
     c.wait_for("one-42");
 
@@ -213,21 +225,13 @@ fn local_tabs_splits_detach_reattach() {
 
     // Split: a separator appears and the new pane has the focus.
     c.send(&format!("{PREFIX}%"));
-    c.wait("separator", |t| {
-        t.lines().take(20).all(|l| l.chars().nth(50) == Some('│'))
-    });
+    c.wait("separator", |t| t.lines().take(20).all(|l| l.chars().nth(50) == Some('│')));
     c.send("echo three-$((2+1))\r");
-    c.wait("output in the right pane", |t| {
-        t.lines()
-            .any(|l| l.chars().skip(51).collect::<String>().contains("three-3"))
-    });
+    c.wait("output in the right pane", |t| t.lines().any(|l| l.chars().skip(51).collect::<String>().contains("three-3")));
     // Back to the left pane with an arrow; typing lands there.
     c.send(&format!("{PREFIX}\x1b[D"));
     c.send("echo four-$((2+2))\r");
-    c.wait("output in the left pane", |t| {
-        t.lines()
-            .any(|l| l.chars().take(50).collect::<String>().contains("four-4"))
-    });
+    c.wait("output in the left pane", |t| t.lines().any(|l| l.chars().take(50).collect::<String>().contains("four-4")));
 
     // Zoom hides the separator; again restores it.
     c.send(&format!("{PREFIX}z"));
@@ -266,7 +270,7 @@ fn local_tabs_splits_detach_reattach() {
 fn ssh_tab_and_tab_from_there() {
     let env = Env::new("[osc]\nallow = []\n");
     let mut c = env.attach();
-    c.wait_for("[peermux] 0:sh*");
+    c.wait_for("[0] 0:sh*");
 
     // Open a host: its password prompt shows up in the new tab.
     c.send(&format!("{PREFIX}S"));
@@ -297,17 +301,8 @@ fn ssh_tab_and_tab_from_there() {
     // db is reached through alpha's shared connection, which was not
     // authenticated a second time.
     let log = env.ssh_log();
-    assert!(
-        log.lines().any(|l| l.contains("ProxyCommand=")
-            && l.contains("-W [%h]:%p -- alpha")
-            && l.ends_with("-tt -- db")),
-        "{log}"
-    );
-    assert_eq!(
-        log.lines().filter(|l| l.ends_with("-fN -- alpha")).count(),
-        1,
-        "{log}"
-    );
+    assert!(log.lines().any(|l| l.contains("ProxyCommand=") && l.contains("-W [%h]:%p -- alpha") && l.ends_with("-tt -- db")), "{log}");
+    assert_eq!(log.lines().filter(|l| l.ends_with("-fN -- alpha")).count(), 1, "{log}");
 
     // Wrong password: the pane stays, and Enter tries again.
     c.send(&format!("{PREFIX}:new-window beta\r"));
@@ -315,9 +310,7 @@ fn ssh_tab_and_tab_from_there() {
     c.send("wrong\r");
     c.wait_for("could not connect");
     c.send("\r");
-    c.wait("second prompt", |t| {
-        t.matches("beta password:").count() == 2
-    });
+    c.wait("second prompt", |t| t.matches("beta password:").count() == 2);
     c.send("secret\r");
     c.wait_for("\"beta\" ssh");
 
@@ -340,7 +333,7 @@ fn ssh_tab_and_tab_from_there() {
 fn no_nesting_requests_go_to_the_outer_peermux() {
     let env = Env::new("");
     let mut c = env.attach();
-    c.wait_for("[peermux] 0:sh*");
+    c.wait_for("[0] 0:sh*");
 
     // Started inside a pane, peermux refuses to nest. Without the
     // environment variable it still finds out, by asking the terminal.
@@ -353,7 +346,7 @@ fn no_nesting_requests_go_to_the_outer_peermux() {
     c.wait_for("asks to open gamma");
     c.send("n");
     c.wait("prompt gone", |t| !t.contains("asks to open gamma"));
-    assert!(c.status().starts_with("[peermux] 0:sh* "), "{}", c.status());
+    assert!(c.status().starts_with("[0] 0:sh* "), "{}", c.status());
     c.send("clear; env -u PEERMUX -u PEERMUX_PANE peermux open gamma\r");
     c.wait_for("asks to open gamma");
     c.send("y");
@@ -364,14 +357,12 @@ fn no_nesting_requests_go_to_the_outer_peermux() {
     // and never without the question.
     c.send(&format!("{PREFIX}0"));
     c.wait_for("0:sh*");
-    c.send("clear; printf '\\033]7717;open;abs;-oProxyCommand=evil\\007\\033]7717;run;abs;x\\007\\033]7717;open;rel;local\\007'; echo done-$((1+1))\r");
+    c.send(
+        "clear; printf '\\033]7717;open;abs;-oProxyCommand=evil\\007\\033]7717;run;abs;x\\007\\033]7717;open;rel;local\\007'; echo done-$((1+1))\r",
+    );
     c.wait_for("done-2");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(
-        c.status().starts_with("[peermux] 0:sh* 1:gamma- "),
-        "{}",
-        c.status()
-    );
+    assert!(c.status().starts_with("[0] 0:sh* 1:gamma- "), "{}", c.status());
 
     // With the socket at hand (a local pane) no question is needed.
     c.send("clear; peermux open delta\r");
@@ -384,7 +375,7 @@ fn agent_pane_survives_a_dropped_link() {
     let env = Env::new("");
     env.touch("agent.omega");
     let mut c = env.attach();
-    c.wait_for("[peermux] 0:sh*");
+    c.wait_for("[0] 0:sh*");
     c.send(&format!("{PREFIX}Somega\r"));
     c.wait_for("omega password:");
     c.send("secret\r");
@@ -396,10 +387,7 @@ fn agent_pane_survives_a_dropped_link() {
     env.touch("down");
     std::fs::remove_file(env.dir.join("ssh/master.omega")).unwrap();
     let pid = std::fs::read_to_string(env.dir.join("ssh/bridge.pid")).unwrap();
-    std::process::Command::new("kill")
-        .arg(pid.trim())
-        .status()
-        .unwrap();
+    std::process::Command::new("kill").arg(pid.trim()).status().unwrap();
     c.wait_for("\"omega\" reconnecting");
     std::thread::sleep(Duration::from_millis(1500));
     assert!(c.status().contains("reconnecting"));
@@ -427,20 +415,204 @@ fn agent_pane_survives_a_dropped_link() {
     c.wait_for("\"plain\" ssh");
 }
 
+#[test]
+fn sessions() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for("[0] 0:sh*");
+    c.send("echo first-$((1+1))\r");
+    c.wait_for("first-2");
+
+    // A second session, by name, from the command prompt.
+    c.send(&format!("{PREFIX}:new-session -s work\r"));
+    c.wait_for("[work] 0:sh*");
+    assert!(!c.text().contains("first-2"));
+    c.send("echo second-$((1+1))\r");
+    c.wait_for("second-2");
+    c.send(&format!("{PREFIX}:new-session -s work\r"));
+    c.wait_for("duplicate session: work");
+
+    // Switch back and forth; the tree lists both.
+    c.send(&format!("{PREFIX}("));
+    c.wait_for("[0] 0:sh*");
+    c.wait_for("first-2");
+    c.send(&format!("{PREFIX}s"));
+    c.wait_for("work: 1 windows");
+    c.send("jj\r");
+    c.wait_for("[work] 0:sh*");
+    c.wait_for("second-2");
+    c.send(&format!("{PREFIX}$"));
+    c.wait_for("(rename-session)");
+    c.send("play\r");
+    c.wait_for("[play] 0:sh*");
+
+    // Another client can sit in the other session; `ls` shows who is where.
+    let mut other = env.run(&["attach", "-t", "0"]);
+    other.wait_for("[0] 0:sh*");
+    other.wait_for("first-2");
+    let ls = env.output(&["ls"]);
+    assert_eq!(ls.trim(), "0: 1 windows (attached)\nplay: 1 windows (attached)");
+    let missing = env.run(&["attach", "-t", "nope"]);
+    missing.wait_for("can't find session: nope");
+
+    // Ending a session moves its client to one that is left.
+    c.send("exit\r");
+    c.wait_for("[0] 0:sh*");
+    assert_eq!(env.output(&["ls"]).trim(), "0: 1 windows (attached)");
+    other.send(&format!("{PREFIX}d"));
+    other.wait_exit();
+
+    // `new` from the command line.
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    let fresh = env.run(&["new", "-s", "third"]);
+    fresh.wait_for("[third] 0:sh*");
+    // In the same server, next to the session that was there.
+    assert_eq!(env.output(&["ls"]).trim(), "0: 1 windows\nthird: 1 windows (attached)");
+}
+
+#[test]
+fn a_new_server_picks_up_panes_held_by_agents() {
+    let env = Env::new("");
+    env.touch("agent.omega");
+    let mut c = env.attach();
+    c.wait_for("[0] 0:sh*");
+    c.send(&format!("{PREFIX}Somega\r"));
+    c.wait_for("omega password:");
+    c.send("secret\r");
+    c.wait_for("\"omega\" agent");
+    c.send("KEEP=kept; echo on-$FAKE_HOST-$((1+1))\r");
+    c.wait_for("on-omega-2");
+    c.send(&format!("{PREFIX}\""));
+    c.wait("split", |t| t.contains('─'));
+    c.send("echo lower-$((1+1))\r");
+    c.wait_for("lower-2");
+    c.send(&format!("{PREFIX},"));
+    c.send("remote\r");
+    c.wait_for("1:remote*");
+
+    // The server dies without a chance to tidy up.
+    let pid = std::fs::read_to_string(env.dir.join("rt/default.pid")).unwrap();
+    std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+    c.wait_exit();
+
+    // A new one finds the remote window as it was: both panes, their
+    // screens and their shells. The local window is gone with the old server.
+    let mut c = env.attach();
+    c.wait_for("1:remote*");
+    c.wait_for("\"omega\" agent");
+    c.wait_for("on-omega-2");
+    c.wait_for("lower-2");
+    assert!(c.text().contains('─'));
+    assert!(!c.status().contains("0:sh"), "{}", c.status());
+    c.send(&format!("{PREFIX}\x1b[A"));
+    c.send("echo still-$KEEP\r");
+    c.wait_for("still-kept");
+    // New panes do not collide with the ones picked up.
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("0:sh*");
+
+    // Stopping it on purpose ends the remote panes too: nothing to pick up.
+    c.send(&format!("{PREFIX}:kill-server\r"));
+    c.wait_exit();
+    assert!(!env.dir.join("state/default.json").exists());
+    let c = env.attach();
+    c.wait_for("[0] 0:sh*");
+    assert!(!c.status().contains("remote"));
+}
+
+#[test]
+fn layouts_copy_mode_and_mouse() {
+    let env = Env::new("mouse = true\ncopy_command = 'cat > @DIR@/clip'\n");
+    let mut c = env.attach();
+    c.wait_for("[0] 0:sh*");
+    c.send(&format!("{PREFIX}%"));
+    c.wait("split", |t| t.contains('│'));
+    c.send(&format!("{PREFIX}\""));
+    c.wait("second split", |t| t.contains('─'));
+
+    // next-layout: three even columns.
+    c.send(&format!("{PREFIX} "));
+    c.wait("even-horizontal", |t| t.lines().take(23).all(|l| l.chars().nth(33) == Some('│') && l.chars().nth(67) == Some('│')));
+    // Then three even rows.
+    c.send(&format!("{PREFIX} "));
+    c.wait("even-vertical", |t| !t.contains('│') && t.lines().filter(|l| l.starts_with("────")).count() == 2);
+    c.send(&format!("{PREFIX}:select-layout tiled\r"));
+    c.wait("tiled", |t| t.contains('┼') || (t.contains('│') && t.contains('─')));
+    c.send(&format!("{PREFIX}:select-layout nope\r"));
+    c.wait_for("unknown layout: nope");
+
+    // Copy mode: select a word on the line above and copy it.
+    c.send(&format!("{PREFIX}:select-layout even-vertical\r"));
+    c.wait("even-vertical again", |t| !t.contains('│'));
+    c.send("clear; echo alpha beta-$((40+2)) gamma\r");
+    c.wait_for("alpha beta-42 gamma");
+    c.send(&format!("{PREFIX}[k0wve"));
+    c.send("llllllly");
+    c.wait_for("copied 7 characters");
+    let end = Instant::now() + Duration::from_secs(5);
+    while std::fs::read_to_string(env.dir.join("clip")).unwrap_or_default() != "beta-42" {
+        assert!(Instant::now() < end, "clip: {:?}", std::fs::read_to_string(env.dir.join("clip")));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // The terminal's clipboard gets it too (OSC 52, base64).
+    c.wait_raw("\x1b]52;c;YmV0YS00Mg==\x07");
+
+    // Mouse: a click in the top pane moves the focus there.
+    c.send("clear\r");
+    c.send("\x1b[<0;10;2M\x1b[<0;10;2m");
+    c.send("echo top-$((1+1))\r");
+    c.wait("typing lands in the top pane", |t| t.lines().take(7).any(|l| l.contains("top-2")));
+    // A click on a window in the status line selects it.
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("0:sh- 1:sh*");
+    c.send("\x1b[<0;6;24M\x1b[<0;6;24m");
+    c.wait_for("0:sh* 1:sh-");
+}
+
+#[test]
+fn kitty_keyboard_protocol_passes_through() {
+    let mut env = Env::new("");
+    env.kitty = true;
+    let mut c = env.attach();
+    c.wait_for("[0] 0:sh*");
+    // A program turns the protocol on: the real terminal is told.
+    c.send("printf '\\033[>1u'; cat -v\r");
+    c.wait_raw("\x1b[=1;1u");
+    // Keys now arrive encoded, and go to the program as they are.
+    c.send("\x1b[97;5u\r");
+    c.wait_for("^[[97;5u");
+    // The prefix arrives encoded too and still works with one press; while
+    // peermux reads the next key the terminal is back in the plain encoding.
+    c.send("\x1b[98;5u");
+    c.wait_raw("\x1b[=0;1u");
+    c.send("c");
+    c.wait_for("0:sh- 1:sh*");
+    // The new window's shell asked for nothing; the first still has it.
+    c.send(&format!("{PREFIX}p"));
+    c.wait_for("0:sh* 1:sh-");
+    c.wait("protocol back on", |_| c.raw().matches("\x1b[=1;1u").count() >= 2);
+    // A literal prefix reaches the program in the encoding it asked for.
+    c.send("\x1b[98;5u");
+    c.send(&format!("{PREFIX}\r"));
+    c.wait_for("^[[98;5u");
+    // On the way out the terminal gets its own keyboard mode back.
+    c.send("\x1b[98;5u");
+    c.send("d");
+    c.wait_exit();
+    assert!(c.raw().ends_with("[detached]\r\n") && c.raw().contains("\x1b[<u"), "{:?}", &c.raw()[c.raw().len().saturating_sub(80)..]);
+}
+
 /// Against a real host: `PEERMUX_TEST_HOST=user@host cargo test -- --ignored real_ssh`.
 /// The host must accept this machine's key without a prompt.
 #[test]
 #[ignore]
 fn real_ssh() {
     let host = std::env::var("PEERMUX_TEST_HOST").expect("set PEERMUX_TEST_HOST");
-    let remote = |t: &str, tag: &str| {
-        t.split(&format!("{tag}-2-"))
-            .nth(1)
-            .is_some_and(|r| r.starts_with(|c: char| c.is_ascii_hexdigit()))
-    };
+    let remote = |t: &str, tag: &str| t.split(&format!("{tag}-2-")).nth(1).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_hexdigit()));
     let env = Env::real();
     let mut c = env.attach();
-    c.wait_for("[peermux] 0:");
+    c.wait_for("[0] 0:");
     c.send(&format!("{PREFIX}S{host}\r"));
     c.wait("a connected pane", |t| {
         let l = t.lines().last().unwrap_or("").trim_end().to_string();
@@ -463,16 +635,12 @@ fn real_ssh() {
     if let Ok(host2) = std::env::var("PEERMUX_TEST_HOST2") {
         c.send(&format!("{PREFIX}F{host2}\r"));
         c.wait("the new tab", |t| t.contains('›'));
-        c.wait("ssh state", |t| {
-            t.lines().last().unwrap_or("").trim_end().ends_with(" ssh")
-        });
+        c.wait("ssh state", |t| t.lines().last().unwrap_or("").trim_end().ends_with(" ssh"));
         // Whatever shell that host has: the command and its output. Give
         // its console a moment; some drop what is typed while they start.
         std::thread::sleep(Duration::from_secs(3));
         c.send("echo behind-bastion\r");
-        c.wait("a shell behind the bastion", |t| {
-            t.matches("behind-bastion").count() >= 2
-        });
+        c.wait("a shell behind the bastion", |t| t.matches("behind-bastion").count() >= 2);
     }
     c.send(&format!("{PREFIX}:kill-server\r"));
     c.wait_exit();
@@ -490,32 +658,81 @@ fn install_copies_the_binary_and_checks_it_runs() {
         .env("HOME", env.dir.join("home"))
         .env("PEERMUX_RUNTIME_DIR", env.dir.join("rt"))
         .env("PEERMUX_CONFIG", env.dir.join("config.toml"))
+        .env("PEERMUX_STATE_DIR", env.dir.join("state"))
         .env("FAKE_SSH_DIR", env.dir.join("ssh"));
     let out = cmd.output().unwrap();
-    let text = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let text = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
     assert!(out.status.success(), "{text}");
-    assert!(
-        text.contains("installed ~/.local/bin/peermux on zeta (peermux-agent 1)"),
-        "{text}"
-    );
+    assert!(text.contains("installed ~/.local/bin/peermux on zeta (peermux-agent "), "{text}");
     let copy = env.dir.join("home/.local/bin/peermux");
-    assert_eq!(
-        std::fs::read(copy).unwrap().len(),
-        std::fs::read(BIN).unwrap().len()
-    );
+    assert_eq!(std::fs::read(copy).unwrap().len(), std::fs::read(BIN).unwrap().len());
+
+    // A host of another kind gets the binary built for it, if there is one.
+    env.touch("agent.linux");
+    env.touch("master.linux");
+    std::fs::write(env.dir.join("ssh/uname.linux"), "Linux riscv64\n").unwrap();
+    let dist = env.dir.join("dist");
+    std::fs::create_dir_all(&dist).unwrap();
+    let run = |cmd: &mut std::process::Command| {
+        let out = cmd.args(["install", "linux"]).env("PEERMUX_DIST", &dist).env("XDG_DATA_HOME", env.dir.join("data")).output().unwrap();
+        (out.status.success(), format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr)))
+    };
+    let base = || {
+        let mut cmd = std::process::Command::new(BIN);
+        cmd.env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", env.dir.join("home"))
+            .env("PEERMUX_RUNTIME_DIR", env.dir.join("rt"))
+            .env("PEERMUX_CONFIG", env.dir.join("config.toml"))
+            .env("PEERMUX_STATE_DIR", env.dir.join("state"))
+            .env("FAKE_SSH_DIR", env.dir.join("ssh"));
+        cmd
+    };
+    let (ok, text) = run(&mut base());
+    assert!(!ok && text.contains("linux is Linux riscv64") && text.contains("peermux-Linux-riscv64"), "{text}");
+    // (The stand-in host is really this machine, so the "other" binary is a
+    // marked copy of this one.)
+    let mut marked = std::fs::read(BIN).unwrap();
+    marked.extend_from_slice(b"marked");
+    std::fs::write(dist.join("peermux-Linux-riscv64"), &marked).unwrap();
+    let (ok, text) = run(&mut base());
+    assert!(ok && text.contains("installed ~/.local/bin/peermux on linux (peermux-agent ") && text.contains("Linux riscv64"), "{text}");
+    assert_eq!(std::fs::read(env.dir.join("home/.local/bin/peermux")).unwrap().len(), marked.len());
 
     // Not a remote target, or a bad one: refused before anything is run.
     for bad in ["local", "a b"] {
         let mut cmd = std::process::Command::new(BIN);
         cmd.args(["install", bad])
             .env("PEERMUX_RUNTIME_DIR", env.dir.join("rt"))
-            .env("PEERMUX_CONFIG", env.dir.join("config.toml"));
+            .env("PEERMUX_CONFIG", env.dir.join("config.toml"))
+            .env("PEERMUX_STATE_DIR", env.dir.join("state"));
         assert!(!cmd.output().unwrap().status.success());
     }
+}
+
+/// Against a real host that has peermux installed: a pane there outlives
+/// the local server. `PEERMUX_TEST_HOST=user@host cargo test -- --ignored real_restore`.
+#[test]
+#[ignore]
+fn real_restore() {
+    let host = std::env::var("PEERMUX_TEST_HOST").expect("set PEERMUX_TEST_HOST");
+    let env = Env::real();
+    let mut c = env.attach();
+    c.wait_for("[0] 0:sh*");
+    c.send(&format!("{PREFIX}S{host}\r"));
+    c.wait("an agent pane", |t| t.lines().last().is_some_and(|l| l.trim_end().ends_with(" agent")));
+    c.send("KEEP=kept; echo marker-$((20+3))\r");
+    c.wait_for("marker-23");
+    let pid = std::fs::read_to_string(env.dir.join("rt/default.pid")).unwrap();
+    std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+    c.wait_exit();
+
+    let mut c = env.attach();
+    c.wait_for("marker-23");
+    c.wait("an agent pane again", |t| t.lines().last().is_some_and(|l| l.trim_end().ends_with(" agent")));
+    c.send("echo still-$KEEP\r");
+    c.wait_for("still-kept");
+    c.send("exit\r");
 }
 
 /// Against a real host that has peermux installed (`peermux install`):
@@ -526,13 +743,11 @@ fn real_agent() {
     let host = std::env::var("PEERMUX_TEST_HOST").expect("set PEERMUX_TEST_HOST");
     let state = |c: &Client, s: &str| {
         let want = format!(" {s}");
-        c.wait(s, |t| {
-            t.lines().last().unwrap_or("").trim_end().ends_with(&want)
-        });
+        c.wait(s, |t| t.lines().last().unwrap_or("").trim_end().ends_with(&want));
     };
     let env = Env::real();
     let mut c = env.attach();
-    c.wait_for("[peermux] 0:");
+    c.wait_for("[0] 0:");
     c.send(&format!("{PREFIX}S{host}\r"));
     state(&c, "agent");
     c.send("KEEP=kept; echo one-$((1+1))-$SSH_CONNECTION\r");
@@ -547,14 +762,7 @@ fn real_agent() {
         .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("cm-"))
         .expect("a control socket");
     let ok = std::process::Command::new("ssh")
-        .args([
-            "-o",
-            &format!("ControlPath={}", control.display()),
-            "-O",
-            "exit",
-            "--",
-            &host,
-        ])
+        .args(["-o", &format!("ControlPath={}", control.display()), "-O", "exit", "--", &host])
         .output()
         .unwrap()
         .status

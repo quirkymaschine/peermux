@@ -13,12 +13,7 @@ pub struct Pty {
 }
 
 fn size(rows: u16, cols: u16) -> PtySize {
-    PtySize {
-        rows: rows.max(1),
-        cols: cols.max(1),
-        pixel_width: 0,
-        pixel_height: 0,
-    }
+    PtySize { rows: rows.max(1), cols: cols.max(1), pixel_width: 0, pixel_height: 0 }
 }
 
 impl Pty {
@@ -33,9 +28,7 @@ impl Pty {
         on_output: impl Fn(Vec<u8>) + Send + 'static,
         on_exit: impl FnOnce(Option<u32>) + Send + 'static,
     ) -> Result<Pty> {
-        let pair = native_pty_system()
-            .openpty(size(rows, cols))
-            .context("opening a pty")?;
+        let pair = native_pty_system().openpty(size(rows, cols)).context("opening a pty")?;
         let mut cmd = CommandBuilder::new(&argv[0]);
         cmd.args(&argv[1..]);
         cmd.env("TERM", "xterm-256color");
@@ -46,10 +39,7 @@ impl Pty {
         if let Some(home) = std::env::var_os("HOME") {
             cmd.cwd(home);
         }
-        let mut child = pair
-            .slave
-            .spawn_command(cmd)
-            .with_context(|| format!("starting {}", argv[0]))?;
+        let mut child = pair.slave.spawn_command(cmd).with_context(|| format!("starting {}", argv[0]))?;
         drop(pair.slave);
         let killer = child.clone_killer();
         let mut reader = pair.master.try_clone_reader()?;
@@ -79,11 +69,7 @@ impl Pty {
                 }
             }
         });
-        Ok(Pty {
-            master: pair.master,
-            input,
-            killer,
-        })
+        Ok(Pty { master: pair.master, input, killer })
     }
 
     pub fn write(&self, data: &[u8]) {
@@ -103,9 +89,6 @@ impl Drop for Pty {
 
 /// The user's login shell.
 pub fn shell_argv() -> Vec<String> {
-    let shell = std::env::var("SHELL")
-        .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "/bin/sh".into());
+    let shell = std::env::var("SHELL").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| "/bin/sh".into());
     vec![shell, "-l".into()]
 }

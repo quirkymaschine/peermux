@@ -10,6 +10,9 @@ peermux                      # attach (starts the server if needed)
 peermux open db              # open a host as a tab
 peermux open 'bastion>db'    # a host behind a bastion (any number of hops)
 peermux install db           # optional: let db hold its panes across disconnects
+peermux new -s work          # another session in the same server
+peermux attach -t work
+peermux ls
 peermux kill-server
 ```
 
@@ -25,10 +28,13 @@ The defaults are tmux's. Prefix `C-b`, then:
 | `0`–`9`, `n`, `p`, `l`, `'` | select window |
 | `z` | zoom |
 | `x`, `&` | kill pane, kill window (asks) |
-| `C-arrow`, `M-arrow` | resize by 1, by 5 |
+| `C-arrow`, `M-arrow` | resize by 1, by 5; press again without the prefix |
+| `Space`, `M-1`…`M-5` | next layout; even-horizontal, even-vertical, main-horizontal, main-vertical, tiled |
 | `{` `}` `!` | swap panes, break pane into a window |
-| `[`, `PgUp` | scrollback (`k`/`j`, `PgUp`/`PgDn`, `g`/`G`, `q`) |
-| `,` | rename window |
+| `[`, `PgUp` | copy mode (below) |
+| `,` `$` | rename window, rename session |
+| `w`, `s` | choose a session or window from a list |
+| `(` `)` | previous, next session |
 | `:` | command prompt (tmux command names) |
 | `d` | detach |
 | `?` | list keys |
@@ -38,6 +44,35 @@ The defaults are tmux's. Prefix `C-b`, then:
 
 `S` and `F` are peermux's own, on keys tmux leaves unbound. Everything that is
 not the prefix goes to the pane byte for byte.
+
+After a resize key the same keys work again without the prefix for half a
+second (tmux's `-r`); `repeat` and `repeat_time` in the config choose which
+keys and how long.
+
+**Copy mode** (`prefix [`): move with `h j k l` or the arrows, `0` `^` `$`,
+`w` `b`, `g` `G`, `PgUp` `PgDn`, `C-u` `C-d`. `Space` or `v` starts a
+selection, `Enter` or `y` copies it and leaves, `Escape` drops the selection,
+`q` leaves. The text goes to the terminal's clipboard (OSC 52, which also
+works when peermux itself runs over ssh) and to `copy_command` (`pbcopy` on
+macOS by default).
+
+**Mouse** (`mouse = true`, off by default as in tmux): click a pane to focus
+it, click a window in the status line to select it, wheel to scroll history.
+A program that asks for the mouse itself still gets it. With the option off
+your terminal's own selection works as usual.
+
+**Kitty keyboard protocol**: when your terminal supports it, a program in a
+pane that turns it on (at any ssh depth) gets it: the terminal is switched
+for as long as that pane has the focus. The prefix is recognised in that
+encoding too, and while peermux itself reads a key (after the prefix, in
+prompts and copy mode) the terminal is back in the plain encoding.
+
+## Sessions
+
+A server holds any number of sessions, each with its own windows; a client
+shows one. `new-session [-s name]`, `switch-client -n|-p|-t name[:window]`,
+`rename-session`, `kill-session`, and the keys above. `-L name` still runs a
+separate server.
 
 ## Targets
 
@@ -72,8 +107,22 @@ are held by an agent there: when the link drops the pane shows `reconnecting`
 and comes back with its screen and shell intact. The status line shows which
 kind a pane is: `local`, `ssh`, `agent`.
 
-`peermux install` copies this binary when the host has the same OS and CPU;
-otherwise build one for that host and pass `--binary`.
+The agent also outlives the local server. If the server ends without being
+told to (a crash, a reboot, `kill`), the next one picks its agent panes up
+again: same windows and splits, same screens, same shells. Local and plain
+SSH panes are gone with the old server. `kill-server`, and closing the last
+window, end the remote panes too. The list of what to pick up is kept in
+`~/.local/state/peermux` (`$XDG_STATE_HOME`, `$PEERMUX_STATE_DIR`).
+
+`peermux install` copies this binary when the host has the same OS and CPU.
+For other hosts it looks for `peermux-<uname -s>-<arch>` (such as
+`peermux-Linux-x86_64`) in `$PEERMUX_DIST`, next to the binary, in a `dist`
+directory beside or above it, and in `~/.local/share/peermux/dist`; or pass a
+file with `--binary`. `scripts/dist.sh` builds static Linux binaries for
+arm64 and x86-64 (and the Mac ones on a Mac) into `dist/`; it needs only the
+rustup targets, no cross toolchain. After upgrading peermux, run `install`
+again for hosts that have the agent: a server only uses an agent of its own
+protocol version and otherwise falls back to plain SSH panes.
 
 ## Configuration
 
@@ -82,10 +131,11 @@ otherwise build one for that host and pass `--binary`.
 
 ## Not there yet
 
-- One session per server (`-L name` runs another server).
-- No copy/selection in scrollback; use the terminal's own selection.
-- The kitty keyboard protocol is not passed through to panes.
-- No `next-layout`, `choose-tree`, or tmux's `-r` repeat for resize keys.
+- Copy mode has no search and no rectangle selection.
+- Mouse dragging does not select text or resize panes.
+- Layouts are tmux's five presets; a layout is not kept when a pane is added.
+- An agent pane whose host cannot be reached when the server restarts shows
+  `reconnecting` until it can.
 
 ## Tests
 
@@ -93,5 +143,9 @@ otherwise build one for that host and pass `--binary`.
 on a pseudo-terminal against a stand-in for ssh. Against a real host:
 
 ```
-PEERMUX_TEST_HOST=user@host [PEERMUX_TEST_HOST2=user@inner] cargo test -- --ignored real_ssh
+PEERMUX_TEST_HOST=user@host [PEERMUX_TEST_HOST2=user@inner] cargo test -- --ignored
 ```
+
+`real_agent` and `real_restore` need peermux installed on that host.
+`PEERMUX_TEST_SSH` names an ssh command to use instead of `ssh` (for example
+a wrapper passing `-F` for a throwaway container).

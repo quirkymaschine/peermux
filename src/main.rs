@@ -15,6 +15,7 @@ mod ui;
 mod util;
 
 use clap::{Parser, Subcommand};
+use proto::SessionReq;
 
 /// A terminal multiplexer where local shells, SSH hosts and hosts behind
 /// bastions are all tabs of one local program.
@@ -34,7 +35,19 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Attach to the server, starting it if needed (the default).
-    Attach,
+    Attach {
+        /// The session to attach to (default: the first).
+        #[arg(short = 't')]
+        target: Option<String>,
+    },
+    /// Start a new session and attach to it.
+    New {
+        /// Its name (default: the lowest free number).
+        #[arg(short = 's', value_name = "NAME")]
+        session: Option<String>,
+    },
+    /// List sessions.
+    Ls,
     /// Open a target as a new tab: `host`, `user@host:port`, `bastion>host`.
     /// Inside a pane the target is reached from that pane's host.
     Open {
@@ -70,8 +83,10 @@ enum Cmd {
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let res = match cli.cmd.unwrap_or(Cmd::Attach) {
-        Cmd::Attach => client::attach(&cli.name, cli.nest).await,
+    let res = match cli.cmd.unwrap_or(Cmd::Attach { target: None }) {
+        Cmd::Attach { target } => client::attach(&cli.name, cli.nest, target.map_or(SessionReq::Default, SessionReq::Named)).await,
+        Cmd::New { session } => client::attach(&cli.name, cli.nest, SessionReq::New(session)).await,
+        Cmd::Ls => client::list(&cli.name).await,
         Cmd::Open { target, absolute } => client::open(&cli.name, &target, absolute).await,
         Cmd::KillServer => client::kill_server(&cli.name).await,
         Cmd::Install { target, binary } => install::install(&target, binary).await,

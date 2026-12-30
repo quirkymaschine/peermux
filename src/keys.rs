@@ -86,9 +86,60 @@ fn with_mods(m: u32, base: &str) -> String {
     s + base
 }
 
+/// A kitty keyboard protocol key: `CSI code[:shifted[:base]] ; mods[:event] ; text u`.
+fn kitty_name(params: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(params).ok()?;
+    let mut fields = text.split(';');
+    let mut codes = fields.next()?.split(':');
+    let code: u32 = codes.next()?.parse().ok()?;
+    let shifted: Option<u32> = codes.next().and_then(|c| c.parse().ok());
+    let mods = fields.next().and_then(|m| m.split(':').next()).and_then(|m| m.parse::<u32>().ok()).unwrap_or(1).saturating_sub(1);
+    // Caps lock and num lock do not make a different key; super and the
+    // rest do, and no binding names them.
+    if mods & !(1 | 2 | 4 | 64 | 128) != 0 {
+        return None;
+    }
+    let (mut shift, alt, ctrl) = (mods & 1 != 0, mods & 2 != 0, mods & 4 != 0);
+    let base = match code {
+        13 => "Enter".to_string(),
+        9 => "Tab".to_string(),
+        27 => "Escape".to_string(),
+        127 => "BSpace".to_string(),
+        32 => "Space".to_string(),
+        // Function and modifier keys in the private use area.
+        57344..=63743 => return None,
+        _ => {
+            let mut c = char::from_u32(code).filter(|c| !c.is_control())?;
+            if shift {
+                if let Some(s) = shifted.and_then(char::from_u32) {
+                    (c, shift) = (s, false);
+                } else if c.is_ascii_lowercase() {
+                    (c, shift) = (c.to_ascii_uppercase(), false);
+                }
+            }
+            c.to_string()
+        }
+    };
+    Some(format!("{}{}{}{base}", if ctrl { "C-" } else { "" }, if alt { "M-" } else { "" }, if shift { "S-" } else { "" }))
+}
+
+/// A unit that is not a key press: a key release, or a kitty report of a
+/// modifier key on its own.
+pub fn ignorable(unit: &[u8]) -> bool {
+    let Some(body) = unit.strip_prefix(b"\x1b[") else { return false };
+    let Some((fin, params)) = body.split_last() else { return false };
+    if !fin.is_ascii_alphabetic() && *fin != b'~' {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(params) else { return false };
+    let release = text.split(';').nth(1).is_some_and(|m| m.split(':').nth(1) == Some("3"));
+    release || (*fin == b'u' && params.first().is_some_and(u8::is_ascii_digit) && kitty_name(params).is_none())
+}
+
 /// tmux-style name of a unit: `c`, `C-b`, `M-Up`, `Enter`, `PPage`…
 pub fn key_name(unit: &[u8]) -> Option<String> {
     match unit {
+        [0x1b, b'[', params @ .., b'u'] if params.first().is_some_and(u8::is_ascii_digit) => kitty_name(params),
         [0x1b] => Some("Escape".into()),
         [0x0d] | [0x0a] => Some("Enter".into()),
         [0x09] => Some("Tab".into()),
@@ -98,11 +149,9 @@ pub fn key_name(unit: &[u8]) -> Option<String> {
         [c @ 0x01..=0x1a] => Some(format!("C-{}", (c + 0x60) as char)),
         [0x1b, b'[', rest @ ..] | [0x1b, b'O', rest @ ..] => {
             let (fin, params) = rest.split_last()?;
-            let params: Vec<u32> = std::str::from_utf8(params)
-                .ok()?
-                .split(';')
-                .map(|p| p.parse().unwrap_or(1))
-                .collect();
+            // A parameter may carry kitty sub-fields after a colon.
+            let params: Vec<u32> =
+                std::str::from_utf8(params).ok()?.split(';').map(|p| p.split(':').next().and_then(|p| p.parse().ok()).unwrap_or(1)).collect();
             let m = params.get(1).copied().unwrap_or(1);
             let base = match fin {
                 b'A' => "Up",
@@ -159,6 +208,18 @@ pub fn key_bytes(name: &str) -> Option<Vec<u8>> {
     (it.next().is_none() && !c.is_control()).then(|| c.to_string().into_bytes())
 }
 
+/// How a terminal in kitty mode sends a key that `key_bytes` knows.
+pub fn kitty_bytes(name: &str) -> Option<Vec<u8>> {
+    let (mods, rest) = match (name.strip_prefix("C-"), name.strip_prefix("M-")) {
+        (Some(r), _) => (5, r),
+        (_, Some(r)) => (3, r),
+        _ => return None,
+    };
+    let mut it = rest.chars();
+    let c = it.next()?.to_ascii_lowercase();
+    it.next().is_none().then(|| format!("\x1b[{};{mods}u", c as u32).into_bytes())
+}
+
 /// An SGR mouse report: `ESC [ < b ; x ; y (M|m)`, 1-based coordinates.
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub struct Mouse {
@@ -177,12 +238,7 @@ pub fn parse_mouse(unit: &[u8]) -> Option<Mouse> {
         _ => return None,
     };
     let mut it = std::str::from_utf8(params).ok()?.split(';');
-    let m = Mouse {
-        b: it.next()?.parse().ok()?,
-        x: it.next()?.parse().ok()?,
-        y: it.next()?.parse().ok()?,
-        release,
-    };
+    let m = Mouse { b: it.next()?.parse().ok()?, x: it.next()?.parse().ok()?, y: it.next()?.parse().ok()?, release };
     it.next().is_none().then_some(m)
 }
 
@@ -215,17 +271,9 @@ pub fn default_bindings() -> BTreeMap<String, String> {
     b("[", "copy-mode");
     b("PPage", "copy-mode -u");
     b(":", "command-prompt");
-    b(
-        ",",
-        "command-prompt -p '(rename-window)' \"rename-window '%%'\"",
-    );
+    b(",", "command-prompt -p '(rename-window)' \"rename-window '%%'\"");
     b("'", "command-prompt -p '(index)' \"select-window -t '%%'\"");
-    for (k, f) in [
-        ("Up", "-U"),
-        ("Down", "-D"),
-        ("Left", "-L"),
-        ("Right", "-R"),
-    ] {
+    for (k, f) in [("Up", "-U"), ("Down", "-D"), ("Left", "-L"), ("Right", "-R")] {
         b(&format!("C-{k}"), &format!("resize-pane {f}"));
         b(&format!("M-{k}"), &format!("resize-pane {f} 5"));
     }
@@ -233,11 +281,17 @@ pub fn default_bindings() -> BTreeMap<String, String> {
     b("}", "swap-pane -D");
     b("!", "break-pane");
     b("?", "list-keys");
+    b("Space", "next-layout");
+    for (i, l) in crate::layout::LAYOUTS.iter().enumerate() {
+        b(&format!("M-{}", i + 1), &format!("select-layout {l}"));
+    }
+    b("w", "choose-tree");
+    b("s", "choose-tree");
+    b("$", "command-prompt -p '(rename-session)' \"rename-session '%%'\"");
+    b("(", "switch-client -p");
+    b(")", "switch-client -n");
     b("S", "command-prompt -p '(ssh)' \"new-window '%%'\"");
-    b(
-        "F",
-        "command-prompt -p '(ssh from here)' \"new-window -r '%%'\"",
-    );
+    b("F", "command-prompt -p '(ssh from here)' \"new-window -r '%%'\"");
     m
 }
 
@@ -262,30 +316,15 @@ mod tests {
 
     #[test]
     fn scanning() {
-        assert_eq!(
-            units(&[b"a\x02c"]),
-            [b"a".to_vec(), b"\x02".to_vec(), b"c".to_vec()]
-        );
-        assert_eq!(
-            units(&[b"\x1b[1;5A\x1bOB\x1bx"]),
-            [b"\x1b[1;5A".to_vec(), b"\x1bOB".to_vec(), b"\x1bx".to_vec()]
-        );
-        assert_eq!(
-            units(&["é€".as_bytes()]),
-            ["é".as_bytes().to_vec(), "€".as_bytes().to_vec()]
-        );
+        assert_eq!(units(&[b"a\x02c"]), [b"a".to_vec(), b"\x02".to_vec(), b"c".to_vec()]);
+        assert_eq!(units(&[b"\x1b[1;5A\x1bOB\x1bx"]), [b"\x1b[1;5A".to_vec(), b"\x1bOB".to_vec(), b"\x1bx".to_vec()]);
+        assert_eq!(units(&["é€".as_bytes()]), ["é".as_bytes().to_vec(), "€".as_bytes().to_vec()]);
     }
 
     #[test]
     fn split_across_reads() {
-        assert_eq!(
-            units(&[b"\x1b", b"[", b"1;5", b"A"]),
-            [b"\x1b[1;5A".to_vec()]
-        );
-        assert_eq!(
-            units(&[&"€".as_bytes()[..1], &"€".as_bytes()[1..]]),
-            ["€".as_bytes().to_vec()]
-        );
+        assert_eq!(units(&[b"\x1b", b"[", b"1;5", b"A"]), [b"\x1b[1;5A".to_vec()]);
+        assert_eq!(units(&[&"€".as_bytes()[..1], &"€".as_bytes()[1..]]), ["€".as_bytes().to_vec()]);
         // A lone ESC is only a key once the flush says nothing follows.
         let mut s = Scanner::default();
         s.feed(b"\x1b");
@@ -309,6 +348,34 @@ mod tests {
     }
 
     #[test]
+    fn kitty_keys() {
+        assert_eq!(key_name(b"\x1b[98;5u").unwrap(), "C-b");
+        assert_eq!(key_name(b"\x1b[98;5:1u").unwrap(), "C-b");
+        assert_eq!(key_name(b"\x1b[99u").unwrap(), "c");
+        assert_eq!(key_name(b"\x1b[99;2u").unwrap(), "C");
+        assert_eq!(key_name(b"\x1b[53:37;2u").unwrap(), "%");
+        assert_eq!(key_name(b"\x1b[53;2u").unwrap(), "S-5");
+        assert_eq!(key_name(b"\x1b[13u").unwrap(), "Enter");
+        assert_eq!(key_name(b"\x1b[27u").unwrap(), "Escape");
+        assert_eq!(key_name(b"\x1b[97;3u").unwrap(), "M-a");
+        assert_eq!(key_name(b"\x1b[98;69u").unwrap(), "C-b"); // caps lock on
+        assert_eq!(key_name(b"\x1b[98;13u"), None); // super
+        assert_eq!(key_name(b"\x1b[1;5:2A").unwrap(), "C-Up");
+        // Releases and bare modifiers are not key presses.
+        assert!(ignorable(b"\x1b[98;5:3u"));
+        assert!(ignorable(b"\x1b[57441;2u"));
+        assert!(ignorable(b"\x1b[1;1:3A"));
+        assert!(!ignorable(b"\x1b[98;5u"));
+        assert!(!ignorable(b"\x1b[98;5:2u"));
+        assert!(!ignorable(b"\x1b[A"));
+        assert!(!ignorable(b"\x02"));
+        assert!(!ignorable(b"\x1b[<0;1;1M"));
+        assert_eq!(kitty_bytes("C-b").unwrap(), b"\x1b[98;5u");
+        assert_eq!(kitty_bytes("M-a").unwrap(), b"\x1b[97;3u");
+        assert_eq!(kitty_bytes("`"), None);
+    }
+
+    #[test]
     fn prefix_bytes() {
         assert_eq!(key_bytes("C-b").unwrap(), [2]);
         assert_eq!(key_bytes("C-a").unwrap(), [1]);
@@ -323,15 +390,7 @@ mod tests {
 
     #[test]
     fn mouse() {
-        assert_eq!(
-            parse_mouse(b"\x1b[<0;10;5M"),
-            Some(Mouse {
-                b: 0,
-                x: 10,
-                y: 5,
-                release: false
-            })
-        );
+        assert_eq!(parse_mouse(b"\x1b[<0;10;5M"), Some(Mouse { b: 0, x: 10, y: 5, release: false }));
         assert!(parse_mouse(b"\x1b[<64;1;1m").unwrap().release);
         assert_eq!(parse_mouse(b"\x1b[A"), None);
         assert_eq!(parse_mouse(b"\x1b[<0;1M"), None);

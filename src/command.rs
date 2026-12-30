@@ -18,6 +18,14 @@ pub enum PaneSel {
     Next,
     Prev,
     Last,
+    Id(u64),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum SwitchTo {
+    Next,
+    Prev,
+    Target { session: String, window: Option<usize> },
 }
 
 #[allow(clippy::enum_variant_names)]
@@ -48,6 +56,12 @@ pub enum Command {
     },
     BreakPane,
     RespawnPane,
+    NewSession(Option<String>),
+    SwitchClient(SwitchTo),
+    RenameSession(String),
+    KillSession,
+    /// None: the next layout in the cycle.
+    SelectLayout(Option<String>),
     // Handled by the client:
     DetachClient,
     CopyMode {
@@ -63,6 +77,7 @@ pub enum Command {
         command: Vec<String>,
     },
     ListKeys,
+    ChooseTree,
     SendPrefix,
     DisplayMessage(String),
 }
@@ -88,9 +103,7 @@ pub fn split_words(s: &str) -> Result<Vec<String>> {
                     match chars.next() {
                         None => bail!("unterminated quote"),
                         Some(q) if q == c => break,
-                        Some('\\') if c == '"' => {
-                            cur.push(chars.next().ok_or_else(|| anyhow!("trailing backslash"))?)
-                        }
+                        Some('\\') if c == '"' => cur.push(chars.next().ok_or_else(|| anyhow!("trailing backslash"))?),
                         Some(x) => cur.push(x),
                     }
                 }
@@ -126,16 +139,10 @@ pub fn parse_str(s: &str) -> Result<Command> {
 }
 
 pub fn parse(words: &[String]) -> Result<Command> {
-    let (name, args) = words
-        .split_first()
-        .ok_or_else(|| anyhow!("empty command"))?;
+    let (name, args) = words.split_first().ok_or_else(|| anyhow!("empty command"))?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let none = |c: Command| {
-        if args.is_empty() {
-            Ok(c)
-        } else {
-            Err(anyhow!("{name}: unexpected argument {:?}", args[0]))
-        }
+        if args.is_empty() { Ok(c) } else { Err(anyhow!("{name}: unexpected argument {:?}", args[0])) }
     };
     match name.as_str() {
         "new-window" | "neww" | "open" => {
@@ -165,19 +172,14 @@ pub fn parse(words: &[String]) -> Result<Command> {
                     a => bail!("{name}: unexpected argument {a:?}"),
                 }
             }
-            Ok(Command::SplitWindow {
-                horizontal,
-                target,
-                relative,
-            })
+            Ok(Command::SplitWindow { horizontal, target, relative })
         }
         "select-pane" | "selectp" => match args.as_slice() {
-            [f] if dir_flag(f).is_some() => {
-                Ok(Command::SelectPane(PaneSel::Dir(dir_flag(f).unwrap())))
-            }
+            [f] if dir_flag(f).is_some() => Ok(Command::SelectPane(PaneSel::Dir(dir_flag(f).unwrap()))),
             ["-l"] => Ok(Command::SelectPane(PaneSel::Last)),
             ["-t", ":.+"] => Ok(Command::SelectPane(PaneSel::Next)),
             ["-t", ":.-"] => Ok(Command::SelectPane(PaneSel::Prev)),
+            ["-t", id] if id.starts_with('%') && id[1..].parse::<u64>().is_ok() => Ok(Command::SelectPane(PaneSel::Id(id[1..].parse().unwrap()))),
             _ => bail!("select-pane: expected -U, -D, -L, -R, -l, or -t :.+ / :.-"),
         },
         "last-pane" | "lastp" => none(Command::SelectPane(PaneSel::Last)),
@@ -185,11 +187,7 @@ pub fn parse(words: &[String]) -> Result<Command> {
         "previous-window" | "prev" => none(Command::PreviousWindow),
         "last-window" | "last" => none(Command::LastWindow),
         "select-window" | "selectw" => match args.as_slice() {
-            ["-t", n] | [n] => Ok(Command::SelectWindow(
-                n.trim_start_matches(':')
-                    .parse()
-                    .map_err(|_| anyhow!("select-window: bad index {n:?}"))?,
-            )),
+            ["-t", n] | [n] => Ok(Command::SelectWindow(n.trim_start_matches(':').parse().map_err(|_| anyhow!("select-window: bad index {n:?}"))?)),
             _ => bail!("select-window: expected -t <index>"),
         },
         "kill-pane" | "killp" => none(Command::KillPane),
@@ -198,11 +196,9 @@ pub fn parse(words: &[String]) -> Result<Command> {
         "resize-pane" | "resizep" => match args.as_slice() {
             ["-Z"] => Ok(Command::Zoom),
             [f] if dir_flag(f).is_some() => Ok(Command::ResizePane(dir_flag(f).unwrap(), 1)),
-            [f, n] if dir_flag(f).is_some() => Ok(Command::ResizePane(
-                dir_flag(f).unwrap(),
-                n.parse()
-                    .map_err(|_| anyhow!("resize-pane: bad amount {n:?}"))?,
-            )),
+            [f, n] if dir_flag(f).is_some() => {
+                Ok(Command::ResizePane(dir_flag(f).unwrap(), n.parse().map_err(|_| anyhow!("resize-pane: bad amount {n:?}"))?))
+            }
             _ => bail!("resize-pane: expected -Z, or -U/-D/-L/-R [n]"),
         },
         "rename-window" | "renamew" => match args.as_slice() {
@@ -216,6 +212,34 @@ pub fn parse(words: &[String]) -> Result<Command> {
         },
         "break-pane" | "breakp" => none(Command::BreakPane),
         "respawn-pane" | "respawnp" => none(Command::RespawnPane),
+        "new-session" | "new" => match args.as_slice() {
+            [] => Ok(Command::NewSession(None)),
+            ["-s", n] => Ok(Command::NewSession(Some(n.to_string()))),
+            _ => bail!("new-session: expected nothing or -s <name>"),
+        },
+        "switch-client" | "switchc" => match args.as_slice() {
+            ["-n"] => Ok(Command::SwitchClient(SwitchTo::Next)),
+            ["-p"] => Ok(Command::SwitchClient(SwitchTo::Prev)),
+            ["-t", t] => {
+                let (session, window) = match t.split_once(':') {
+                    Some((s, w)) => (s, Some(w.parse().map_err(|_| anyhow!("switch-client: bad window {w:?}"))?)),
+                    None => (*t, None),
+                };
+                Ok(Command::SwitchClient(SwitchTo::Target { session: session.to_string(), window }))
+            }
+            _ => bail!("switch-client: expected -n, -p or -t <session>[:<window>]"),
+        },
+        "rename-session" | "rename" => match args.as_slice() {
+            [n] => Ok(Command::RenameSession(n.to_string())),
+            _ => bail!("rename-session: expected a name"),
+        },
+        "kill-session" => none(Command::KillSession),
+        "next-layout" | "nextl" => none(Command::SelectLayout(None)),
+        "select-layout" | "selectl" => match args.as_slice() {
+            [n] => Ok(Command::SelectLayout(Some(n.to_string()))),
+            _ => bail!("select-layout: expected a layout name"),
+        },
+        "choose-tree" => Ok(Command::ChooseTree),
         "detach-client" | "detach" => none(Command::DetachClient),
         "copy-mode" => match args.as_slice() {
             [] => Ok(Command::CopyMode { page_up: false }),
@@ -227,29 +251,13 @@ pub fn parse(words: &[String]) -> Result<Command> {
             let mut it = args.iter();
             while let Some(a) = it.next() {
                 match *a {
-                    "-p" => {
-                        prompt = Some(
-                            it.next()
-                                .ok_or_else(|| anyhow!("command-prompt: -p needs a value"))?
-                                .to_string(),
-                        )
-                    }
-                    "-I" => {
-                        initial = Some(
-                            it.next()
-                                .ok_or_else(|| anyhow!("command-prompt: -I needs a value"))?
-                                .to_string(),
-                        )
-                    }
+                    "-p" => prompt = Some(it.next().ok_or_else(|| anyhow!("command-prompt: -p needs a value"))?.to_string()),
+                    "-I" => initial = Some(it.next().ok_or_else(|| anyhow!("command-prompt: -I needs a value"))?.to_string()),
                     a if template.is_none() => template = Some(a.to_string()),
                     a => bail!("command-prompt: unexpected argument {a:?}"),
                 }
             }
-            Ok(Command::CommandPrompt {
-                prompt,
-                initial,
-                template,
-            })
+            Ok(Command::CommandPrompt { prompt, initial, template })
         }
         "confirm-before" | "confirm" => {
             let (prompt, rest) = match args.as_slice() {
@@ -276,49 +284,21 @@ mod tests {
 
     #[test]
     fn words() {
-        assert_eq!(
-            split_words(r#"a 'b c' "d \"e\"" f\ g ''"#).unwrap(),
-            ["a", "b c", "d \"e\"", "f g", ""]
-        );
+        assert_eq!(split_words(r#"a 'b c' "d \"e\"" f\ g ''"#).unwrap(), ["a", "b c", "d \"e\"", "f g", ""]);
         assert!(split_words("a 'b").is_err());
     }
 
     #[test]
     fn commands() {
-        assert_eq!(
-            parse_str("split-window -h").unwrap(),
-            Command::SplitWindow {
-                horizontal: true,
-                target: None,
-                relative: false
-            }
-        );
-        assert_eq!(
-            parse_str("new-window -r 'a>b'").unwrap(),
-            Command::NewWindow {
-                target: Some("a>b".into()),
-                relative: true
-            }
-        );
-        assert_eq!(
-            parse_str("select-pane -t :.+").unwrap(),
-            Command::SelectPane(PaneSel::Next)
-        );
-        assert_eq!(
-            parse_str("select-window -t 3").unwrap(),
-            Command::SelectWindow(3)
-        );
-        assert_eq!(
-            parse_str("resize-pane -L 5").unwrap(),
-            Command::ResizePane(Dir::Left, 5)
-        );
+        assert_eq!(parse_str("split-window -h").unwrap(), Command::SplitWindow { horizontal: true, target: None, relative: false });
+        assert_eq!(parse_str("new-window -r 'a>b'").unwrap(), Command::NewWindow { target: Some("a>b".into()), relative: true });
+        assert_eq!(parse_str("select-pane -t :.+").unwrap(), Command::SelectPane(PaneSel::Next));
+        assert_eq!(parse_str("select-window -t 3").unwrap(), Command::SelectWindow(3));
+        assert_eq!(parse_str("resize-pane -L 5").unwrap(), Command::ResizePane(Dir::Left, 5));
         assert_eq!(parse_str("resize-pane -Z").unwrap(), Command::Zoom);
         assert_eq!(
             parse_str("confirm-before -p 'kill? (y/n)' kill-pane").unwrap(),
-            Command::ConfirmBefore {
-                prompt: Some("kill? (y/n)".into()),
-                command: vec!["kill-pane".into()]
-            }
+            Command::ConfirmBefore { prompt: Some("kill? (y/n)".into()), command: vec!["kill-pane".into()] }
         );
         assert!(parse_str("confirm-before nonsense").is_err());
         assert!(parse_str("frobnicate").is_err());

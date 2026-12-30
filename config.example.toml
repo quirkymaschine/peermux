@@ -5,6 +5,15 @@
 prefix = "C-b"               # tmux notation: C-a, M-a, `
 scrollback = 2000            # lines of history per pane
 split_inherits_route = true  # a split opens on the focused pane's host
+mouse = false                # click to focus a pane or select a window, wheel scrolls history
+# Keys that work again without the prefix, for repeat_time milliseconds
+# after the last one. Add "Up", "Down", "Left", "Right" for tmux's behaviour
+# on the pane-selection arrows.
+repeat = ["C-Up", "C-Down", "C-Left", "C-Right", "M-Up", "M-Down", "M-Left", "M-Right"]
+repeat_time = 500
+# Copied text is piped to this shell command, as well as being sent to the
+# terminal's clipboard. Default: "pbcopy" on macOS, none elsewhere; "" for none.
+# copy_command = "wl-copy"
 
 [ssh]
 command = "ssh"              # the ssh binary; your ~/.ssh/config applies as usual

@@ -1,10 +1,11 @@
 //! The client's interface state: what a key means right now. Pure, so it can
 //! be tested without a terminal.
 
-use crate::command::{self, Command};
-use crate::keys::{Mouse, key_name, parse_mouse};
+use crate::command::{self, Command, PaneSel, SwitchTo};
+use crate::config::Config;
+use crate::keys::{Mouse, ignorable, key_bytes, key_name, kitty_bytes, parse_mouse};
 use crate::proto::*;
-use crate::term::plain_parser;
+use crate::term::{Mirror, mirror};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU16;
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
@@ -18,10 +19,27 @@ pub enum Confirming {
     Server(u64),
 }
 
+/// The copy-mode cursor. Rows count from the top of the history.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub struct CopyState {
+    pub row: usize,
+    pub col: u16,
+    pub sel: Option<(usize, u16)>,
+}
+
+#[derive(Debug, PartialEq, Clone)]
+pub struct TreeItem {
+    pub session: String,
+    pub window: Option<usize>,
+    pub text: String,
+}
+
 #[derive(Debug, PartialEq)]
 pub enum Mode {
     Normal,
     Prefix,
+    /// Just after a repeatable binding: it can be pressed again bare.
+    Repeat,
     Prompt {
         label: String,
         input: String,
@@ -31,8 +49,12 @@ pub enum Mode {
         text: String,
         action: Confirming,
     },
-    Copy,
+    Copy(CopyState),
     Keys,
+    Tree {
+        items: Vec<TreeItem>,
+        sel: usize,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -40,16 +62,23 @@ pub enum Effect {
     Send(C2S),
     Detach,
     Exit(String),
+    /// Text for the clipboard.
+    Copy(String),
 }
 
 pub struct Ui {
     prefix: Vec<u8>,
+    prefix_name: String,
     pub bindings: BTreeMap<String, String>,
+    repeat: Vec<String>,
+    /// Goes up each time repeat mode is (re)entered, to restart its timer.
+    pub repeat_seq: u64,
+    pub mouse_on: bool,
     scrollback: usize,
     pub mode: Mode,
     in_paste: bool,
     pub view: View,
-    pub parsers: HashMap<PaneId, vt100::Parser>,
+    pub parsers: HashMap<PaneId, Mirror>,
     pub message: Option<String>,
     confirms: VecDeque<(u64, String)>,
 }
@@ -62,12 +91,45 @@ fn forward(out: &mut Vec<Effect>, bytes: &[u8]) {
     }
 }
 
+/// The left of the status line, and where each window sits in it
+/// (start column, end column, window index).
+pub fn status_left(view: &View) -> (String, Vec<(u16, u16, usize)>) {
+    let mut left = format!("[{}] ", view.session);
+    let mut spans = Vec::new();
+    for win in &view.windows {
+        let flag = match (win.active, win.last) {
+            (true, _) if view.zoomed => "*Z",
+            (true, _) => "*",
+            (_, true) => "-",
+            _ => "",
+        };
+        let start = left.chars().count() as u16;
+        left.push_str(&format!("{}:{}{}", win.index, win.name, flag));
+        spans.push((start, left.chars().count() as u16, win.index));
+        left.push(' ');
+    }
+    (left, spans)
+}
+
+/// What a cell shows, for copying and word motion.
+fn cell_text(screen: &vt100::Screen, row: u16, col: u16) -> &str {
+    match screen.cell(row, col) {
+        Some(c) if c.is_wide_continuation() => "",
+        Some(c) if c.has_contents() => c.contents(),
+        _ => " ",
+    }
+}
+
 impl Ui {
-    pub fn new(prefix: Vec<u8>, bindings: BTreeMap<String, String>, scrollback: usize) -> Self {
+    pub fn new(cfg: &Config) -> Self {
         Ui {
-            prefix,
-            bindings,
-            scrollback,
+            prefix: key_bytes(&cfg.prefix).unwrap_or_else(|| vec![2]),
+            prefix_name: cfg.prefix.clone(),
+            bindings: cfg.bindings(),
+            repeat: cfg.repeat.clone(),
+            repeat_seq: 0,
+            mouse_on: cfg.mouse,
+            scrollback: cfg.scrollback,
             mode: Mode::Normal,
             in_paste: false,
             view: View::default(),
@@ -85,8 +147,30 @@ impl Ui {
         self.parsers.get(&self.view.focus).map(|p| p.screen())
     }
 
+    /// The kitty keyboard flags the focused pane's program asked for.
+    pub fn focused_kitty(&self) -> u8 {
+        self.parsers.get(&self.view.focus).map(|p| p.callbacks().kitty.flags(p.screen().alternate_screen())).unwrap_or(0)
+    }
+
+    fn is_prefix(&self, unit: &[u8]) -> bool {
+        unit == self.prefix || (unit.ends_with(b"u") && !ignorable(unit) && key_name(unit).as_deref() == Some(&self.prefix_name))
+    }
+
     /// One key or escape sequence from the terminal.
     pub fn on_unit(&mut self, unit: &[u8], out: &mut Vec<Effect>) {
+        if !self.in_paste
+            && let Some(m) = parse_mouse(unit)
+        {
+            if matches!(self.mode, Mode::Normal | Mode::Copy(_) | Mode::Repeat) {
+                self.mouse(m, out);
+            }
+            return;
+        }
+        // In any mode but the plain one, key releases and bare modifiers
+        // (which a pane may have asked the terminal to report) mean nothing.
+        if self.mode != Mode::Normal && ignorable(unit) {
+            return;
+        }
         self.message = None;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => {
@@ -96,24 +180,22 @@ impl Ui {
                 } else if unit == PASTE_START {
                     self.in_paste = true;
                     forward(out, unit);
-                } else if unit == self.prefix {
+                } else if self.is_prefix(unit) {
                     self.mode = Mode::Prefix;
-                } else if let Some(m) = parse_mouse(unit) {
-                    self.mouse(m, out);
                 } else {
                     forward(out, unit);
                 }
             }
             Mode::Prefix => {
-                if let Some(cmd) = key_name(unit).and_then(|k| self.bindings.get(&k)).cloned() {
-                    self.run(&cmd, out);
+                if let Some(key) = key_name(unit) {
+                    self.bound(&key, out);
                 }
             }
-            Mode::Prompt {
-                label,
-                mut input,
-                template,
-            } => match key_name(unit).as_deref() {
+            Mode::Repeat => match key_name(unit) {
+                Some(key) if self.repeat.contains(&key) && self.bindings.contains_key(&key) => self.bound(&key, out),
+                _ => return self.on_unit(unit, out),
+            },
+            Mode::Prompt { label, mut input, template } => match key_name(unit).as_deref() {
                 Some("Enter") => {
                     if !input.is_empty() {
                         let cmd = match template {
@@ -134,15 +216,11 @@ impl Ui {
                         Some(k) if k.chars().count() == 1 => input.push_str(k),
                         _ => {}
                     }
-                    self.mode = Mode::Prompt {
-                        label,
-                        input,
-                        template,
-                    };
+                    self.mode = Mode::Prompt { label, input, template };
                 }
             },
             Mode::Confirm { action, .. } => {
-                let yes = matches!(unit, b"y" | b"Y");
+                let yes = matches!(key_name(unit).as_deref(), Some("y") | Some("Y"));
                 match action {
                     Confirming::Local(cmd) if yes => match command::parse(&cmd) {
                         Ok(c) => self.exec(c, out),
@@ -152,49 +230,54 @@ impl Ui {
                     Confirming::Server(id) => out.push(Effect::Send(C2S::Confirm { id, yes })),
                 }
             }
-            Mode::Copy => {
-                let page = self.focused().map(|p| p.h as isize).unwrap_or(1);
-                let delta = match key_name(unit).as_deref() {
-                    Some("Up") | Some("k") => Some(1),
-                    Some("Down") | Some("j") => Some(-1),
-                    Some("PPage") | Some("C-b") => Some(page),
-                    Some("NPage") | Some("C-f") | Some("Space") => Some(-page),
-                    Some("C-u") => Some(page / 2),
-                    Some("C-d") => Some(-page / 2),
-                    Some("g") => Some(isize::MAX),
-                    Some("G") => Some(isize::MIN),
-                    Some("q") | Some("Escape") | Some("Enter") | Some("C-c") => None,
-                    _ => Some(0),
-                };
-                match delta {
-                    Some(d) => {
-                        self.scroll(d);
-                        self.mode = Mode::Copy;
-                    }
-                    None => self.scroll(isize::MIN),
-                }
-            }
+            Mode::Copy(state) => self.copy_key(state, key_name(unit).as_deref(), out),
             Mode::Keys => {}
+            Mode::Tree { items, mut sel } => match key_name(unit).as_deref() {
+                Some("Enter") => {
+                    if let Some(it) = items.get(sel) {
+                        out.push(Effect::Send(C2S::Command(Command::SwitchClient(SwitchTo::Target {
+                            session: it.session.clone(),
+                            window: it.window,
+                        }))));
+                    }
+                }
+                Some("q") | Some("Escape") | Some("C-c") => {}
+                key => {
+                    match key {
+                        Some("Up") | Some("k") => sel = sel.saturating_sub(1),
+                        Some("Down") | Some("j") => sel = (sel + 1).min(items.len().saturating_sub(1)),
+                        _ => {}
+                    }
+                    self.mode = Mode::Tree { items, sel };
+                }
+            },
         }
         self.next_confirm();
+    }
+
+    /// Run the binding for `key`, if any; a repeatable one leaves the door
+    /// open for another press without the prefix.
+    fn bound(&mut self, key: &str, out: &mut Vec<Effect>) {
+        let Some(cmd) = self.bindings.get(key).cloned() else { return };
+        self.run(&cmd, out);
+        if self.mode == Mode::Normal && self.repeat.iter().any(|k| k == key) {
+            self.mode = Mode::Repeat;
+            self.repeat_seq += 1;
+        }
+    }
+
+    /// The repeat window has passed.
+    pub fn end_repeat(&mut self) {
+        if self.mode == Mode::Repeat {
+            self.mode = Mode::Normal;
+        }
     }
 
     fn next_confirm(&mut self) {
         if self.mode == Mode::Normal
             && let Some((id, text)) = self.confirms.pop_front()
         {
-            self.mode = Mode::Confirm {
-                text,
-                action: Confirming::Server(id),
-            };
-        }
-    }
-
-    fn scroll(&mut self, delta: isize) {
-        if let Some(p) = self.parsers.get_mut(&self.view.focus) {
-            let cur = p.screen().scrollback() as isize;
-            p.screen_mut()
-                .set_scrollback(cur.saturating_add(delta).max(0) as usize);
+            self.mode = Mode::Confirm { text, action: Confirming::Server(id) };
         }
     }
 
@@ -209,92 +292,274 @@ impl Ui {
         match cmd {
             Command::DetachClient => out.push(Effect::Detach),
             Command::CopyMode { page_up } => {
-                self.mode = Mode::Copy;
-                if page_up {
-                    self.scroll(self.focused().map(|p| p.h as isize).unwrap_or(1));
+                if let Some(mut state) = self.copy_start() {
+                    if page_up {
+                        let page = self.focused().map(|p| p.h as isize).unwrap_or(1);
+                        self.copy_move(&mut state, page);
+                    }
+                    self.mode = Mode::Copy(state);
                 }
             }
-            Command::CommandPrompt {
-                prompt,
-                initial,
-                template,
-            } => {
-                self.mode = Mode::Prompt {
-                    label: prompt.unwrap_or_else(|| ":".into()),
-                    input: initial.unwrap_or_default(),
-                    template,
-                }
+            Command::CommandPrompt { prompt, initial, template } => {
+                self.mode = Mode::Prompt { label: prompt.unwrap_or_else(|| ":".into()), input: initial.unwrap_or_default(), template }
             }
             Command::ConfirmBefore { prompt, command } => {
-                let text =
-                    prompt.unwrap_or_else(|| format!("Confirm '{}'? (y/n)", command.join(" ")));
-                self.mode = Mode::Confirm {
-                    text,
-                    action: Confirming::Local(command),
-                };
+                let text = prompt.unwrap_or_else(|| format!("Confirm '{}'? (y/n)", command.join(" ")));
+                self.mode = Mode::Confirm { text, action: Confirming::Local(command) };
             }
             Command::ListKeys => self.mode = Mode::Keys,
+            Command::ChooseTree => {
+                let mut items = Vec::new();
+                let mut sel = 0;
+                for s in &self.view.sessions {
+                    if s.name == self.view.session {
+                        sel = items.len();
+                    }
+                    items.push(TreeItem { session: s.name.clone(), window: None, text: format!("{}: {} windows", s.name, s.windows.len()) });
+                    for (index, name) in &s.windows {
+                        if s.name == self.view.session && self.view.windows.iter().any(|w| w.active && w.index == *index) {
+                            sel = items.len();
+                        }
+                        items.push(TreeItem { session: s.name.clone(), window: Some(*index), text: format!("    {index}: {name}") });
+                    }
+                }
+                self.mode = Mode::Tree { items, sel };
+            }
             Command::SendPrefix => {
-                let p = self.prefix.clone();
-                forward(out, &p);
+                // In the encoding the pane's program asked its terminal for.
+                let bytes = match self.focused_kitty() {
+                    0 => self.prefix.clone(),
+                    _ => kitty_bytes(&self.prefix_name).unwrap_or_else(|| self.prefix.clone()),
+                };
+                forward(out, &bytes);
             }
             Command::DisplayMessage(m) => self.message = Some(m),
             other => out.push(Effect::Send(C2S::Command(other))),
         }
     }
 
-    /// The outer terminal reports in SGR form with screen coordinates; the
-    /// pane gets pane coordinates in the encoding it asked for.
-    fn mouse(&mut self, m: Mouse, out: &mut Vec<Effect>) {
-        let (Some(p), Some(screen)) = (self.focused(), self.focused_screen()) else {
-            return;
-        };
-        if screen.mouse_protocol_mode() == MouseProtocolMode::None {
-            return;
-        }
-        let (x, y) = (m.x.wrapping_sub(1), m.y.wrapping_sub(1));
-        if x < p.x || x >= p.x + p.w || y < p.y || y >= p.y + p.h {
-            return;
-        }
-        let (lx, ly) = (x - p.x + 1, y - p.y + 1);
-        let bytes = match screen.mouse_protocol_encoding() {
-            MouseProtocolEncoding::Sgr => format!(
-                "\x1b[<{};{};{}{}",
-                m.b,
-                lx,
-                ly,
-                if m.release { 'm' } else { 'M' }
-            )
-            .into_bytes(),
-            _ => {
-                if lx > 223 || ly > 223 || m.b > 223 {
-                    return;
-                }
-                let b = if m.release { (m.b & !3) | 3 } else { m.b };
-                vec![0x1b, b'[', b'M', 32 + b as u8, 32 + lx as u8, 32 + ly as u8]
+    // ---- copy mode ---------------------------------------------------------
+
+    fn copy_start(&self) -> Option<CopyState> {
+        let s = self.focused_screen()?;
+        let (r, c) = s.cursor_position();
+        Some(CopyState { row: s.scrollback_len() - s.scrollback() + r as usize, col: c, sel: None })
+    }
+
+    /// (history length, first visible row, height, width) of the focused pane.
+    fn copy_geom(&self) -> (usize, usize, usize, u16) {
+        match self.focused_screen() {
+            Some(s) => {
+                let (h, w) = s.size();
+                (s.scrollback_len(), s.scrollback_len() - s.scrollback(), h.get() as usize, w.get())
             }
-        };
-        forward(out, &bytes);
+            None => (0, 0, 1, 1),
+        }
+    }
+
+    fn set_scroll(&mut self, off: usize) {
+        if let Some(p) = self.parsers.get_mut(&self.view.focus) {
+            p.screen_mut().set_scrollback(off);
+        }
+    }
+
+    /// Move the cursor `up` rows (negative: down), scrolling to keep it in view.
+    fn copy_move(&mut self, st: &mut CopyState, up: isize) {
+        let (len, top, h, _) = self.copy_geom();
+        st.row = (st.row as isize).saturating_sub(up).clamp(0, (len + h - 1) as isize) as usize;
+        if st.row < top {
+            self.set_scroll(len - st.row);
+        } else if st.row >= top + h {
+            self.set_scroll(len.saturating_sub(st.row + 1 - h));
+        }
+    }
+
+    /// Scroll the view `up` rows, dragging the cursor along if it leaves.
+    fn copy_scroll(&mut self, st: &mut CopyState, up: isize) {
+        let (len, top, h, _) = self.copy_geom();
+        let off = ((len - top) as isize + up).clamp(0, len as isize) as usize;
+        self.set_scroll(off);
+        st.row = st.row.clamp(len - off, len - off + h - 1);
+    }
+
+    /// The cursor's row as cell texts.
+    fn copy_row(&self, st: &CopyState) -> Vec<String> {
+        let (_, top, _, w) = self.copy_geom();
+        match self.focused_screen() {
+            Some(s) => (0..w).map(|c| cell_text(s, (st.row - top) as u16, c).to_string()).collect(),
+            None => vec![],
+        }
+    }
+
+    fn copy_key(&mut self, mut st: CopyState, key: Option<&str>, out: &mut Vec<Effect>) {
+        let (_, _, h, w) = self.copy_geom();
+        let page = h as isize;
+        let blank = |s: &String| s.trim().is_empty();
+        let mut stay = true;
+        match key {
+            Some("Up") | Some("k") => self.copy_move(&mut st, 1),
+            Some("Down") | Some("j") => self.copy_move(&mut st, -1),
+            Some("PPage") | Some("C-b") => self.copy_move(&mut st, page),
+            Some("NPage") | Some("C-f") => self.copy_move(&mut st, -page),
+            Some("C-u") => self.copy_move(&mut st, page / 2),
+            Some("C-d") => self.copy_move(&mut st, -page / 2),
+            Some("g") => self.copy_move(&mut st, isize::MAX / 2),
+            Some("G") => self.copy_move(&mut st, isize::MIN / 2),
+            Some("Left") | Some("h") => st.col = st.col.saturating_sub(1),
+            Some("Right") | Some("l") => st.col = (st.col + 1).min(w - 1),
+            Some("0") | Some("Home") => st.col = 0,
+            Some("$") | Some("End") => st.col = self.copy_row(&st).iter().rposition(|c| !blank(c)).unwrap_or(0) as u16,
+            Some("^") => st.col = self.copy_row(&st).iter().position(|c| !blank(c)).unwrap_or(0) as u16,
+            Some("w") => {
+                let row = self.copy_row(&st);
+                let mut c = st.col as usize;
+                while c < row.len() && !blank(&row[c]) {
+                    c += 1;
+                }
+                while c < row.len() && blank(&row[c]) {
+                    c += 1;
+                }
+                if c < row.len() {
+                    st.col = c as u16;
+                }
+            }
+            Some("b") => {
+                let row = self.copy_row(&st);
+                let mut c = st.col as usize;
+                while c > 0 && blank(&row[c - 1]) {
+                    c -= 1;
+                }
+                while c > 0 && !blank(&row[c - 1]) {
+                    c -= 1;
+                }
+                st.col = c as u16;
+            }
+            Some("Space") | Some("v") => st.sel = if st.sel.is_some() { None } else { Some((st.row, st.col)) },
+            Some("Escape") if st.sel.is_some() => st.sel = None,
+            Some("Enter") | Some("y") => {
+                if st.sel.is_some() {
+                    let text = self.copy_text(&st);
+                    self.message = Some(format!("copied {} characters", text.chars().count()));
+                    out.push(Effect::Copy(text));
+                }
+                stay = false;
+            }
+            Some("q") | Some("Escape") | Some("C-c") => stay = false,
+            _ => {}
+        }
+        if stay {
+            self.mode = Mode::Copy(st);
+        } else {
+            self.set_scroll(0);
+        }
+    }
+
+    /// The selection's ends in reading order.
+    pub fn copy_range(st: &CopyState) -> Option<((usize, u16), (usize, u16))> {
+        let a = st.sel?;
+        let b = (st.row, st.col);
+        Some(if a <= b { (a, b) } else { (b, a) })
+    }
+
+    fn copy_text(&mut self, st: &CopyState) -> String {
+        let Some((start, end)) = Self::copy_range(st) else { return String::new() };
+        let (len, top, h, w) = self.copy_geom();
+        let mut text = String::new();
+        let Some(p) = self.parsers.get_mut(&self.view.focus) else { return text };
+        for row in start.0..=end.0 {
+            // Bring the row into view to read it.
+            let off = len.saturating_sub(row).min(len);
+            p.screen_mut().set_scrollback(off);
+            let s = p.screen();
+            let vrow = (row - (len - off)) as u16;
+            let (c0, c1) = (if row == start.0 { start.1 } else { 0 }, if row == end.0 { end.1 } else { w - 1 });
+            let line: String = (c0..=c1).map(|c| cell_text(s, vrow, c)).collect();
+            let wrapped = c1 == w - 1 && s.row_wrapped(vrow);
+            if wrapped {
+                text.push_str(&line);
+            } else {
+                text.push_str(line.trim_end());
+                if row != end.0 {
+                    text.push('\n');
+                }
+            }
+        }
+        let _ = h;
+        p.screen_mut().set_scrollback(len - top);
+        text
+    }
+
+    // ---- mouse ---------------------------------------------------------------
+
+    /// The outer terminal reports in SGR form with screen coordinates. A pane
+    /// that asked for the mouse gets it, in pane coordinates and its own
+    /// encoding; otherwise, with `mouse` on, clicks select and the wheel
+    /// scrolls history.
+    fn mouse(&mut self, m: Mouse, out: &mut Vec<Effect>) {
+        let (x, y) = (m.x.wrapping_sub(1), m.y.wrapping_sub(1));
+        let wheel = m.b & 64 != 0;
+        let click = !m.release && !wheel && m.b & 32 == 0 && m.b & 3 == 0;
+        if self.mouse_on && click && y + 1 == self.view.rows {
+            if let Some((_, _, index)) = status_left(&self.view).1.into_iter().find(|(a, b, _)| x >= *a && x < *b) {
+                out.push(Effect::Send(C2S::Command(Command::SelectWindow(index))));
+            }
+            return;
+        }
+        let Some(p) = self.view.panes.iter().find(|p| x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h).cloned() else { return };
+        if p.id != self.view.focus {
+            if self.mouse_on && click {
+                if matches!(self.mode, Mode::Copy(_)) {
+                    self.set_scroll(0);
+                }
+                self.mode = Mode::Normal;
+                out.push(Effect::Send(C2S::Command(Command::SelectPane(PaneSel::Id(p.id)))));
+            }
+            return;
+        }
+        let Some(screen) = self.focused_screen() else { return };
+        if screen.mouse_protocol_mode() != MouseProtocolMode::None && !matches!(self.mode, Mode::Copy(_)) {
+            let (lx, ly) = (x - p.x + 1, y - p.y + 1);
+            let bytes = match screen.mouse_protocol_encoding() {
+                MouseProtocolEncoding::Sgr => format!("\x1b[<{};{};{}{}", m.b, lx, ly, if m.release { 'm' } else { 'M' }).into_bytes(),
+                _ => {
+                    if lx > 223 || ly > 223 || m.b > 223 {
+                        return;
+                    }
+                    let b = if m.release { (m.b & !3) | 3 } else { m.b };
+                    vec![0x1b, b'[', b'M', 32 + b as u8, 32 + lx as u8, 32 + ly as u8]
+                }
+            };
+            return forward(out, &bytes);
+        }
+        if self.mouse_on && wheel {
+            let up = m.b & 3 == 0;
+            let state = match self.mode {
+                Mode::Copy(st) => Some(st),
+                _ if up => self.copy_start(),
+                _ => None,
+            };
+            if let Some(mut st) = state {
+                self.copy_scroll(&mut st, if up { 3 } else { -3 });
+                self.mode = Mode::Copy(st);
+            }
+        }
     }
 
     pub fn on_server(&mut self, msg: S2C, out: &mut Vec<Effect>) {
         match msg {
-            S2C::Hello { .. } | S2C::OpenResult(_) => {}
+            S2C::Hello { .. } | S2C::OpenResult(_) | S2C::Sessions(_) => {}
             S2C::View(v) => {
-                self.parsers
-                    .retain(|id, _| v.panes.iter().any(|p| p.id == *id));
+                self.parsers.retain(|id, _| v.panes.iter().any(|p| p.id == *id));
                 for p in &v.panes {
-                    if let (Some(parser), Some(rows), Some(cols)) = (
-                        self.parsers.get_mut(&p.id),
-                        NonZeroU16::new(p.h),
-                        NonZeroU16::new(p.w),
-                    ) && parser.screen().size() != (rows, cols)
+                    if let (Some(parser), Some(rows), Some(cols)) = (self.parsers.get_mut(&p.id), NonZeroU16::new(p.h), NonZeroU16::new(p.w))
+                        && parser.screen().size() != (rows, cols)
                     {
                         parser.set_size(rows, cols);
                     }
                 }
-                if v.focus != self.view.focus && self.mode == Mode::Copy {
-                    self.scroll(isize::MIN);
+                let moved = v.focus != self.view.focus || v.session != self.view.session;
+                if moved && matches!(self.mode, Mode::Copy(_)) {
+                    self.set_scroll(0);
                     self.mode = Mode::Normal;
                 }
                 self.view = v;
@@ -304,14 +569,11 @@ impl Ui {
                     p.process(&data);
                 }
             }
-            S2C::Snapshot {
-                pane,
-                rows,
-                cols,
-                data,
-            } => {
-                self.parsers
-                    .insert(pane, plain_parser(rows, cols, self.scrollback, &data));
+            S2C::Snapshot { pane, rows, cols, data } => {
+                self.parsers.insert(pane, mirror(rows, cols, self.scrollback, &data));
+                if pane == self.view.focus && matches!(self.mode, Mode::Copy(_)) {
+                    self.mode = Mode::Normal;
+                }
             }
             S2C::Message(m) => self.message = Some(m),
             S2C::Confirm { id, text } => {
@@ -326,54 +588,41 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::PaneSel;
-    use crate::config::Config;
+    use crate::command::Dir;
     use crate::keys::Scanner;
 
-    fn ui() -> Ui {
-        let c = Config::default();
-        let mut ui = Ui::new(c.prefix_bytes().unwrap(), c.bindings(), 100);
+    fn ui_with(cfg: &str) -> Ui {
+        let mut ui = Ui::new(&Config::parse(cfg).unwrap());
         let mut out = vec![];
-        ui.on_server(
-            S2C::Snapshot {
-                pane: 1,
-                rows: 10,
-                cols: 40,
-                data: vec![],
-            },
-            &mut out,
-        );
+        ui.on_server(S2C::Snapshot { pane: 1, rows: 10, cols: 40, data: vec![] }, &mut out);
+        ui.on_server(S2C::Snapshot { pane: 2, rows: 10, cols: 40, data: vec![] }, &mut out);
         ui.on_server(
             S2C::View(View {
                 rows: 11,
                 cols: 81,
-                windows: vec![],
+                windows: vec![
+                    WinInfo { index: 0, name: "sh".into(), active: false, last: true },
+                    WinInfo { index: 1, name: "db".into(), active: true, last: false },
+                ],
                 panes: vec![
-                    PaneInfo {
-                        id: 2,
-                        x: 0,
-                        y: 0,
-                        w: 40,
-                        h: 10,
-                        label: "local".into(),
-                        state: "local".into(),
-                    },
-                    PaneInfo {
-                        id: 1,
-                        x: 41,
-                        y: 0,
-                        w: 40,
-                        h: 10,
-                        label: "a›b".into(),
-                        state: "ssh".into(),
-                    },
+                    PaneInfo { id: 2, x: 0, y: 0, w: 40, h: 10, label: "local".into(), state: "local".into() },
+                    PaneInfo { id: 1, x: 41, y: 0, w: 40, h: 10, label: "a›b".into(), state: "ssh".into() },
                 ],
                 focus: 1,
                 zoomed: false,
+                session: "0".into(),
+                sessions: vec![
+                    SessInfo { name: "0".into(), windows: vec![(0, "sh".into()), (1, "db".into())] },
+                    SessInfo { name: "work".into(), windows: vec![(0, "vim".into())] },
+                ],
             }),
             &mut out,
         );
         ui
+    }
+
+    fn ui() -> Ui {
+        ui_with("")
     }
 
     fn feed(ui: &mut Ui, chunks: &[&[u8]]) -> Vec<Effect> {
@@ -392,34 +641,27 @@ mod tests {
         Effect::Send(C2S::Input(b.to_vec()))
     }
 
+    fn cmd(c: Command) -> Effect {
+        Effect::Send(C2S::Command(c))
+    }
+
+    fn output(ui: &mut Ui, pane: PaneId, data: &[u8]) {
+        ui.on_server(S2C::Output { pane, data: data.to_vec() }, &mut vec![]);
+    }
+
     #[test]
     fn everything_but_the_prefix_passes_through_verbatim() {
         let mut ui = ui();
-        let raw = b"ls -la\r\x1b[A\x1bOB\x1b[1;5C\x01\x03\x1bx\xe2\x82\xac\x1b[13;2u";
+        let raw = b"ls -la\r\x1b[A\x1bOB\x1b[1;5C\x01\x03\x1bx\xe2\x82\xac\x1b[13;2u\x1b[97;5u\x1b[98;5:3u";
         assert_eq!(feed(&mut ui, &[raw]), [input(raw)]);
     }
 
     #[test]
     fn prefix_once_reaches_a_command() {
         let mut ui = ui();
-        assert_eq!(
-            feed(&mut ui, &[b"a\x02c", b"b"]),
-            [
-                input(b"a"),
-                Effect::Send(C2S::Command(Command::NewWindow {
-                    target: None,
-                    relative: false
-                })),
-                input(b"b")
-            ]
-        );
+        assert_eq!(feed(&mut ui, &[b"a\x02c", b"b"]), [input(b"a"), cmd(Command::NewWindow { target: None, relative: false }), input(b"b")]);
         // Prefix and key split across reads, and an arrow as the key.
-        assert_eq!(
-            feed(&mut ui, &[b"\x02", b"\x1b", b"[D"]),
-            [Effect::Send(C2S::Command(Command::SelectPane(
-                PaneSel::Dir(crate::command::Dir::Left)
-            )))]
-        );
+        assert_eq!(feed(&mut ui, &[b"\x02", b"\x1b", b"[D"]), [cmd(Command::SelectPane(PaneSel::Dir(Dir::Left)))]);
         // Unbound key after the prefix is swallowed.
         assert_eq!(feed(&mut ui, &[b"\x02Qz"]), [input(b"z")]);
     }
@@ -431,9 +673,35 @@ mod tests {
     }
 
     #[test]
+    fn prefix_in_the_kitty_protocol() {
+        let mut ui = ui();
+        // The pane's program turned the protocol on; the terminal now sends
+        // C-b as an escape sequence, with releases if asked.
+        output(&mut ui, 1, b"\x1b[>3u");
+        assert_eq!(ui.focused_kitty(), 3);
+        // Press prefix, release prefix, a bare Shift, then `%` three ways.
+        for pct in [&b"%"[..], b"\x1b[53:37;2u", b"\x1b[37u"] {
+            assert_eq!(
+                feed(&mut ui, &[b"\x1b[98;5u\x1b[98;5:3u\x1b[57441;2u", pct]),
+                [cmd(Command::SplitWindow { horizontal: true, target: None, relative: false })]
+            );
+        }
+        // The key's own release reaches the pane, as it asked.
+        assert_eq!(feed(&mut ui, &[b"\x1b[37;1:3u"]), [input(b"\x1b[37;1:3u")]);
+        // A literal prefix goes to the pane in the encoding it expects.
+        assert_eq!(feed(&mut ui, &[b"\x1b[98;5u\x02"]), [input(b"\x1b[98;5u")]);
+        // Other keys in that encoding are the pane's.
+        assert_eq!(feed(&mut ui, &[b"\x1b[97;5u"]), [input(b"\x1b[97;5u")]);
+        // Back to legacy when the program pops its flags.
+        output(&mut ui, 1, b"\x1b[<u");
+        assert_eq!(ui.focused_kitty(), 0);
+        assert_eq!(feed(&mut ui, &[b"\x02\x02"]), [input(b"\x02")]);
+    }
+
+    #[test]
     fn paste_is_never_interpreted() {
         let mut ui = ui();
-        let raw = b"\x1b[200~a\x02d\x02c\x1b[201~";
+        let raw = b"\x1b[200~a\x02d\x02c\x1b[<0;1;1M\x1b[201~";
         assert_eq!(feed(&mut ui, &[raw]), [input(raw)]);
         assert_eq!(feed(&mut ui, &[b"\x02d"]), [Effect::Detach]);
     }
@@ -441,20 +709,8 @@ mod tests {
     #[test]
     fn ssh_prompt_opens_a_target() {
         let mut ui = ui();
-        assert_eq!(
-            feed(&mut ui, &[b"\x02Sbastion>dx\x7fb\r"]),
-            [Effect::Send(C2S::Command(Command::NewWindow {
-                target: Some("bastion>db".into()),
-                relative: false
-            }))]
-        );
-        assert_eq!(
-            feed(&mut ui, &[b"\x02Fdb\r"]),
-            [Effect::Send(C2S::Command(Command::NewWindow {
-                target: Some("db".into()),
-                relative: true
-            }))]
-        );
+        assert_eq!(feed(&mut ui, &[b"\x02Sbastion>dx\x7fb\r"]), [cmd(Command::NewWindow { target: Some("bastion>db".into()), relative: false })]);
+        assert_eq!(feed(&mut ui, &[b"\x02Fdb\r"]), [cmd(Command::NewWindow { target: Some("db".into()), relative: true })]);
         // Escape cancels.
         let mut s = Scanner::default();
         let mut out = vec![];
@@ -470,27 +726,39 @@ mod tests {
     fn confirmations() {
         let mut ui = ui();
         assert_eq!(feed(&mut ui, &[b"\x02xn"]), []);
-        assert_eq!(
-            feed(&mut ui, &[b"\x02xy"]),
-            [Effect::Send(C2S::Command(Command::KillPane))]
-        );
+        assert_eq!(feed(&mut ui, &[b"\x02xy"]), [cmd(Command::KillPane)]);
         // A server confirmation waits for the prompt in progress.
         let mut out = vec![];
         feed(&mut ui, &[b"\x02:"]);
-        ui.on_server(
-            S2C::Confirm {
-                id: 7,
-                text: "open?".into(),
-            },
-            &mut out,
-        );
+        ui.on_server(S2C::Confirm { id: 7, text: "open?".into() }, &mut out);
         assert!(matches!(ui.mode, Mode::Prompt { .. }));
         feed(&mut ui, &[b"\x1b\x1b"]);
         assert!(matches!(ui.mode, Mode::Confirm { .. }));
-        assert_eq!(
-            feed(&mut ui, &[b"x"]),
-            [Effect::Send(C2S::Confirm { id: 7, yes: false })]
-        );
+        assert_eq!(feed(&mut ui, &[b"x"]), [Effect::Send(C2S::Confirm { id: 7, yes: false })]);
+    }
+
+    #[test]
+    fn repeatable_keys_need_the_prefix_once() {
+        let mut ui = ui();
+        let up = || cmd(Command::ResizePane(Dir::Up, 1));
+        // C-Up three times after one prefix; then a plain key ends it and
+        // goes to the pane.
+        assert_eq!(feed(&mut ui, &[b"\x02\x1b[1;5A\x1b[1;5A\x1b[1;5Ax"]), [up(), up(), up(), input(b"x")]);
+        assert_eq!(ui.mode, Mode::Normal);
+        // A bound but not repeatable key is the pane's, not a command.
+        assert_eq!(feed(&mut ui, &[b"\x02\x1b[1;5Ac"]), [up(), input(b"c")]);
+        // The window closes by itself.
+        let seq = ui.repeat_seq;
+        feed(&mut ui, &[b"\x02\x1b[1;5A"]);
+        assert_eq!(ui.mode, Mode::Repeat);
+        assert_eq!(ui.repeat_seq, seq + 1);
+        ui.end_repeat();
+        assert_eq!(feed(&mut ui, &[b"\x1b[1;5A"]), [input(b"\x1b[1;5A")]);
+        // Arrows that move between panes do not repeat unless configured.
+        assert_eq!(feed(&mut ui, &[b"\x02\x1b[A\x1b[A"]), [cmd(Command::SelectPane(PaneSel::Dir(Dir::Up))), input(b"\x1b[A")]);
+        let mut ui = ui_with("repeat = ['Up']");
+        let sel = || cmd(Command::SelectPane(PaneSel::Dir(Dir::Up)));
+        assert_eq!(feed(&mut ui, &[b"\x02\x1b[A\x1b[A"]), [sel(), sel()]);
     }
 
     #[test]
@@ -498,49 +766,82 @@ mod tests {
         let mut ui = ui();
         // Not requested by the pane: dropped.
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;50;3M"]), []);
-        ui.on_server(
-            S2C::Output {
-                pane: 1,
-                data: b"\x1b[?1000h\x1b[?1006h".to_vec(),
-            },
-            &mut vec![],
-        );
+        output(&mut ui, 1, b"\x1b[?1000h\x1b[?1006h");
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;50;3M"]), [input(b"\x1b[<0;9;3M")]);
         // Outside the focused pane: dropped.
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M"]), []);
-        ui.on_server(
-            S2C::Output {
-                pane: 1,
-                data: b"\x1b[?1006l".to_vec(),
-            },
-            &mut vec![],
-        );
-        assert_eq!(
-            feed(&mut ui, &[b"\x1b[<0;50;3m"]),
-            [input(&[0x1b, b'[', b'M', 35, 41, 35])]
-        );
+        output(&mut ui, 1, b"\x1b[?1006l");
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;50;3m"]), [input(&[0x1b, b'[', b'M', 35, 41, 35])]);
     }
 
     #[test]
-    fn copy_mode_scrolls_locally() {
+    fn mouse_option_selects_and_scrolls() {
+        let mut ui = ui_with("mouse = true");
+        // A click in the other pane focuses it; on a window name, selects it.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M\x1b[<0;5;3m"]), [cmd(Command::SelectPane(PaneSel::Id(2)))]);
+        assert_eq!(status_left(&ui.view).0, "[0] 0:sh- 1:db* ");
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;6;11M"]), [cmd(Command::SelectWindow(0))]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;4;11M"]), []);
+        // The wheel scrolls history in copy mode and back out of it.
+        let lines: Vec<u8> = (0..50).flat_map(|i| format!("l{i}\r\n").into_bytes()).collect();
+        output(&mut ui, 1, &lines);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<64;50;3M"]), []);
+        assert!(matches!(ui.mode, Mode::Copy(_)));
+        assert_eq!(ui.focused_screen().unwrap().scrollback(), 3);
+        feed(&mut ui, &[b"\x1b[<65;50;3M"]);
+        assert_eq!(ui.focused_screen().unwrap().scrollback(), 0);
+        // A pane that wants the mouse still gets it.
+        feed(&mut ui, &[b"q"]);
+        output(&mut ui, 1, b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(feed(&mut ui, &[b"\x1b[<64;50;3M"]), [input(b"\x1b[<64;9;3M")]);
+    }
+
+    #[test]
+    fn copy_mode_moves_selects_and_copies() {
         let mut ui = ui();
-        let mut text = Vec::new();
-        for i in 0..50 {
-            text.extend(format!("l{i}\r\n").into_bytes());
-        }
-        ui.on_server(
-            S2C::Output {
-                pane: 1,
-                data: text,
-            },
-            &mut vec![],
-        );
+        let lines: Vec<u8> = (0..50).flat_map(|i| format!("line {i} here\r\n").into_bytes()).collect();
+        output(&mut ui, 1, &lines);
+        output(&mut ui, 1, b"$ ");
+        // The cursor starts where the pane's is and scrolls when it leaves the top.
         assert_eq!(feed(&mut ui, &[b"\x02[kk"]), []);
+        assert_eq!(ui.focused_screen().unwrap().scrollback(), 0);
+        feed(&mut ui, &[b"kkkkkkkkk"]);
         assert_eq!(ui.focused_screen().unwrap().scrollback(), 2);
         feed(&mut ui, &[b"g"]);
         assert_eq!(ui.focused_screen().unwrap().scrollback(), 41);
-        feed(&mut ui, &[b"q"]);
-        assert_eq!(ui.focused_screen().unwrap().scrollback(), 0);
+        assert!(matches!(ui.mode, Mode::Copy(CopyState { row: 0, .. })));
+        // Select from the second word of line 0 to the first of line 1.
+        assert_eq!(feed(&mut ui, &[b"0wvjb$b"]), []);
+        let out = feed(&mut ui, &[b"y"]);
+        assert_eq!(out, [Effect::Copy("0 here\nline 1 h".into())]);
         assert_eq!(ui.mode, Mode::Normal);
+        assert_eq!(ui.focused_screen().unwrap().scrollback(), 0);
+        // Escape drops a selection first, then leaves; q leaves at once.
+        feed(&mut ui, &[b"\x02[v"]);
+        let mut s = Scanner::default();
+        s.feed(b"\x1b");
+        ui.on_unit(&s.next(true).unwrap(), &mut vec![]);
+        assert!(matches!(ui.mode, Mode::Copy(CopyState { sel: None, .. })));
+        assert_eq!(feed(&mut ui, &[b"q"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        // Backwards selections and wrapped lines.
+        output(&mut ui, 1, b"\r\n0123456789012345678901234567890123456789wrapped tail\r\n");
+        assert_eq!(feed(&mut ui, &[b"\x02[kk0vj$y"]), [Effect::Copy("0123456789012345678901234567890123456789wrapped tail".into())]);
+        assert_eq!(feed(&mut ui, &[b"\x02[k$vky"]), [Effect::Copy("12345678901234567890123456789wrapped tail".into())]);
+    }
+
+    #[test]
+    fn choose_tree_switches_session_and_window() {
+        let mut ui = ui();
+        feed(&mut ui, &[b"\x02w"]);
+        let Mode::Tree { items, sel } = &ui.mode else { panic!() };
+        assert_eq!(
+            items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
+            ["0: 2 windows", "    0: sh", "    1: db", "work: 1 windows", "    0: vim"]
+        );
+        assert_eq!(*sel, 2);
+        assert_eq!(feed(&mut ui, &[b"jj\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "work".into(), window: Some(0) }))]);
+        assert_eq!(feed(&mut ui, &[b"\x02skkkkkk\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "0".into(), window: None }))]);
+        assert_eq!(feed(&mut ui, &[b"\x02sq"]), []);
     }
 }

@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-pub const PROTO_VERSION: u32 = 1;
+pub const PROTO_VERSION: u32 = 2;
 const MAX_FRAME: usize = 64 << 20;
 
 pub type PaneId = u64;
@@ -51,7 +51,15 @@ pub enum PaneEvt {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum ToAgent {
-    Hello { proto: u32, owner: String },
+    Hello {
+        proto: u32,
+        owner: String,
+        kitty: bool,
+    },
+    /// Whether the user's terminal speaks the kitty keyboard protocol.
+    Caps {
+        kitty: bool,
+    },
     Req(PaneReq),
 }
 
@@ -62,12 +70,22 @@ pub enum FromAgent {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum SessionReq {
+    /// The first session; one is made if there is none.
+    Default,
+    Named(String),
+    New(Option<String>),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum C2S {
     /// Attach as an interactive client.
     Hello {
         proto: u32,
         rows: u16,
         cols: u16,
+        kitty: bool,
+        session: SessionReq,
     },
     /// One-shot: open a target, then the server answers `OpenResult`.
     Open {
@@ -90,31 +108,23 @@ pub enum C2S {
         id: u64,
         yes: bool,
     },
+    /// One-shot: list sessions.
+    List {
+        proto: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum S2C {
-    Hello {
-        proto: u32,
-    },
+    Hello { proto: u32 },
     View(View),
-    Output {
-        pane: PaneId,
-        data: Vec<u8>,
-    },
-    Snapshot {
-        pane: PaneId,
-        rows: u16,
-        cols: u16,
-        data: Vec<u8>,
-    },
+    Output { pane: PaneId, data: Vec<u8> },
+    Snapshot { pane: PaneId, rows: u16, cols: u16, data: Vec<u8> },
     Message(String),
-    Confirm {
-        id: u64,
-        text: String,
-    },
+    Confirm { id: u64, text: String },
     Exit(String),
     OpenResult(Result<String, String>),
+    Sessions(Vec<String>),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
@@ -125,6 +135,14 @@ pub struct View {
     pub panes: Vec<PaneInfo>,
     pub focus: PaneId,
     pub zoomed: bool,
+    pub session: String,
+    pub sessions: Vec<SessInfo>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct SessInfo {
+    pub name: String,
+    pub windows: Vec<(usize, String)>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -174,16 +192,12 @@ pub async fn read_frame<R: AsyncRead + Unpin, T: DeserializeOwned>(r: &mut R) ->
     }
     let mut body = vec![0u8; len];
     r.read_exact(&mut body).await.context("truncated frame")?;
-    Ok(Some(
-        postcard::from_bytes(&body).context("malformed frame")?,
-    ))
+    Ok(Some(postcard::from_bytes(&body).context("malformed frame")?))
 }
 
 pub fn check_proto(theirs: u32) -> Result<()> {
     if theirs != PROTO_VERSION {
-        bail!(
-            "protocol mismatch: ours {PROTO_VERSION}, theirs {theirs} (restart the peermux server or update the other side)"
-        );
+        bail!("protocol mismatch: ours {PROTO_VERSION}, theirs {theirs} (restart the peermux server or update the other side)");
     }
     Ok(())
 }
@@ -195,11 +209,7 @@ mod tests {
     #[tokio::test]
     async fn round_trip() {
         let msgs = vec![
-            C2S::Hello {
-                proto: PROTO_VERSION,
-                rows: 24,
-                cols: 80,
-            },
+            C2S::Hello { proto: PROTO_VERSION, rows: 24, cols: 80, kitty: false, session: SessionReq::Default },
             C2S::Input(vec![0, 1, 2, 255]),
             C2S::Command(Command::SelectWindow(3)),
         ];
@@ -209,10 +219,7 @@ mod tests {
         }
         let mut r = &buf[..];
         for m in &msgs {
-            assert_eq!(
-                read_frame::<_, C2S>(&mut r).await.unwrap().as_ref(),
-                Some(m)
-            );
+            assert_eq!(read_frame::<_, C2S>(&mut r).await.unwrap().as_ref(), Some(m));
         }
         assert_eq!(read_frame::<_, C2S>(&mut r).await.unwrap(), None);
     }

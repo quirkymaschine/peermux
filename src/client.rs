@@ -6,7 +6,7 @@ use crate::keys::Scanner;
 use crate::proto::*;
 use crate::route::Route;
 use crate::server::socket_path;
-use crate::ui::{Effect, Mode, Ui};
+use crate::ui::{Effect, Mode, Ui, status_left};
 use anyhow::{Context, Result, bail};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -22,9 +22,7 @@ pub async fn connect(path: &Path, start: Option<&str>) -> Result<UnixStream> {
     if let Ok(s) = UnixStream::connect(path).await {
         return Ok(s);
     }
-    let Some(name) = start else {
-        bail!("no peermux server on {}", path.display())
-    };
+    let Some(name) = start else { bail!("no peermux server on {}", path.display()) };
     crate::util::spawn_detached(&["-L", name, "server"], Some(&path.with_extension("log")))?;
     for _ in 0..100 {
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -32,39 +30,37 @@ pub async fn connect(path: &Path, start: Option<&str>) -> Result<UnixStream> {
             return Ok(s);
         }
     }
-    bail!(
-        "the peermux server did not start; see {}",
-        path.with_extension("log").display()
-    )
+    bail!("the peermux server did not start; see {}", path.with_extension("log").display())
 }
 
-/// Is this terminal itself a peermux pane? Asks with XTVERSION, which travels
-/// through any number of ssh hops; the DA1 query after it is answered by
-/// every terminal and marks the end of the wait.
-pub fn inside_peermux() -> bool {
-    if std::env::var_os("PEERMUX").is_some() {
-        return true;
-    }
+/// What the terminal peermux was started in says about itself.
+#[derive(Default, Clone, Copy)]
+pub struct TermInfo {
+    /// It is a peermux pane.
+    pub peermux: bool,
+    /// It speaks the kitty keyboard protocol.
+    pub kitty: bool,
+}
+
+/// Ask the terminal who it is. XTVERSION travels through any number of ssh
+/// hops, so a peermux pane is recognised without any environment; the DA1
+/// query at the end is answered by every terminal and ends the wait.
+pub fn probe_terminal() -> TermInfo {
+    let mut info = TermInfo { peermux: std::env::var_os("PEERMUX").is_some(), kitty: false };
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-        return false;
+        return info;
     }
     if crossterm::terminal::enable_raw_mode().is_err() {
-        return false;
+        return info;
     }
     let mut out = std::io::stdout();
-    let _ = out.write_all(b"\x1b[>q\x1b[c");
+    let _ = out.write_all(b"\x1b[>q\x1b[?u\x1b[c");
     let _ = out.flush();
     let mut got = Vec::new();
     let deadline = std::time::Instant::now() + Duration::from_millis(1000);
     loop {
-        let left = deadline
-            .saturating_duration_since(std::time::Instant::now())
-            .as_millis() as i32;
-        let mut fd = libc::pollfd {
-            fd: 0,
-            events: libc::POLLIN,
-            revents: 0,
-        };
+        let left = deadline.saturating_duration_since(std::time::Instant::now()).as_millis() as i32;
+        let mut fd = libc::pollfd { fd: 0, events: libc::POLLIN, revents: 0 };
         if left == 0 || unsafe { libc::poll(&mut fd, 1, left) } <= 0 {
             break;
         }
@@ -74,15 +70,34 @@ pub fn inside_peermux() -> bool {
             break;
         }
         got.extend_from_slice(&buf[..n as usize]);
-        // The DA1 answer: ESC [ ? … c
-        if let Some(i) = got.windows(3).position(|w| w == b"\x1b[?")
-            && got[i..].contains(&b'c')
-        {
+        if terminal_answers(&got).2 {
             break;
         }
     }
     let _ = crossterm::terminal::disable_raw_mode();
-    got.windows(9).any(|w| w == b">|peermux")
+    let (peermux, kitty, _) = terminal_answers(&got);
+    info.peermux |= peermux;
+    info.kitty = kitty;
+    info
+}
+
+/// (is peermux, speaks kitty, the DA1 answer has arrived)
+fn terminal_answers(got: &[u8]) -> (bool, bool, bool) {
+    let peermux = got.windows(9).any(|w| w == b">|peermux");
+    let (mut kitty, mut done) = (false, false);
+    // Answers of the form ESC [ ? digits… (u | c)
+    let mut i = 0;
+    while let Some(at) = got[i..].windows(3).position(|w| w == b"\x1b[?") {
+        let rest = &got[i + at + 3..];
+        let n = rest.iter().take_while(|b| b.is_ascii_digit() || **b == b';').count();
+        match rest.get(n) {
+            Some(b'u') => kitty = true,
+            Some(b'c') => done = true,
+            _ => {}
+        }
+        i += at + 3;
+    }
+    (peermux, kitty, done)
 }
 
 /// `peermux open <target>`: from inside a pane, ask the peermux that owns the
@@ -90,17 +105,13 @@ pub fn inside_peermux() -> bool {
 pub async fn open(name: &str, target: &str, absolute: bool) -> Result<()> {
     let route = Route::parse(target)?;
     if let Some(sock) = std::env::var_os("PEERMUX") {
-        let from_pane = std::env::var("PEERMUX_PANE")
-            .ok()
-            .and_then(|p| p.parse().ok());
+        let from_pane = std::env::var("PEERMUX_PANE").ok().and_then(|p| p.parse().ok());
         let mut s = connect(Path::new(&sock), None).await?;
-        println!(
-            "opened {}",
-            open_on(&mut s, target, !absolute, from_pane).await?
-        );
+        println!("opened {}", open_on(&mut s, target, !absolute, from_pane).await?);
         return Ok(());
     }
-    if inside_peermux() {
+    let info = probe_terminal();
+    if info.peermux {
         let mode = if absolute { "abs" } else { "rel" };
         print!("\x1b]{};open;{};{}\x07", crate::term::OSC, mode, target);
         std::io::stdout().flush()?;
@@ -111,25 +122,11 @@ pub async fn open(name: &str, target: &str, absolute: bool) -> Result<()> {
     let mut s = connect(&path, Some(name)).await?;
     open_on(&mut s, target, false, None).await?;
     drop(s);
-    attach(name, true).await
+    attach_with(name, SessionReq::Default, info).await
 }
 
-async fn open_on(
-    s: &mut UnixStream,
-    target: &str,
-    relative: bool,
-    from_pane: Option<PaneId>,
-) -> Result<String> {
-    write_frame(
-        s,
-        &C2S::Open {
-            proto: PROTO_VERSION,
-            target: target.into(),
-            relative,
-            from_pane,
-        },
-    )
-    .await?;
+async fn open_on(s: &mut UnixStream, target: &str, relative: bool, from_pane: Option<PaneId>) -> Result<String> {
+    write_frame(s, &C2S::Open { proto: PROTO_VERSION, target: target.into(), relative, from_pane }).await?;
     match read_frame::<_, S2C>(s).await? {
         Some(S2C::OpenResult(Ok(label))) => Ok(label),
         Some(S2C::OpenResult(Err(e))) => bail!("{e}"),
@@ -139,13 +136,17 @@ async fn open_on(
 
 pub async fn kill_server(name: &str) -> Result<()> {
     let mut s = connect(&socket_path(name)?, None).await?;
-    write_frame(
-        &mut s,
-        &C2S::KillServer {
-            proto: PROTO_VERSION,
-        },
-    )
-    .await
+    write_frame(&mut s, &C2S::KillServer { proto: PROTO_VERSION }).await
+}
+
+pub async fn list(name: &str) -> Result<()> {
+    let mut s = connect(&socket_path(name)?, None).await?;
+    write_frame(&mut s, &C2S::List { proto: PROTO_VERSION }).await?;
+    match read_frame::<_, S2C>(&mut s).await? {
+        Some(S2C::Sessions(lines)) => lines.iter().for_each(|l| println!("{l}")),
+        _ => bail!("unexpected answer from the server"),
+    }
+    Ok(())
 }
 
 /// What the outer terminal has been told to do on behalf of the focused pane.
@@ -155,66 +156,72 @@ struct Outer {
     app_keypad: bool,
     paste: bool,
     mouse: MouseProtocolMode,
+    kitty: u8,
 }
 
-const OUTER_OFF: Outer = Outer {
-    app_cursor: false,
-    app_keypad: false,
-    paste: false,
-    mouse: MouseProtocolMode::None,
-};
+const OUTER_OFF: Outer = Outer { app_cursor: false, app_keypad: false, paste: false, mouse: MouseProtocolMode::None, kitty: 0 };
 
 impl Outer {
-    fn wanted(ui: &Ui) -> Outer {
-        match (ui.focused_screen(), &ui.mode) {
-            (Some(s), Mode::Normal | Mode::Prefix) => Outer {
+    fn wanted(ui: &Ui, kitty_ok: bool) -> Outer {
+        let mut want = match (ui.focused_screen(), &ui.mode) {
+            (Some(s), Mode::Normal | Mode::Prefix | Mode::Repeat) => Outer {
                 app_cursor: s.application_cursor(),
                 app_keypad: s.application_keypad(),
                 paste: s.bracketed_paste(),
                 mouse: s.mouse_protocol_mode(),
+                kitty: 0,
             },
             _ => OUTER_OFF,
+        };
+        if ui.mouse_on && want.mouse == MouseProtocolMode::None {
+            want.mouse = MouseProtocolMode::PressRelease;
         }
+        // Only while keys go straight to the pane: peermux's own modes read
+        // keys in the plain encoding.
+        if kitty_ok && ui.mode == Mode::Normal {
+            want.kitty = ui.focused_kitty();
+        }
+        want
     }
 
     fn switch(self, to: Outer, out: &mut Vec<u8>) {
         if self.app_cursor != to.app_cursor {
-            out.extend_from_slice(if to.app_cursor {
-                b"\x1b[?1h"
-            } else {
-                b"\x1b[?1l"
-            });
+            out.extend_from_slice(if to.app_cursor { b"\x1b[?1h" } else { b"\x1b[?1l" });
         }
         if self.app_keypad != to.app_keypad {
             out.extend_from_slice(if to.app_keypad { b"\x1b=" } else { b"\x1b>" });
         }
         if self.paste != to.paste {
-            out.extend_from_slice(if to.paste {
-                b"\x1b[?2004h"
-            } else {
-                b"\x1b[?2004l"
-            });
+            out.extend_from_slice(if to.paste { b"\x1b[?2004h" } else { b"\x1b[?2004l" });
         }
         if self.mouse != to.mouse {
             out.extend_from_slice(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l");
             match to.mouse {
                 MouseProtocolMode::None => out.extend_from_slice(b"\x1b[?1006l"),
-                MouseProtocolMode::Press | MouseProtocolMode::PressRelease => {
-                    out.extend_from_slice(b"\x1b[?1000h\x1b[?1006h")
-                }
+                MouseProtocolMode::Press | MouseProtocolMode::PressRelease => out.extend_from_slice(b"\x1b[?1000h\x1b[?1006h"),
                 MouseProtocolMode::ButtonMotion => out.extend_from_slice(b"\x1b[?1002h\x1b[?1006h"),
                 MouseProtocolMode::AnyMotion => out.extend_from_slice(b"\x1b[?1003h\x1b[?1006h"),
             }
         }
+        if self.kitty != to.kitty {
+            out.extend_from_slice(format!("\x1b[={};1u", to.kitty).as_bytes());
+        }
     }
 }
 
-struct Restore(Outer);
+struct Restore {
+    outer: Outer,
+    kitty_ok: bool,
+}
 
 impl Drop for Restore {
     fn drop(&mut self) {
         let mut out = Vec::new();
-        self.0.switch(OUTER_OFF, &mut out);
+        self.outer.switch(OUTER_OFF, &mut out);
+        if self.kitty_ok {
+            // Give back the keyboard mode that was there before us.
+            out.extend_from_slice(b"\x1b[<u");
+        }
         out.extend_from_slice(b"\x1b[?25h\x1b[?1049l");
         let _ = std::io::stdout().write_all(&out);
         let _ = std::io::stdout().flush();
@@ -222,34 +229,69 @@ impl Drop for Restore {
     }
 }
 
-pub async fn attach(name: &str, nest: bool) -> Result<()> {
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = (chunk[0] as u32) << 16 | (*chunk.get(1).unwrap_or(&0) as u32) << 8 | *chunk.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[(n >> (18 - 6 * i)) as usize & 63] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// Put text on the clipboard: through the terminal (OSC 52), and through the
+/// configured command if there is one.
+fn copy_out(cfg: &Config, text: String) -> Result<()> {
+    let mut out = std::io::stdout();
+    out.write_all(format!("\x1b]52;c;{}\x07", base64(text.as_bytes())).as_bytes())?;
+    out.flush()?;
+    if let Some(cmd) = cfg.copy_command.clone().filter(|c| !c.trim().is_empty()) {
+        std::thread::spawn(move || {
+            let child = std::process::Command::new("sh")
+                .args(["-c", &cmd])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn();
+            if let Ok(mut child) = child {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(text.as_bytes());
+                }
+                let _ = child.wait();
+            }
+        });
+    }
+    Ok(())
+}
+
+pub async fn attach(name: &str, nest: bool, session: SessionReq) -> Result<()> {
     if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
         bail!("peermux needs a terminal");
     }
-    if !nest && inside_peermux() {
-        bail!(
-            "this terminal is already a peermux pane: use `peermux open <host>` to open a tab next to it (or --nest to nest anyway)"
-        );
+    let info = probe_terminal();
+    if !nest && info.peermux {
+        bail!("this terminal is already a peermux pane: use `peermux open <host>` to open a tab next to it (or --nest to nest anyway)");
     }
+    attach_with(name, session, info).await
+}
+
+async fn attach_with(name: &str, session: SessionReq, info: TermInfo) -> Result<()> {
     let cfg = Config::load()?;
     let stream = connect(&socket_path(name)?, Some(name)).await?;
     let (mut rd, mut wr) = stream.into_split();
 
     crossterm::terminal::enable_raw_mode().context("entering raw mode")?;
-    let mut restore = Restore(OUTER_OFF);
-    std::io::stdout().write_all(b"\x1b[?1049h")?;
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
+    let mut restore = Restore { outer: OUTER_OFF, kitty_ok: info.kitty };
+    std::io::stdout().write_all(if info.kitty { b"\x1b[?1049h\x1b[>u" } else { b"\x1b[?1049h" })?;
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     let (cols, rows) = crossterm::terminal::size()?;
-    write_frame(
-        &mut wr,
-        &C2S::Hello {
-            proto: PROTO_VERSION,
-            rows,
-            cols,
-        },
-    )
-    .await?;
+    write_frame(&mut wr, &C2S::Hello { proto: PROTO_VERSION, rows, cols, kitty: info.kitty, session }).await?;
 
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
     std::thread::spawn(move || {
@@ -276,19 +318,15 @@ pub async fn attach(name: &str, nest: bool) -> Result<()> {
     });
     let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
 
-    let mut ui = Ui::new(cfg.prefix_bytes()?, cfg.bindings(), cfg.scrollback);
+    let mut ui = Ui::new(&cfg);
     let mut scanner = Scanner::default();
     let mut effects = Vec::new();
+    let mut repeat_seq = ui.repeat_seq;
+    let mut repeat_until = tokio::time::Instant::now();
     let bye;
     'main: loop {
         // A lone ESC is the Escape key only if nothing follows it shortly.
-        let flush = async {
-            if scanner.pending() {
-                tokio::time::sleep(Duration::from_millis(40)).await
-            } else {
-                std::future::pending().await
-            }
-        };
+        let flush = async { if scanner.pending() { tokio::time::sleep(Duration::from_millis(40)).await } else { std::future::pending().await } };
         tokio::select! {
             bytes = in_rx.recv() => {
                 let Some(bytes) = bytes else { bye = "[input closed]".to_string(); break };
@@ -317,10 +355,16 @@ pub async fn attach(name: &str, nest: bool) -> Result<()> {
                 let (cols, rows) = crossterm::terminal::size()?;
                 effects.push(Effect::Send(C2S::Resize { rows, cols }));
             }
+            _ = tokio::time::sleep_until(repeat_until), if ui.mode == Mode::Repeat => ui.end_repeat(),
+        }
+        if ui.repeat_seq != repeat_seq {
+            repeat_seq = ui.repeat_seq;
+            repeat_until = tokio::time::Instant::now() + Duration::from_millis(cfg.repeat_time);
         }
         for e in effects.drain(..) {
             match e {
                 Effect::Send(m) => write_frame(&mut wr, &m).await?,
+                Effect::Copy(text) => copy_out(&cfg, text)?,
                 Effect::Detach => {
                     bye = "[detached]".to_string();
                     break 'main;
@@ -337,11 +381,11 @@ pub async fn attach(name: &str, nest: bool) -> Result<()> {
                 f.set_cursor_position(pos);
             }
         })?;
-        let want = Outer::wanted(&ui);
-        if want != restore.0 {
+        let want = Outer::wanted(&ui, info.kitty);
+        if want != restore.outer {
             let mut out = Vec::new();
-            restore.0.switch(want, &mut out);
-            restore.0 = want;
+            restore.outer.switch(want, &mut out);
+            restore.outer = want;
             std::io::stdout().write_all(&out)?;
             std::io::stdout().flush()?;
         }
@@ -393,13 +437,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             }
         }
     }
-    let open = |x: i32, y: i32| {
-        x >= 0
-            && y >= 0
-            && x < w as i32
-            && y < body as i32
-            && !covered[y as usize * w as usize + x as usize]
-    };
+    let open = |x: i32, y: i32| x >= 0 && y >= 0 && x < w as i32 && y < body as i32 && !covered[y as usize * w as usize + x as usize];
     for y in 0..body {
         for x in 0..w {
             let i = y as usize * w as usize + x as usize;
@@ -414,11 +452,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 (false, true) => "─",
                 _ => "│",
             };
-            let fg = if near_focus[i] {
-                Color::Green
-            } else {
-                Color::DarkGray
-            };
+            let fg = if near_focus[i] { Color::Green } else { Color::DarkGray };
             put(buf, x, y, glyph, Style::default().fg(fg));
         }
     }
@@ -444,9 +478,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 if cell.is_wide_continuation() {
                     continue;
                 }
-                let mut style = Style::default()
-                    .fg(color(cell.fgcolor()))
-                    .bg(color(cell.bgcolor()));
+                let mut style = Style::default().fg(color(cell.fgcolor())).bg(color(cell.bgcolor()));
                 for (on, m) in [
                     (cell.bold(), Modifier::BOLD),
                     (cell.dim(), Modifier::DIM),
@@ -458,11 +490,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                         style = style.add_modifier(m);
                     }
                 }
-                let text = if cell.has_contents() {
-                    cell.contents()
-                } else {
-                    " "
-                };
+                let text = if cell.has_contents() { cell.contents() } else { " " };
                 // A wide character in the last column has no room.
                 if cell.is_wide() && col + 1 >= p.w {
                     continue;
@@ -470,15 +498,44 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 buf[(x, y)].set_symbol(text).set_style(style);
             }
         }
-        if p.id == ui.view.focus
-            && matches!(ui.mode, Mode::Normal | Mode::Prefix)
-            && !screen.hide_cursor()
-            && screen.scrollback() == 0
+        if p.id == ui.view.focus && matches!(ui.mode, Mode::Normal | Mode::Prefix | Mode::Repeat) && !screen.hide_cursor() && screen.scrollback() == 0
         {
             let (r, c) = screen.cursor_position();
             if r < p.h && c < p.w && p.y + r < body && p.x + c < w {
                 cursor = Some(Position::new(p.x + c, p.y + r));
             }
+        }
+    }
+
+    // Copy mode: the selection, and its own cursor.
+    if let (Mode::Copy(st), Some(p), Some(screen)) = (&ui.mode, ui.focused(), ui.focused_screen()) {
+        let top = screen.scrollback_len() - screen.scrollback();
+        if let Some((start, end)) = Ui::copy_range(st) {
+            for row in 0..p.h.min(body.saturating_sub(p.y)) {
+                for col in 0..p.w.min(w.saturating_sub(p.x)) {
+                    let at = (top + row as usize, col);
+                    if at >= start && at <= end {
+                        let cell = &mut buf[(p.x + col, p.y + row)];
+                        cell.set_style(Style::default().fg(Color::Black).bg(Color::Yellow));
+                    }
+                }
+            }
+        }
+        if st.row >= top && st.row - top < p.h as usize && p.y + ((st.row - top) as u16) < body && p.x + st.col < w {
+            cursor = Some(Position::new(p.x + st.col, p.y + (st.row - top) as u16));
+        }
+    }
+
+    if let Mode::Tree { items, sel } = &ui.mode {
+        for y in 0..body {
+            put(buf, 0, y, &" ".repeat(w as usize), Style::default());
+        }
+        // Keep the selection on screen.
+        let first = sel.saturating_sub(body.saturating_sub(1) as usize);
+        for (row, (i, item)) in items.iter().enumerate().skip(first).take(body as usize).enumerate() {
+            let style = if i == *sel { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+            let line: String = format!("{:<1$}", item.text, w as usize).chars().take(w as usize).collect();
+            put(buf, 0, row as u16, &line, style);
         }
     }
 
@@ -489,15 +546,9 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
         let width = 44u16;
         for (i, (k, v)) in ui.bindings.iter().enumerate() {
-            let (col, row) = (
-                (i / body.max(1) as usize) as u16,
-                (i % body.max(1) as usize) as u16,
-            );
+            let (col, row) = ((i / body.max(1) as usize) as u16, (i % body.max(1) as usize) as u16);
             if col * width < w {
-                let line: String = format!("{k:>8}  {v}")
-                    .chars()
-                    .take(width as usize - 1)
-                    .collect();
+                let line: String = format!("{k:>8}  {v}").chars().take(width as usize - 1).collect();
                 put(buf, col * width, row, &line, style);
             }
         }
@@ -524,16 +575,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             put(buf, 0, y, ui.message.as_deref().unwrap(), alert);
         }
         mode => {
-            let mut left = String::from("[peermux] ");
-            for win in &ui.view.windows {
-                let flag = match (win.active, win.last) {
-                    (true, _) if ui.view.zoomed => "*Z",
-                    (true, _) => "*",
-                    (_, true) => "-",
-                    _ => "",
-                };
-                left.push_str(&format!("{}:{}{} ", win.index, win.name, flag));
-            }
+            let left = status_left(&ui.view).0;
             let mut right = match ui.focused() {
                 Some(p) => format!(" \"{}\" {} ", p.label, p.state),
                 None => String::new(),
@@ -541,22 +583,15 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             if *mode == Mode::Prefix {
                 right.insert_str(0, " ^");
             }
-            if let (Mode::Copy, Some(s)) = (mode, ui.focused_screen()) {
-                right.insert_str(0, &format!(" [{}]", s.scrollback()));
+            if let (Mode::Copy(_), Some(s)) = (mode, ui.focused_screen()) {
+                right.insert_str(0, &format!(" [{}/{}]", s.scrollback(), s.scrollback_len()));
             }
             put(buf, 0, y, &blank, bar);
             put(buf, 0, y, &left, bar);
             // The pane's state always shows; the window list gives way.
-            let short = ui
-                .focused()
-                .map(|p| format!(" {} ", p.state))
-                .unwrap_or_default();
+            let short = ui.focused().map(|p| format!(" {} ", p.state)).unwrap_or_default();
             let lw = left.chars().count() as u16;
-            let right = if right.chars().count() as u16 + lw <= w {
-                right
-            } else {
-                short
-            };
+            let right = if right.chars().count() as u16 + lw <= w { right } else { short };
             let rw = (right.chars().count() as u16).min(w);
             put(buf, w - rw, y, &right, bar);
         }
@@ -570,73 +605,33 @@ mod tests {
 
     #[test]
     fn draws_panes_separator_and_status() {
-        let c = Config::default();
-        let mut ui = Ui::new(vec![2], c.bindings(), 0);
+        let mut ui = Ui::new(&Config::default());
         let mut out = vec![];
-        ui.on_server(
-            S2C::Snapshot {
-                pane: 1,
-                rows: 3,
-                cols: 5,
-                data: b"left".to_vec(),
-            },
-            &mut out,
-        );
-        ui.on_server(
-            S2C::Snapshot {
-                pane: 2,
-                rows: 3,
-                cols: 6,
-                data: b"\x1b[31mright".to_vec(),
-            },
-            &mut out,
-        );
+        ui.on_server(S2C::Snapshot { pane: 1, rows: 3, cols: 5, data: b"left".to_vec() }, &mut out);
+        ui.on_server(S2C::Snapshot { pane: 2, rows: 3, cols: 6, data: b"\x1b[31mright".to_vec() }, &mut out);
         ui.on_server(
             S2C::View(View {
                 rows: 4,
                 cols: 12,
-                windows: vec![WinInfo {
-                    index: 0,
-                    name: "zsh".into(),
-                    active: true,
-                    last: false,
-                }],
+                windows: vec![WinInfo { index: 0, name: "zsh".into(), active: true, last: false }],
                 panes: vec![
-                    PaneInfo {
-                        id: 1,
-                        x: 0,
-                        y: 0,
-                        w: 5,
-                        h: 3,
-                        label: "local".into(),
-                        state: "local".into(),
-                    },
-                    PaneInfo {
-                        id: 2,
-                        x: 6,
-                        y: 0,
-                        w: 6,
-                        h: 3,
-                        label: "db".into(),
-                        state: "ssh".into(),
-                    },
+                    PaneInfo { id: 1, x: 0, y: 0, w: 5, h: 3, label: "local".into(), state: "local".into() },
+                    PaneInfo { id: 2, x: 6, y: 0, w: 6, h: 3, label: "db".into(), state: "ssh".into() },
                 ],
                 focus: 2,
                 zoomed: false,
+                session: "0".into(),
+                sessions: vec![],
             }),
             &mut out,
         );
         let area = Rect::new(0, 0, 12, 4);
         let mut buf = Buffer::empty(area);
         let cursor = draw(&ui, area, &mut buf);
-        let line = |y: u16| {
-            (0..12)
-                .map(|x| buf[(x, y)].symbol().to_string())
-                .collect::<String>()
-        };
+        let line = |y: u16| (0..12).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
         assert_eq!(line(0), "left │right ");
         assert_eq!(line(1), "     │      ");
-        assert_eq!(line(3), "[peermu ssh ");
+        assert_eq!(line(3), "[0] 0:z ssh ");
         assert_eq!(buf[(6, 0)].fg, Color::Indexed(1));
         assert_eq!(buf[(5, 0)].fg, Color::Green);
         assert_eq!(cursor, Some(Position::new(11, 0)));

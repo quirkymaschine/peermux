@@ -2,6 +2,7 @@
 
 use crate::command::Dir;
 use crate::proto::PaneId;
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Rect {
@@ -11,7 +12,7 @@ pub struct Rect {
     pub h: u16,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum Node {
     Leaf(PaneId),
     /// `horizontal`: side by side (tmux `split-window -h`), else stacked.
@@ -34,27 +35,56 @@ fn divide(area: Rect, horizontal: bool, ratio: f32) -> (Rect, Rect) {
         (la, avail - la)
     };
     if horizontal {
-        (
-            Rect { w: la, ..area },
-            Rect {
-                x: area.x + la + 1,
-                w: lb,
-                ..area
-            },
-        )
+        (Rect { w: la, ..area }, Rect { x: area.x + la + 1, w: lb, ..area })
     } else {
-        (
-            Rect { h: la, ..area },
-            Rect {
-                y: area.y + la + 1,
-                h: lb,
-                ..area
-            },
-        )
+        (Rect { h: la, ..area }, Rect { y: area.y + la + 1, h: lb, ..area })
     }
 }
 
+pub const LAYOUTS: [&str; 5] = ["even-horizontal", "even-vertical", "main-horizontal", "main-vertical", "tiled"];
+
+fn even(mut nodes: Vec<Node>, horizontal: bool) -> Node {
+    let n = nodes.len();
+    let first = nodes.remove(0);
+    if nodes.is_empty() {
+        return first;
+    }
+    Node::Split { horizontal, ratio: 1.0 / n as f32, a: Box::new(first), b: Box::new(even(nodes, horizontal)) }
+}
+
 impl Node {
+    /// One of tmux's preset layouts over these panes, in order.
+    pub fn preset(name: &str, panes: &[PaneId]) -> Option<Node> {
+        let leaves = |p: &[PaneId]| p.iter().map(|id| Node::Leaf(*id)).collect::<Vec<_>>();
+        let (first, rest) = panes.split_first()?;
+        Some(match name {
+            "even-horizontal" => even(leaves(panes), true),
+            "even-vertical" => even(leaves(panes), false),
+            "main-horizontal" | "main-vertical" if rest.is_empty() => Node::Leaf(*first),
+            "main-horizontal" => {
+                Node::Split { horizontal: false, ratio: 0.5, a: Box::new(Node::Leaf(*first)), b: Box::new(even(leaves(rest), true)) }
+            }
+            "main-vertical" => Node::Split { horizontal: true, ratio: 0.5, a: Box::new(Node::Leaf(*first)), b: Box::new(even(leaves(rest), false)) },
+            "tiled" => {
+                let cols = (panes.len() as f64).sqrt().ceil() as usize;
+                even(panes.chunks(cols).map(|row| even(leaves(row), true)).collect(), false)
+            }
+            _ => return None,
+        })
+    }
+
+    /// The tree with only the panes `keep` accepts.
+    pub fn filter(&self, keep: &dyn Fn(PaneId) -> bool) -> Option<Node> {
+        match self {
+            Node::Leaf(id) => keep(*id).then(|| self.clone()),
+            Node::Split { horizontal, ratio, a, b } => match (a.filter(keep), b.filter(keep)) {
+                (Some(a), Some(b)) => Some(Node::Split { horizontal: *horizontal, ratio: *ratio, a: Box::new(a), b: Box::new(b) }),
+                (Some(n), None) | (None, Some(n)) => Some(n),
+                (None, None) => None,
+            },
+        }
+    }
+
     pub fn panes(&self) -> Vec<PaneId> {
         match self {
             Node::Leaf(id) => vec![*id],
@@ -80,12 +110,7 @@ impl Node {
                     vec![(*id, area)]
                 }
             }
-            Node::Split {
-                horizontal,
-                ratio,
-                a,
-                b,
-            } => {
+            Node::Split { horizontal, ratio, a, b } => {
                 let (ra, rb) = divide(area, *horizontal, *ratio);
                 let mut v = a.rects(ra);
                 v.extend(b.rects(rb));
@@ -98,18 +123,11 @@ impl Node {
     pub fn split(&mut self, target: PaneId, new: PaneId, horizontal: bool) -> bool {
         match self {
             Node::Leaf(id) if *id == target => {
-                *self = Node::Split {
-                    horizontal,
-                    ratio: 0.5,
-                    a: Box::new(Node::Leaf(target)),
-                    b: Box::new(Node::Leaf(new)),
-                };
+                *self = Node::Split { horizontal, ratio: 0.5, a: Box::new(Node::Leaf(target)), b: Box::new(Node::Leaf(new)) };
                 true
             }
             Node::Leaf(_) => false,
-            Node::Split { a, b, .. } => {
-                a.split(target, new, horizontal) || b.split(target, new, horizontal)
-            }
+            Node::Split { a, b, .. } => a.split(target, new, horizontal) || b.split(target, new, horizontal),
         }
     }
 
@@ -118,18 +136,8 @@ impl Node {
         match self {
             Node::Leaf(id) if id == target => None,
             Node::Leaf(_) => Some(self),
-            Node::Split {
-                horizontal,
-                ratio,
-                a,
-                b,
-            } => match (a.remove(target), b.remove(target)) {
-                (Some(a), Some(b)) => Some(Node::Split {
-                    horizontal,
-                    ratio,
-                    a: Box::new(a),
-                    b: Box::new(b),
-                }),
+            Node::Split { horizontal, ratio, a, b } => match (a.remove(target), b.remove(target)) {
+                (Some(a), Some(b)) => Some(Node::Split { horizontal, ratio, a: Box::new(a), b: Box::new(b) }),
                 (Some(n), None) | (None, Some(n)) => Some(n),
                 (None, None) => None,
             },
@@ -151,13 +159,7 @@ impl Node {
     /// Move the nearest divider of the right orientation around `target` by
     /// `delta` cells (positive: right/down).
     fn resize_inner(&mut self, area: Rect, target: PaneId, horiz: bool, delta: i32) -> bool {
-        let Node::Split {
-            horizontal,
-            ratio,
-            a,
-            b,
-        } = self
-        else {
+        let Node::Split { horizontal, ratio, a, b } = self else {
             return false;
         };
         let (ra, rb) = divide(area, *horizontal, *ratio);
@@ -165,11 +167,7 @@ impl Node {
         if !in_a && !b.contains(target) {
             return false;
         }
-        let deeper = if in_a {
-            a.resize_inner(ra, target, horiz, delta)
-        } else {
-            b.resize_inner(rb, target, horiz, delta)
-        };
+        let deeper = if in_a { a.resize_inner(ra, target, horiz, delta) } else { b.resize_inner(rb, target, horiz, delta) };
         if deeper {
             return true;
         }
@@ -225,12 +223,7 @@ pub fn neighbor(rects: &[(PaneId, Rect)], from: PaneId, dir: Dir) -> Option<Pane
 mod tests {
     use super::*;
 
-    const AREA: Rect = Rect {
-        x: 0,
-        y: 0,
-        w: 81,
-        h: 25,
-    };
+    const AREA: Rect = Rect { x: 0, y: 0, w: 81, h: 25 };
 
     fn tree() -> Node {
         // 1 | 2
@@ -245,42 +238,9 @@ mod tests {
     #[test]
     fn rects_tile_the_area() {
         let r = tree().rects(AREA);
-        assert_eq!(
-            r[0],
-            (
-                1,
-                Rect {
-                    x: 0,
-                    y: 0,
-                    w: 40,
-                    h: 25
-                }
-            )
-        );
-        assert_eq!(
-            r[1],
-            (
-                2,
-                Rect {
-                    x: 41,
-                    y: 0,
-                    w: 40,
-                    h: 12
-                }
-            )
-        );
-        assert_eq!(
-            r[2],
-            (
-                3,
-                Rect {
-                    x: 41,
-                    y: 13,
-                    w: 40,
-                    h: 12
-                }
-            )
-        );
+        assert_eq!(r[0], (1, Rect { x: 0, y: 0, w: 40, h: 25 }));
+        assert_eq!(r[1], (2, Rect { x: 41, y: 0, w: 40, h: 12 }));
+        assert_eq!(r[2], (3, Rect { x: 41, y: 13, w: 40, h: 12 }));
     }
 
     #[test]
@@ -297,13 +257,7 @@ mod tests {
     fn remove_collapses() {
         let n = tree().remove(2).unwrap();
         assert_eq!(n.panes(), [1, 3]);
-        assert!(matches!(
-            n,
-            Node::Split {
-                horizontal: true,
-                ..
-            }
-        ));
+        assert!(matches!(n, Node::Split { horizontal: true, .. }));
         assert_eq!(Node::Leaf(1).remove(1), None);
         assert_eq!(tree().remove(9).unwrap(), tree());
     }
@@ -315,15 +269,7 @@ mod tests {
         n.resize(AREA, 3, Dir::Up, 2);
         let r = n.rects(AREA);
         assert_eq!(r[0].1.w, 35);
-        assert_eq!(
-            r[1].1,
-            Rect {
-                x: 36,
-                y: 0,
-                w: 45,
-                h: 10
-            }
-        );
+        assert_eq!(r[1].1, Rect { x: 36, y: 0, w: 45, h: 10 });
         assert_eq!(r[2].1.h, 14);
         // Clamped: nothing shrinks below one cell.
         n.resize(AREA, 1, Dir::Left, 500);
@@ -335,12 +281,36 @@ mod tests {
         for w in 0..6 {
             for h in 0..6 {
                 let r = tree().rects(Rect { x: 0, y: 0, w, h });
-                assert!(
-                    r.iter()
-                        .all(|(_, r)| r.w > 0 && r.h > 0 && r.x + r.w <= w && r.y + r.h <= h)
-                );
+                assert!(r.iter().all(|(_, r)| r.w > 0 && r.h > 0 && r.x + r.w <= w && r.y + r.h <= h));
             }
         }
+    }
+
+    #[test]
+    fn presets() {
+        let panes = [1, 2, 3, 4, 5];
+        for name in LAYOUTS {
+            let n = Node::preset(name, &panes).unwrap();
+            assert_eq!(n.panes(), panes, "{name}");
+            let r = n.rects(Rect { x: 0, y: 0, w: 120, h: 40 });
+            assert_eq!(r.len(), 5, "{name}");
+            assert_eq!(Node::preset(name, &[7]).unwrap(), Node::Leaf(7));
+        }
+        let r = Node::preset("even-horizontal", &[1, 2, 3]).unwrap().rects(Rect { x: 0, y: 0, w: 92, h: 10 });
+        assert_eq!(r.iter().map(|(_, r)| r.w).collect::<Vec<_>>(), [30, 30, 30]);
+        let r = Node::preset("tiled", &[1, 2, 3, 4]).unwrap().rects(Rect { x: 0, y: 0, w: 81, h: 21 });
+        assert_eq!(r[3].1, Rect { x: 41, y: 11, w: 40, h: 10 });
+        let r = Node::preset("main-vertical", &[1, 2, 3]).unwrap().rects(Rect { x: 0, y: 0, w: 81, h: 21 });
+        assert_eq!((r[0].1.h, r[1].1.h, r[2].1.h), (21, 10, 10));
+        assert_eq!(Node::preset("nope", &panes), None);
+        assert_eq!(Node::preset("tiled", &[]), None);
+    }
+
+    #[test]
+    fn filter_keeps_shape() {
+        assert_eq!(tree().filter(&|id| id != 2).unwrap().panes(), [1, 3]);
+        assert_eq!(tree().filter(&|_| false), None);
+        assert_eq!(tree().filter(&|_| true).unwrap(), tree());
     }
 
     #[test]

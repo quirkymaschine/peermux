@@ -17,6 +17,16 @@ pub struct Config {
     pub scrollback: usize,
     /// A split with no target opens on the focused pane's host.
     pub split_inherits_route: bool,
+    /// Clicks select panes and windows, the wheel scrolls history. Off by
+    /// default, as in tmux: the terminal's own selection keeps working.
+    pub mouse: bool,
+    /// Keys that can be pressed again without the prefix, and for how long
+    /// (milliseconds) after the last one.
+    pub repeat: Vec<String>,
+    pub repeat_time: u64,
+    /// Shell command that receives copied text on its standard input. The
+    /// text is also sent to the terminal's clipboard (OSC 52).
+    pub copy_command: Option<String>,
     pub ssh: Ssh,
     pub osc: Osc,
     /// Additions to the default table; an empty command unbinds the key.
@@ -46,6 +56,10 @@ impl Default for Config {
             prefix: "C-b".into(),
             scrollback: 2000,
             split_inherits_route: true,
+            mouse: false,
+            repeat: ["C-Up", "C-Down", "C-Left", "C-Right", "M-Up", "M-Down", "M-Left", "M-Right"].map(String::from).to_vec(),
+            repeat_time: 500,
+            copy_command: cfg!(target_os = "macos").then(|| "pbcopy".to_string()),
             ssh: Ssh::default(),
             osc: Osc::default(),
             keys: BTreeMap::new(),
@@ -55,11 +69,7 @@ impl Default for Config {
 
 impl Default for Ssh {
     fn default() -> Self {
-        Ssh {
-            command: "ssh".into(),
-            control_persist: "10m".into(),
-            agent: true,
-        }
+        Ssh { command: "ssh".into(), control_persist: "10m".into(), agent: true }
     }
 }
 
@@ -98,8 +108,7 @@ impl Config {
     }
 
     pub fn prefix_bytes(&self) -> Result<Vec<u8>> {
-        keys::key_bytes(&self.prefix)
-            .with_context(|| format!("unsupported prefix key {:?}", self.prefix))
+        keys::key_bytes(&self.prefix).with_context(|| format!("unsupported prefix key {:?}", self.prefix))
     }
 
     pub fn bindings(&self) -> BTreeMap<String, String> {
@@ -131,12 +140,38 @@ pub fn runtime_dir() -> Result<PathBuf> {
     }
     let meta = std::fs::symlink_metadata(&dir)?;
     if !meta.is_dir() || meta.uid() != uid || meta.mode() & 0o077 != 0 {
-        bail!(
-            "{} must be a directory owned by you with mode 0700",
-            dir.display()
-        );
+        bail!("{} must be a directory owned by you with mode 0700", dir.display());
     }
     Ok(dir)
+}
+
+/// Where the server notes which panes remote agents hold for it.
+pub fn state_dir() -> Result<PathBuf> {
+    let dir = match (std::env::var_os("PEERMUX_STATE_DIR"), std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME")) {
+        (Some(d), _, _) if !d.is_empty() => PathBuf::from(d),
+        (_, Some(x), _) if !x.is_empty() => PathBuf::from(x).join("peermux"),
+        (_, _, Some(h)) => PathBuf::from(h).join(".local/state/peermux"),
+        _ => bail!("no home directory"),
+    };
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    Ok(dir)
+}
+
+/// A random name for this installation, made once. Remote agents file a
+/// server's panes under it, so it has to survive restarts.
+pub fn machine_id(state: &std::path::Path) -> Option<String> {
+    let path = state.join("id");
+    if let Ok(id) = std::fs::read_to_string(&path) {
+        let id = id.trim().to_string();
+        if id.len() == 32 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(id);
+        }
+    }
+    let mut bytes = [0u8; 16];
+    std::io::Read::read_exact(&mut std::fs::File::open("/dev/urandom").ok()?, &mut bytes).ok()?;
+    let id: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+    std::fs::write(&path, &id).ok()?;
+    Some(id)
 }
 
 #[cfg(test)]
@@ -144,15 +179,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_example_is_the_defaults() {
+        let c = Config::parse(include_str!("../config.example.toml")).unwrap();
+        let d = Config::default();
+        assert_eq!(c.bindings(), d.bindings());
+        assert_eq!((c.prefix, c.scrollback, c.split_inherits_route, c.mouse), (d.prefix, d.scrollback, d.split_inherits_route, d.mouse));
+        assert_eq!((c.repeat, c.repeat_time), (d.repeat, d.repeat_time));
+        assert_eq!((c.ssh.command, c.ssh.control_persist, c.ssh.agent), (d.ssh.command, d.ssh.control_persist, d.ssh.agent));
+        // Every default binding is a command that parses.
+        for (key, cmd) in Config::default().bindings() {
+            assert!(crate::command::parse_str(&cmd).is_ok(), "{key}: {cmd}");
+        }
+    }
+
+    #[test]
     fn defaults_and_overrides() {
         let c = Config::parse("").unwrap();
         assert_eq!(c.prefix_bytes().unwrap(), [2]);
         assert_eq!(c.bindings()["c"], "new-window");
         assert_eq!(c.bindings()["C-b"], "send-prefix");
-        let c = Config::parse(
-            "prefix = 'C-a'\n[keys]\nc = ''\n'|' = 'split-window -h'\n[ssh]\nagent = false\n",
-        )
-        .unwrap();
+        let c = Config::parse("prefix = 'C-a'\n[keys]\nc = ''\n'|' = 'split-window -h'\n[ssh]\nagent = false\n").unwrap();
         assert_eq!(c.prefix_bytes().unwrap(), [1]);
         let b = c.bindings();
         assert!(!b.contains_key("c"));

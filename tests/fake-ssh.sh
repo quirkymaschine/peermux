@@ -36,6 +36,10 @@ case $mode in
     if [ $# -eq 0 ]; then
       exec /bin/sh
     fi
+    # A host may claim to be another kind of machine.
+    if [ "$1" = "uname -sm" ] && [ -e "$FAKE_SSH_DIR/uname.$dest" ]; then
+      exec cat "$FAKE_SSH_DIR/uname.$dest"
+    fi
     # A remote command. Hosts without the agent do not have peermux at all.
     if [ ! -e "$FAKE_SSH_DIR/agent.$dest" ]; then
       PATH=/usr/bin:/bin HOME=/nonexistent exec sh -c "$1"
