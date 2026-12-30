@@ -96,13 +96,12 @@ impl Route {
     }
 
     fn id(&self) -> String {
-        // FNV-1a: stable across builds, unlike std's hasher.
-        let mut h: u64 = 0xcbf29ce484222325;
-        for b in self.0.join(">").bytes() {
-            h ^= b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        format!("{h:016x}")
+        // The name decides which shared connection a route uses, so it
+        // must not be possible to make a route whose name is another's:
+        // 80 bits of SHA-256. Short, because a socket's path is.
+        use sha2::{Digest, Sha256};
+        let hash = Sha256::digest(self.0.join(">").as_bytes());
+        hash[..10].iter().map(|b| format!("{b:02x}")).collect()
     }
 
     pub fn control_path(&self, runtime: &Path) -> String {
@@ -176,5 +175,6 @@ mod tests {
         assert_eq!(r.prefixes().iter().map(Route::label).collect::<Vec<_>>(), ["a", "a›b:2200", "a›b:2200›me@c"]);
         assert_ne!(Route::parse("a>b").unwrap().control_path(rt), Route::parse("b").unwrap().control_path(rt));
         assert!(r.control_path(rt).len() < 90);
+        assert_eq!(Route::parse("a").unwrap().control_path(rt), "/tmp/pm/cm-ca978112ca1bbdcafac2");
     }
 }

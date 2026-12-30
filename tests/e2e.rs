@@ -354,13 +354,20 @@ fn no_nesting_requests_go_to_the_outer_peermux() {
 
     // `open` from a pane asks the outer peermux, which asks the user.
     c.send("clear; env -u PEERMUX -u PEERMUX_PANE peermux open gamma\r");
-    c.wait_for("asks to open gamma");
+    c.wait_for("asks to open gamma — press C-b to answer");
+    // The question does not take the keyboard: a y typed now is typed
+    // into the shell, and nothing is opened.
+    c.send("echo y-$((20+2))\r");
+    c.wait_for("y-22");
+    assert!(c.status().contains("asks to open gamma — press C-b to answer"), "{}", c.status());
+    c.send(PREFIX);
+    c.wait_for("asks to open gamma — allow? (y/n)");
     c.send("n");
     c.wait("prompt gone", |t| !t.contains("asks to open gamma"));
     assert!(c.status().starts_with(" 0 ▸0 sh "), "{}", c.status());
     c.send("clear; env -u PEERMUX -u PEERMUX_PANE peermux open gamma\r");
-    c.wait_for("asks to open gamma");
-    c.send("y");
+    c.wait_for("asks to open gamma — press C-b to answer");
+    c.send(&format!("{PREFIX}y"));
     c.wait_for("gamma password:");
     c.wait_for("▸1 gamma ");
 

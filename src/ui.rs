@@ -375,7 +375,13 @@ impl Ui {
                     self.in_paste = true;
                     forward(out, unit);
                 } else if self.is_prefix(unit) {
-                    self.mode = Mode::Prefix;
+                    // A question from the server waits here: what is being
+                    // typed keeps going to the pane, and only the prefix,
+                    // which no program's output can press, opens it.
+                    self.mode = match self.confirms.pop_front() {
+                        Some((id, question)) => Mode::Confirm { text: msg!("ui.ask", question = question), action: Confirming::Server(id) },
+                        None => Mode::Prefix,
+                    };
                 } else {
                     forward(out, unit);
                 }
@@ -387,7 +393,7 @@ impl Ui {
             }
             Mode::Repeat => match key_name(unit) {
                 Some(key) if self.repeat.contains(&key) && self.bindings.contains_key(&key) => self.bound(&key, out),
-                _ => return self.on_unit(unit, out),
+                _ => self.on_unit(unit, out),
             },
             Mode::Prompt { label, mut input, template } => match key_name(unit).as_deref() {
                 Some("Enter") => {
@@ -496,7 +502,6 @@ impl Ui {
                 }
             },
         }
-        self.next_confirm();
     }
 
     /// Run the binding for `key`, if any; a repeatable one leaves the door
@@ -517,12 +522,10 @@ impl Ui {
         }
     }
 
-    fn next_confirm(&mut self) {
-        if self.mode == Mode::Normal
-            && let Some((id, text)) = self.confirms.pop_front()
-        {
-            self.mode = Mode::Confirm { text, action: Confirming::Server(id) };
-        }
+    /// The question waiting for an answer, as the bar announces it.
+    pub fn asking(&self) -> Option<String> {
+        let (_, question) = self.confirms.front()?;
+        Some(msg!("ui.ask_notice", question = question, prefix = &self.prefix_name))
     }
 
     pub fn run(&mut self, cmd: &str, out: &mut Vec<Effect>) {
@@ -826,7 +829,6 @@ impl Ui {
             S2C::Message(m) => self.message = Some(m),
             S2C::Confirm { id, text } => {
                 self.confirms.push_back((id, text));
-                self.next_confirm();
             }
             S2C::Exit(reason) => out.push(Effect::Exit(reason)),
         }
@@ -975,14 +977,24 @@ mod tests {
         let mut ui = ui();
         assert_eq!(feed(&mut ui, &[b"\x02xn"]), []);
         assert_eq!(feed(&mut ui, &[b"\x02xy"]), [cmd(Command::KillPane)]);
-        // A server confirmation waits for the prompt in progress.
+        // A question from the server never takes the keyboard: what is
+        // typed, a y included, still goes to the pane.
         let mut out = vec![];
-        feed(&mut ui, &[b"\x02:"]);
-        ui.on_server(S2C::Confirm { id: 7, text: "open?".into() }, &mut out);
-        assert!(matches!(ui.mode, Mode::Prompt { .. }));
-        feed(&mut ui, &[b"\x1b\x1b"]);
-        assert!(matches!(ui.mode, Mode::Confirm { .. }));
-        assert_eq!(feed(&mut ui, &[b"x"]), [Effect::Send(C2S::Confirm { id: 7, yes: false })]);
+        ui.on_server(S2C::Confirm { id: 7, text: "open db".into() }, &mut out);
+        ui.on_server(S2C::Confirm { id: 8, text: "open web".into() }, &mut out);
+        assert_eq!(ui.mode, Mode::Normal);
+        assert_eq!(ui.asking().as_deref(), Some("open db — press C-b to answer"));
+        assert_eq!(feed(&mut ui, &[b"yY\r"]), [input(b"yY\r")]);
+        assert_eq!(ui.mode, Mode::Normal);
+        // The prefix opens it; then y allows, anything else refuses.
+        feed(&mut ui, &[b"\x02"]);
+        assert!(matches!(&ui.mode, Mode::Confirm { text, .. } if text == "open db — allow? (y/n)"), "{:?}", ui.mode);
+        assert_eq!(feed(&mut ui, &[b"y"]), [Effect::Send(C2S::Confirm { id: 7, yes: true })]);
+        assert_eq!(ui.asking().as_deref(), Some("open web — press C-b to answer"));
+        assert_eq!(feed(&mut ui, &[b"\x02x"]), [Effect::Send(C2S::Confirm { id: 8, yes: false })]);
+        assert_eq!((ui.asking(), &ui.mode), (None, &Mode::Normal));
+        // With nothing waiting the prefix is the prefix again.
+        assert_eq!(feed(&mut ui, &[b"\x02c"]), [cmd(Command::NewWindow { target: None, relative: false })]);
     }
 
     #[test]

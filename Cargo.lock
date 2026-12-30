@@ -1020,6 +1020,7 @@ dependencies = [
  "ratatui",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "toml",
  "tracing",

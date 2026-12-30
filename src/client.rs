@@ -437,7 +437,12 @@ fn state_color(state: &str) -> Color {
 fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, style: Style) {
     let area = buf.area;
     if y < area.height && x < area.width {
-        buf.set_stringn(x, y, text, (area.width - x) as usize, style);
+        // Names, labels and messages can come from another machine. A
+        // control character in one would be an instruction to the real
+        // terminal, so none is ever drawn.
+        let clean: std::borrow::Cow<str> =
+            if text.contains(char::is_control) { text.chars().filter(|c| !c.is_control()).collect::<String>().into() } else { text.into() };
+        buf.set_stringn(x, y, &clean, (area.width - x) as usize, style);
     }
 }
 
@@ -521,7 +526,9 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                         style = style.add_modifier(m);
                     }
                 }
-                let text = if cell.has_contents() { cell.contents() } else { " " };
+                // Nor from a pane: its cells hold what was printed, and
+                // that may include C1 controls written as characters.
+                let text = if cell.has_contents() && !cell.contents().contains(char::is_control) { cell.contents() } else { " " };
                 // A wide character in the last column has no room.
                 if cell.is_wide() && col + 1 >= p.w {
                     continue;
@@ -620,6 +627,9 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
         Mode::Confirm { text, .. } => {
             row(buf, 0, &[(" ? ", warn), (" ", bar), (text, bright)]);
+        }
+        Mode::Normal if ui.asking().is_some() => {
+            row(buf, 0, &[(" ? ", warn), (" ", bar), (&ui.asking().unwrap(), bright)]);
         }
         _ if ui.message.is_some() => {
             row(buf, 0, &[(" ", bar), (ui.message.as_deref().unwrap(), Style::default().fg(WARN).bg(BAR_BG))]);
@@ -822,5 +832,21 @@ mod tests {
         // Smaller than the view: must not panic.
         let area = Rect::new(0, 0, 3, 2);
         draw(&ui, area, &mut Buffer::empty(area));
+        let area = Rect::new(0, 0, 60, 16);
+        // No control character reaches the real terminal, from a pane (a
+        // C1 control printed as a character) or from a name or a message.
+        ui.on_server(S2C::Snapshot { pane: 1, rows: 3, cols: 5, data: "a\u{9b}31mb\u{9d}".as_bytes().to_vec() }, &mut out);
+        ui.on_server(S2C::Message("no\x1b]52;c;eA==\x07pe\u{9b}2J".into()), &mut out);
+        let mut buf = Buffer::empty(area);
+        draw(&ui, area, &mut buf);
+        let all: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(!all.contains(char::is_control), "{all:?}");
+        assert!(all.contains("no]52;c;eA==pe2J"), "{all:?}");
+        ui.message = None;
+        ui.on_server(S2C::Confirm { id: 1, text: "open\x1b[2J x".into() }, &mut out);
+        let mut buf = Buffer::empty(area);
+        draw(&ui, area, &mut buf);
+        let all: String = buf.content().iter().map(|c| c.symbol()).collect();
+        assert!(!all.contains(char::is_control) && all.contains(" ?  open[2J x — press C-b to answer"), "{all:?}");
     }
 }

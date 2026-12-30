@@ -127,8 +127,11 @@ directory), so further panes on a host open at once.
 - `peermux open <host>` inside a pane asks the outer peermux for a tab, again
   relative to that pane's host (`--absolute` for relative to your machine).
   From a remote pane the request travels as an escape sequence, so peermux
-  asks `y/n` before opening it, and such a request can only ever open an SSH
-  target. `[osc] allow` in the config lifts the question per route.
+  asks before opening it, and such a request can only ever open an SSH
+  target. The question shows in the bar and does not take the keyboard:
+  press the prefix to answer it, then `y` to allow (any other key refuses).
+  What you were typing, a `y` included, keeps going to the pane. `[osc]
+  allow` in the config lifts the question per route.
 
 ## Persistence
 
