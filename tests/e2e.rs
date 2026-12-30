@@ -622,6 +622,27 @@ fn list_keys() {
 }
 
 #[test]
+fn pasted_text_is_never_keys() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // The outer terminal is asked to mark pastes whatever the pane wants.
+    c.wait_raw("\x1b[?2004h");
+    // This program has not asked for the markers, so it gets the text
+    // alone; the prefix inside it is text too, and opens no window.
+    c.send("cat -v\r");
+    c.send(&format!("\x1b[200~one{PREFIX}c\x1b[201~\r"));
+    c.wait_for("one^Bc");
+    assert!(!c.text().contains("200~") && c.status().starts_with(" 0 ▸0 sh "), "{}", c.text());
+    c.send("\x04");
+    // A program that asks for them gets them.
+    c.send("clear; printf '\\033[?2004hrea''dy\\n'; cat -v\r");
+    c.wait_for("ready");
+    c.send("\x1b[200~hello\x1b[201~\r");
+    c.wait_for("^[[200~hello^[[201~");
+}
+
+#[test]
 fn sessions() {
     let env = Env::new("");
     let mut c = env.attach();

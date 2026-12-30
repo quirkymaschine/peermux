@@ -174,6 +174,9 @@ impl Outer {
             },
             _ => OUTER_OFF,
         };
+        // Always: what is pasted comes marked, so it is never read as
+        // keys. The pane sees the markers only if it asked for them.
+        want.paste = true;
         if ui.mouse_on && want.mouse == MouseProtocolMode::None {
             want.mouse = MouseProtocolMode::PressRelease;
         }

@@ -130,6 +130,7 @@
   "state.ssh": "ssh",
   "tree.session": "{name}: {count, plural, one {# window} other {# windows}}",
   "ui.ask": "{question} — allow? (y/n)",
+  "ui.ask_too_long": "refused a request too long to show whole on this screen",
   "ui.ask_notice": "{question} — press {prefix} to answer",
   "ui.confirm": "Confirm ''{command}''? (y/n)",
   "ui.copied": "copied {count, plural, one {# character} other {# characters}}",

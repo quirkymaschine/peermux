@@ -130,8 +130,10 @@ directory), so further panes on a host open at once.
   asks before opening it, and such a request can only ever open an SSH
   target. The question shows in the bar and does not take the keyboard:
   press the prefix to answer it, then `y` to allow (any other key refuses).
-  What you were typing, a `y` included, keeps going to the pane. `[osc]
-  allow` in the config lifts the question per route.
+  What you were typing, a `y` included, keeps going to the pane, and pasted
+  text never counts as keys. A question too long to show whole on your
+  screen is refused. `[osc] allow` in the config lifts the question per
+  route.
 
 ## Persistence
 

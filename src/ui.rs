@@ -352,9 +352,24 @@ impl Ui {
 
     /// One key or escape sequence from the terminal.
     pub fn on_unit(&mut self, unit: &[u8], out: &mut Vec<Effect>) {
-        if !self.in_paste
-            && let Some(m) = parse_mouse(unit)
-        {
+        // The outer terminal always marks what is pasted, so pasted text
+        // is never read as keys: it cannot press the prefix or answer a
+        // question, whatever it contains.
+        if self.in_paste || unit == PASTE_START {
+            let marker = if self.in_paste { unit == PASTE_END } else { true };
+            self.in_paste = !(marker && unit == PASTE_END);
+            // The pane gets the markers only if it asked for them.
+            let wanted = !marker || self.focused_screen().is_some_and(|s| s.bracketed_paste());
+            match &mut self.mode {
+                Mode::Normal if wanted => forward(out, unit),
+                Mode::Prompt { input, .. } | Mode::Welcome { input, .. } if !marker => {
+                    input.extend(String::from_utf8_lossy(unit).chars().filter(|c| !c.is_control()));
+                }
+                _ => {}
+            }
+            return;
+        }
+        if let Some(m) = parse_mouse(unit) {
             if matches!(self.mode, Mode::Normal | Mode::Copy(_) | Mode::Repeat) {
                 self.mouse(m, out);
             }
@@ -368,20 +383,16 @@ impl Ui {
         self.message = None;
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::Normal => {
-                if self.in_paste {
-                    self.in_paste = unit != PASTE_END;
-                    forward(out, unit);
-                } else if unit == PASTE_START {
-                    self.in_paste = true;
-                    forward(out, unit);
-                } else if self.is_prefix(unit) {
+                if self.is_prefix(unit) {
                     // A question from the server waits here: what is being
                     // typed keeps going to the pane, and only the prefix,
                     // which no program's output can press, opens it.
-                    self.mode = match self.confirms.pop_front() {
-                        Some((id, question)) => Mode::Confirm { text: msg!("ui.ask", question = question), action: Confirming::Server(id) },
-                        None => Mode::Prefix,
-                    };
+                    match self.confirms.pop_front().map(|(id, question)| (id, msg!("ui.ask", question = question))) {
+                        Some((id, text)) if self.fits(&text) => self.mode = Mode::Confirm { text, action: Confirming::Server(id) },
+                        // Never a yes to something that cannot be read whole.
+                        Some((id, _)) => self.refuse_unread(id, out),
+                        None => self.mode = Mode::Prefix,
+                    }
                 } else {
                     forward(out, unit);
                 }
@@ -419,9 +430,11 @@ impl Ui {
                     self.mode = Mode::Prompt { label, input, template };
                 }
             },
-            Mode::Confirm { action, .. } => {
+            Mode::Confirm { action, text } => {
                 let yes = matches!(key_name(unit).as_deref(), Some("y") | Some("Y"));
                 match action {
+                    // The screen may have become narrower since it was asked.
+                    Confirming::Server(id) if yes && !self.fits(&text) => self.refuse_unread(id, out),
                     Confirming::Local(cmd) if yes => match command::parse(&cmd) {
                         Ok(c) => self.exec(c, out),
                         Err(e) => self.message = Some(e.to_string()),
@@ -520,6 +533,16 @@ impl Ui {
         if self.mode == Mode::Repeat {
             self.mode = Mode::Normal;
         }
+    }
+
+    /// Does a question fit on the bar whole, after its mark?
+    fn fits(&self, text: &str) -> bool {
+        text.chars().count() + 5 <= self.view.cols as usize
+    }
+
+    fn refuse_unread(&mut self, id: u64, out: &mut Vec<Effect>) {
+        out.push(Effect::Send(C2S::Confirm { id, yes: false }));
+        self.message = Some(msg!("ui.ask_too_long"));
     }
 
     /// The question waiting for an answer, as the bar announces it.
@@ -952,8 +975,24 @@ mod tests {
     fn paste_is_never_interpreted() {
         let mut ui = ui();
         let raw = b"\x1b[200~a\x02d\x02c\x1b[<0;1;1M\x1b[201~";
-        assert_eq!(feed(&mut ui, &[raw]), [input(raw)]);
+        // The pane has not asked for the markers: it gets the text alone.
+        assert_eq!(feed(&mut ui, &[raw]), [input(b"a\x02d\x02c\x1b[<0;1;1M")]);
         assert_eq!(feed(&mut ui, &[b"\x02d"]), [Effect::Detach]);
+        // A paste cannot open a waiting question or answer it.
+        let mut out = vec![];
+        ui.on_server(S2C::Confirm { id: 7, text: "open db".into() }, &mut out);
+        assert_eq!(feed(&mut ui, &[b"\x1b[200~\x02y\x1b[201~"]), [input(b"\x02y")]);
+        assert!(ui.asking().is_some() && ui.mode == Mode::Normal);
+        feed(&mut ui, &[b"\x02"]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[200~y\x1b[201~"]), []);
+        assert!(matches!(ui.mode, Mode::Confirm { .. }));
+        assert_eq!(feed(&mut ui, &[b"n"]), [Effect::Send(C2S::Confirm { id: 7, yes: false })]);
+        // Nor reach a command after the prefix; into a prompt it is text.
+        assert_eq!(feed(&mut ui, &[b"\x02", b"\x1b[200~d\x1b[201~", b"d"]), [Effect::Detach]);
+        assert_eq!(
+            feed(&mut ui, &[b"\x02S", b"\x1b[200~a>\x1b[201~", b"b\r"]),
+            [cmd(Command::NewWindow { target: Some("a>b".into()), relative: false })]
+        );
     }
 
     #[test]
@@ -993,6 +1032,13 @@ mod tests {
         assert_eq!(ui.asking().as_deref(), Some("open web — press C-b to answer"));
         assert_eq!(feed(&mut ui, &[b"\x02x"]), [Effect::Send(C2S::Confirm { id: 8, yes: false })]);
         assert_eq!((ui.asking(), &ui.mode), (None, &Mode::Normal));
+        // A question too long to read whole on this screen (81 wide) is
+        // refused, never allowed.
+        let long = format!("a program on bastion asks to open {}>evil", "trusted.example.com>".repeat(3));
+        ui.on_server(S2C::Confirm { id: 9, text: long }, &mut out);
+        assert_eq!(feed(&mut ui, &[b"\x02"]), [Effect::Send(C2S::Confirm { id: 9, yes: false })]);
+        assert_eq!((&ui.mode, ui.message.as_deref()), (&Mode::Normal, Some("refused a request too long to show whole on this screen")));
+        assert_eq!(feed(&mut ui, &[b"y"]), [input(b"y")]);
         // With nothing waiting the prefix is the prefix again.
         assert_eq!(feed(&mut ui, &[b"\x02c"]), [cmd(Command::NewWindow { target: None, relative: false })]);
     }
