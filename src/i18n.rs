@@ -509,6 +509,7 @@ mod tests {
             include_str!("client.rs"),
             include_str!("command.rs"),
             include_str!("config.rs"),
+            include_str!("control.rs"),
             include_str!("install.rs"),
             include_str!("keys.rs"),
             include_str!("layout.rs"),

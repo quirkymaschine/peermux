@@ -240,6 +240,40 @@ pub fn key_bytes(name: &str) -> Option<Vec<u8>> {
     (it.next().is_none() && !c.is_control()).then(|| c.to_string().into_bytes())
 }
 
+/// The bytes for one word of `send-keys`: a key by its name (tmux's names),
+/// or the word itself as text.
+pub fn send_key_bytes(word: &str) -> Vec<u8> {
+    let named: &[u8] = match word {
+        "Enter" => b"\r",
+        "Tab" => b"\t",
+        "Escape" => b"\x1b",
+        "Space" => b" ",
+        "BSpace" => b"\x7f",
+        "Up" => b"\x1b[A",
+        "Down" => b"\x1b[B",
+        "Right" => b"\x1b[C",
+        "Left" => b"\x1b[D",
+        "Home" => b"\x1b[H",
+        "End" => b"\x1b[F",
+        "IC" | "Insert" => b"\x1b[2~",
+        "DC" | "Delete" => b"\x1b[3~",
+        "PPage" | "PageUp" | "PgUp" => b"\x1b[5~",
+        "NPage" | "PageDown" | "PgDn" => b"\x1b[6~",
+        _ => b"",
+    };
+    if !named.is_empty() {
+        return named.to_vec();
+    }
+    // C-x and M-x; a word that only looks like one is text.
+    if word.len() > 2
+        && (word.starts_with("C-") || word.starts_with("M-"))
+        && let Some(bytes) = key_bytes(word)
+    {
+        return bytes;
+    }
+    word.as_bytes().to_vec()
+}
+
 /// How a terminal in kitty mode sends a key that `key_bytes` knows.
 pub fn kitty_bytes(name: &str) -> Option<Vec<u8>> {
     let (mods, rest) = match (name.strip_prefix("C-"), name.strip_prefix("M-")) {
@@ -336,6 +370,22 @@ pub fn default_bindings() -> BTreeMap<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn words_of_send_keys() {
+        assert_eq!(send_key_bytes("Enter"), b"\r");
+        assert_eq!(send_key_bytes("C-c"), [3]);
+        assert_eq!(send_key_bytes("M-x"), b"\x1bx");
+        assert_eq!(send_key_bytes("Up"), b"\x1b[A");
+        assert_eq!(send_key_bytes("PgDn"), b"\x1b[6~");
+        // Anything else is the text itself.
+        assert_eq!(send_key_bytes("echo hi"), b"echo hi");
+        assert_eq!(send_key_bytes("C-"), b"C-");
+        assert_eq!(send_key_bytes("C-word"), b"C-word");
+        assert_eq!(send_key_bytes("enter"), b"enter");
+        assert_eq!(send_key_bytes("é"), "é".as_bytes());
+        assert_eq!(send_key_bytes(""), b"");
+    }
 
     fn units(chunks: &[&[u8]]) -> Vec<Vec<u8>> {
         let mut s = Scanner::default();

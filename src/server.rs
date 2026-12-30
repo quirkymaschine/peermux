@@ -63,6 +63,11 @@ struct Pane {
     typed: Vec<u8>,
     /// When its current process was started.
     started: Instant,
+    /// Opened from outside: programs other than the attached terminal may
+    /// type into it, read it and close it.
+    outside: bool,
+    /// How much it has printed.
+    out_bytes: u64,
 }
 
 struct Window {
@@ -82,6 +87,8 @@ struct Session {
     windows: Vec<Window>,
     active: usize,
     last_active: Option<usize>,
+    /// Made for tabs opened from outside; only such a session takes them.
+    outside: bool,
 }
 
 /// What is written down so that panes held by remote agents can be picked
@@ -95,6 +102,8 @@ struct SavedState {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedSession {
     name: String,
+    #[serde(default)]
+    outside: bool,
     windows: Vec<SavedWindow>,
 }
 
@@ -105,6 +114,9 @@ struct SavedWindow {
     root: Node,
     focus: PaneId,
     panes: Vec<(PaneId, Vec<String>)>,
+    /// The panes among them that were opened from outside.
+    #[serde(default)]
+    outside: Vec<PaneId>,
 }
 
 struct Client {
@@ -113,6 +125,28 @@ struct Client {
     visible: HashSet<PaneId>,
     session: u64,
 }
+
+/// A pane's stage as the status line and `ls --json` name it.
+fn state_name(stage: &Stage) -> &'static str {
+    match stage {
+        Stage::Starting | Stage::Connecting | Stage::Probing => "connecting",
+        Stage::Local => "local",
+        Stage::Ssh => "ssh",
+        Stage::Agent => "agent",
+        Stage::Reconnecting => "reconnecting",
+        Stage::Dead => "dead",
+    }
+}
+
+/// May a program other than the attached terminal type into, read or close
+/// a pane? Its own panes, the ones opened from outside; every pane only
+/// when the configuration says so.
+fn outside_may(pane_outside: bool, all_panes: bool) -> bool {
+    pane_outside || all_panes
+}
+
+/// The most that `send-keys` types at once.
+const MAX_KEYS: usize = 1 << 20;
 
 /// Is a pane on `pane_route`, at `stage`, one that the agent reached over
 /// `link_route` may speak for?
@@ -430,7 +464,7 @@ impl Server {
         self.check_session_name(&name)?;
         self.next_id += 1;
         let id = self.next_id;
-        self.sessions.push(Session { id, name, windows: Vec::new(), active: 0, last_active: None });
+        self.sessions.push(Session { id, name, windows: Vec::new(), active: 0, last_active: None, outside: false });
         self.cur = self.sessions.len() - 1;
         self.add_window(route);
         Ok(id)
@@ -497,6 +531,23 @@ impl Server {
                 self.send(id, S2C::OpenResult(res.map_err(|e| e.to_string())));
                 self.sync();
             }
+            C2S::Tree { proto } => {
+                if check_proto(proto).is_ok() {
+                    self.send(id, S2C::Tree(self.tree()));
+                }
+            }
+            C2S::OpenDetached { proto, target, session } => {
+                let res = check_proto(proto).and_then(|_| self.open_detached(&target, session));
+                self.send(id, S2C::Opened(res.map_err(|e| e.to_string())));
+                self.sync();
+            }
+            C2S::Control { proto, pane, op } => {
+                let res = check_proto(proto).and_then(|_| self.control(pane, op));
+                // The answer first: if that was the last pane, the server
+                // says goodbye to everyone next.
+                self.send(id, S2C::Controlled(res.map_err(|e| e.to_string())));
+                self.sync();
+            }
             C2S::List { .. } => {
                 let lines = self
                     .sessions
@@ -545,6 +596,101 @@ impl Server {
                 }
             }
         }
+    }
+
+    // ---- for programs ---------------------------------------------------
+
+    fn tree(&self) -> Vec<TreeSession> {
+        let pane = |id: PaneId, w: &Window| {
+            let p = self.panes.get(&id)?;
+            let (rows, cols) = p.term.size();
+            Some(TreePane {
+                id,
+                route: p.route.0.clone(),
+                label: p.route.label(),
+                state: state_name(&p.stage).into(),
+                rows,
+                cols,
+                focused: id == w.focus,
+                outside: p.outside,
+            })
+        };
+        self.sessions
+            .iter()
+            .map(|s| TreeSession {
+                name: s.name.clone(),
+                attached: self.clients.values().any(|c| c.attached && c.session == s.id),
+                outside: s.outside,
+                windows: s
+                    .windows
+                    .iter()
+                    .enumerate()
+                    .map(|(i, w)| TreeWindow {
+                        index: w.index,
+                        name: self.window_name(w),
+                        active: i == s.active,
+                        panes: w.root.panes().into_iter().filter_map(|id| pane(id, w)).collect(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// A tab for a program that is not the attached terminal. It goes into
+    /// a session made for such tabs, never among the user's own, and its
+    /// pane is marked as the program's to control.
+    fn open_detached(&mut self, target: &str, session: Option<String>) -> Result<Opened> {
+        let route = crate::alias::resolve(target)?;
+        let name = session.unwrap_or_else(|| self.cfg.control.session.clone());
+        match self.sessions.iter().position(|s| s.name == name) {
+            Some(i) if self.sessions[i].outside => {
+                self.cur = i;
+                self.add_window(route.clone());
+            }
+            Some(_) => fail!("control.session_is_yours", name = name),
+            None => {
+                self.new_session(Some(name.clone()), route.clone())?;
+                self.sessions[self.cur].outside = true;
+            }
+        }
+        let s = &self.sessions[self.cur];
+        let (pane, window) = (s.windows[s.active].focus, s.windows[s.active].index);
+        if let Some(p) = self.panes.get_mut(&pane) {
+            p.outside = true;
+        }
+        Ok(Opened { pane, session: name, window, target: route.label() })
+    }
+
+    fn control(&mut self, pane: PaneId, op: ControlOp) -> Result<ControlOut> {
+        let all = self.cfg.control.all_panes;
+        let Some(p) = self.panes.get_mut(&pane) else { fail!("control.no_pane", pane = pane) };
+        if !outside_may(p.outside, all) {
+            fail!("control.not_yours", pane = pane);
+        }
+        match op {
+            ControlOp::Keys(bytes) => {
+                if bytes.len() > MAX_KEYS {
+                    fail!("control.too_much");
+                }
+                self.pane_input(pane, &bytes);
+            }
+            ControlOp::Capture { history } => {
+                let (rows, cols) = p.term.size();
+                let (cursor_row, cursor_col) = p.term.cursor();
+                return Ok(ControlOut::Screen(Captured {
+                    pane,
+                    text: p.term.text(history as usize),
+                    rows,
+                    cols,
+                    cursor_row,
+                    cursor_col,
+                    state: state_name(&p.stage).into(),
+                    output_bytes: p.out_bytes,
+                }));
+            }
+            ControlOp::Kill => self.close_pane(pane),
+        }
+        Ok(ControlOut::Done)
     }
 
     fn area(&self) -> Rect {
@@ -645,11 +791,12 @@ impl Server {
                     let root = w.root.filter(&held)?;
                     let panes = root.panes().into_iter().map(|id| (id, self.panes[&id].route.0.clone())).collect();
                     let focus = if root.contains(w.focus) { w.focus } else { root.panes()[0] };
-                    Some(SavedWindow { index: w.index, name: w.name.clone(), root, focus, panes })
+                    let outside = root.panes().into_iter().filter(|id| self.panes[id].outside).collect();
+                    Some(SavedWindow { index: w.index, name: w.name.clone(), root, focus, panes, outside })
                 })
                 .collect();
             if !windows.is_empty() {
-                state.sessions.push(SavedSession { name: s.name.clone(), windows });
+                state.sessions.push(SavedSession { name: s.name.clone(), outside: s.outside, windows });
             }
         }
         let json = if state.sessions.is_empty() { String::new() } else { serde_json::to_string(&state).unwrap_or_default() };
@@ -694,6 +841,7 @@ impl Server {
                     self.new_pane_with(*id, routes[id].clone());
                     let p = self.panes.get_mut(id).unwrap();
                     (p.agent_spawned, p.agent_live) = (true, true);
+                    p.outside = w.outside.contains(id);
                     ids.push(*id);
                 }
                 let focus = if panes.contains(&w.focus) { w.focus } else { panes[0] };
@@ -710,7 +858,7 @@ impl Server {
             if !windows.is_empty() {
                 windows.sort_by_key(|w| w.index);
                 self.next_id += 1;
-                self.sessions.push(Session { id: self.next_id, name: ss.name, windows, active: 0, last_active: None });
+                self.sessions.push(Session { id: self.next_id, name: ss.name, windows, active: 0, last_active: None, outside: ss.outside });
             }
         }
         self.next_id = ids.iter().copied().max().unwrap_or(0).max(self.next_id);
@@ -751,15 +899,7 @@ impl Server {
                 .into_iter()
                 .filter_map(|(id, r)| {
                     let p = self.panes.get(&id)?;
-                    let state = match p.stage {
-                        Stage::Starting | Stage::Connecting | Stage::Probing => "connecting",
-                        Stage::Local => "local",
-                        Stage::Ssh => "ssh",
-                        Stage::Agent => "agent",
-                        Stage::Reconnecting => "reconnecting",
-                        Stage::Dead => "dead",
-                    };
-                    Some(PaneInfo { id, x: r.x, y: r.y, w: r.w, h: r.h, label: p.route.label(), state: state.into() })
+                    Some(PaneInfo { id, x: r.x, y: r.y, w: r.w, h: r.h, label: p.route.label(), state: state_name(&p.stage).into() })
                 })
                 .collect(),
             focus: w.focus,
@@ -800,6 +940,8 @@ impl Server {
                 typed: Vec::new(),
                 started: Instant::now(),
                 hop: 0,
+                outside: false,
+                out_bytes: 0,
             },
         );
         id
@@ -1059,6 +1201,7 @@ impl Server {
         let Some(p) = self.panes.get_mut(&id).filter(|p| p.seq == seq) else {
             return;
         };
+        p.out_bytes += data.len() as u64;
         let out = p.term.feed(data);
         if !out.replies.is_empty()
             && let Some(pty) = &p.pty
@@ -1148,6 +1291,7 @@ impl Server {
                     return;
                 };
                 // The agent already answered queries and reports requests itself.
+                p.out_bytes += data.len() as u64;
                 let out = p.term.feed(&data);
                 self.to_viewers(id, S2C::Output { pane: id, data });
                 if out.resync
@@ -1520,6 +1664,13 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn outside_programs_control_only_their_own_panes() {
+        assert!(outside_may(true, false));
+        assert!(!outside_may(false, false));
+        assert!(outside_may(false, true) && outside_may(true, true));
+    }
 
     #[test]
     fn an_agent_speaks_only_for_its_own_panes() {

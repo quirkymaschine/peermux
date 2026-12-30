@@ -30,6 +30,15 @@ retry_max = 30               # ...up to this many seconds (agent panes use the s
 # or "*") may open tabs with `peermux open` without the y/n question.
 allow = []
 
+[control]
+# For scripts and AI agents: `peermux open --detached` opens a tab in this
+# session, apart from your own, and send-keys, capture-pane, wait-for and
+# kill-pane then work on that pane.
+session = "agent"
+# They work only on panes opened that way. true lets them type into and read
+# every pane, your own included.
+all_panes = false
+
 [keys]
 # Added to the default table (see `prefix ?`). Commands are tmux's.
 # An empty command removes a default binding.

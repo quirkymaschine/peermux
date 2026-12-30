@@ -5,6 +5,7 @@ mod alias;
 mod client;
 mod command;
 mod config;
+mod control;
 mod install;
 mod keys;
 mod layout;
@@ -52,7 +53,11 @@ enum Cmd {
         session: Option<String>,
     },
     /// List sessions.
-    Ls,
+    Ls {
+        /// Everything as JSON: sessions, their windows and panes.
+        #[arg(long)]
+        json: bool,
+    },
     /// Open a target as a new tab: `host`, `user@host:port`, `bastion>host`.
     /// Inside a pane the target is reached from that pane's host.
     Open {
@@ -60,6 +65,65 @@ enum Cmd {
         /// Reach the target from this machine, not from the pane's host.
         #[arg(long)]
         absolute: bool,
+        /// For scripts: open the tab without attaching, in a session of its
+        /// own, and print the pane's id. Such a pane can be used with
+        /// send-keys, capture-pane, wait-for and kill-pane.
+        #[arg(long)]
+        detached: bool,
+        /// With --detached: the session to open it in (default: agent).
+        #[arg(long, value_name = "NAME", requires = "detached")]
+        session: Option<String>,
+        /// With --detached: print the pane, session and window as JSON.
+        #[arg(long, requires = "detached")]
+        json: bool,
+    },
+    /// Type into a pane that was opened with `open --detached`. Each word is
+    /// a key (Enter, Tab, Escape, Up, C-c, M-x…) or text.
+    SendKeys {
+        #[arg(short = 't', value_name = "PANE")]
+        pane: String,
+        /// Every word is text, never a key.
+        #[arg(short = 'l')]
+        literal: bool,
+        #[arg(required = true, allow_hyphen_values = true)]
+        keys: Vec<String>,
+    },
+    /// Print what a pane opened with `open --detached` shows.
+    CapturePane {
+        #[arg(short = 't', value_name = "PANE")]
+        pane: String,
+        /// Accepted for tmux's sake: the text is always printed.
+        #[arg(short = 'p')]
+        print: bool,
+        /// Also this many lines of what scrolled off the top.
+        #[arg(short = 'S', value_name = "LINES", default_value_t = 0)]
+        history: u32,
+        /// With the cursor, the size and the pane's state, as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Close a pane opened with `open --detached`.
+    KillPane {
+        #[arg(short = 't', value_name = "PANE")]
+        pane: String,
+    },
+    /// Wait for a pane opened with `open --detached`. Exit status 0: it
+    /// happened; 124: it did not in time.
+    WaitFor {
+        #[arg(short = 't', value_name = "PANE")]
+        pane: String,
+        /// Until the screen shows this text.
+        #[arg(long)]
+        text: Option<String>,
+        /// Until nothing has been printed for this many milliseconds.
+        #[arg(long, value_name = "MILLISECONDS")]
+        quiet: Option<u64>,
+        /// Until the pane is in this state: connecting, local, ssh, agent,
+        /// reconnecting or dead.
+        #[arg(long)]
+        state: Option<String>,
+        #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+        timeout: u64,
     },
     /// Run a command on a target and return its output and exit status,
     /// without a terminal: `peermux run 'bastion>db' -- uptime`. Nothing is
@@ -143,8 +207,17 @@ async fn main() {
     let res = match cli.cmd.unwrap_or(Cmd::Attach { target: None }) {
         Cmd::Attach { target } => client::attach(&cli.name, cli.nest, target.map_or(SessionReq::Default, SessionReq::Named)).await,
         Cmd::New { session } => client::attach(&cli.name, cli.nest, SessionReq::New(session)).await,
-        Cmd::Ls => client::list(&cli.name).await,
-        Cmd::Open { target, absolute } => client::open(&cli.name, &target, absolute).await,
+        Cmd::Ls { json: false } => client::list(&cli.name).await,
+        Cmd::Ls { json: true } => control::cli_tree(&cli.name).await,
+        Cmd::Open { target, detached: true, session, json, .. } => control::cli_open(&cli.name, &target, session, json).await,
+        Cmd::Open { target, absolute, .. } => client::open(&cli.name, &target, absolute).await,
+        Cmd::SendKeys { pane, literal, keys } => control::cli_keys(&cli.name, &pane, &keys, literal).await,
+        Cmd::CapturePane { pane, history, json, .. } => control::cli_capture(&cli.name, &pane, history, json).await,
+        Cmd::KillPane { pane } => control::cli_kill(&cli.name, &pane).await,
+        Cmd::WaitFor { pane, text, quiet, state, timeout } => match control::cli_wait(&cli.name, &pane, text, quiet, state, timeout).await {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
         Cmd::Run { target, command, timeout, json } => match run::cli(&target, &command, timeout, json).await {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),

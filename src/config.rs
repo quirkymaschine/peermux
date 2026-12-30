@@ -33,6 +33,7 @@ pub struct Config {
     pub welcome: bool,
     pub ssh: Ssh,
     pub osc: Osc,
+    pub control: Control,
     /// Additions to the default table; an empty command unbinds the key.
     pub keys: BTreeMap<String, String>,
 }
@@ -60,6 +61,23 @@ pub struct Osc {
     pub allow: Vec<String>,
 }
 
+/// What programs other than the attached terminal may do.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct Control {
+    /// Typing into, reading and closing panes from outside is for the panes
+    /// that were opened from outside; this allows it for every pane.
+    pub all_panes: bool,
+    /// The session that tabs opened from outside go into.
+    pub session: String,
+}
+
+impl Default for Control {
+    fn default() -> Self {
+        Control { all_panes: false, session: "agent".into() }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Config {
@@ -74,6 +92,7 @@ impl Default for Config {
             welcome: true,
             ssh: Ssh::default(),
             osc: Osc::default(),
+            control: Control::default(),
             keys: BTreeMap::new(),
         }
     }

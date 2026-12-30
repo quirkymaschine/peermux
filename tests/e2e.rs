@@ -772,6 +772,136 @@ fn run_a_command_on_a_target() {
 }
 
 #[test]
+fn tabs_opened_and_driven_from_outside() {
+    let env = Env::new("");
+    env.touch("known.alpha");
+    // Without a server there is nothing to list.
+    let (code, _, err) = run_plain(&env, &["ls", "--json"]);
+    assert!(code == 1 && err.contains("no peermux server"), "{err}");
+
+    // The user's own session.
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    let tree = |env: &Env| -> serde_json::Value { serde_json::from_str(&run_plain(env, &["ls", "--json"]).1).unwrap() };
+    let mine = tree(&env)["sessions"][0]["windows"][0]["panes"][0].clone();
+    assert_eq!((mine["state"].as_str(), mine["outside"].as_bool(), mine["label"].as_str()), (Some("local"), Some(false), Some("local")));
+    let mine = format!("%{}", mine["id"]);
+
+    // A tab from outside: it does not attach, lands in a session of its
+    // own, and says which pane it is.
+    let (code, out, err) = run_plain(&env, &["open", "--detached", "alpha"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    assert!(pane.starts_with('%') && pane[1..].parse::<u64>().is_ok(), "{out}");
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &pane, "--state", "ssh", "--timeout", "10"]).0, 0);
+    let t = tree(&env);
+    let agent = t["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "agent").unwrap();
+    assert_eq!((agent["outside"].as_bool(), agent["attached"].as_bool()), (Some(true), Some(false)));
+    let p = &agent["windows"][0]["panes"][0];
+    assert_eq!(format!("%{}", p["id"]), pane);
+    assert_eq!((p["state"].as_str(), p["outside"].as_bool(), p["route"][0].as_str()), (Some("ssh"), Some(true), Some("alpha")));
+    assert_eq!(t["sessions"][0]["outside"].as_bool(), Some(false));
+    // The user's screen is as it was.
+    assert!(c.status().starts_with(" 0 ▸0 sh "), "{}", c.status());
+
+    // Type into it, wait for the answer, read it.
+    assert_eq!(run_plain(&env, &["send-keys", "-t", &pane, "echo on-$FAKE_HOST-$((1+1))", "Enter"]).0, 0);
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &pane, "--text", "on-alpha-2", "--timeout", "10"]).0, 0);
+    let (code, out, _) = run_plain(&env, &["capture-pane", "-p", "-t", &pane]);
+    assert!(code == 0 && out.lines().any(|l| l == "on-alpha-2"), "{out}");
+    let shown: serde_json::Value = serde_json::from_str(&run_plain(&env, &["capture-pane", "-t", &pane, "--json"]).1).unwrap();
+    assert_eq!((shown["state"].as_str(), shown["cols"].as_u64()), (Some("ssh"), Some(100)));
+    assert!(shown["text"].as_str().unwrap().contains("on-alpha-2") && shown["output_bytes"].as_u64().unwrap() > 0, "{shown}");
+    // -l: a word that names a key is text all the same.
+    assert_eq!(run_plain(&env, &["send-keys", "-t", &pane, "-l", "echo Enter-"]).0, 0);
+    assert_eq!(run_plain(&env, &["send-keys", "-t", &pane, "$((2+3))", "Enter"]).0, 0);
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &pane, "--text", "Enter-5", "--timeout", "10"]).0, 0);
+    // History: what scrolled away is still there to ask for.
+    assert_eq!(run_plain(&env, &["send-keys", "-t", &pane, "seq 1 60", "Enter"]).0, 0);
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &pane, "--quiet", "400", "--timeout", "10"]).0, 0);
+    assert!(!run_plain(&env, &["capture-pane", "-t", &pane]).1.contains("on-alpha-2"));
+    assert!(run_plain(&env, &["capture-pane", "-t", &pane, "-S", "200"]).1.contains("on-alpha-2"));
+    // What does not come is not waited for longer than asked.
+    let (code, _, err) = run_plain(&env, &["wait-for", "-t", &pane, "--text", "never-shown", "--timeout", "1"]);
+    assert!(code == 124 && err.contains("timed out after 1 second"), "{err}");
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &pane]).0, 1);
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &pane, "--state", "up"]).0, 1);
+
+    // The user's own pane is not to be typed into, read or closed from
+    // outside, and their session takes no tabs from outside.
+    for args in [vec!["send-keys", "-t", &mine, "echo pwned", "Enter"], vec!["capture-pane", "-t", &mine], vec!["kill-pane", "-t", &mine]] {
+        let (code, out, err) = run_plain(&env, &args);
+        assert!(code == 1 && out.is_empty() && err.contains("was not opened from outside"), "{args:?}: {err}");
+    }
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &mine, "--quiet", "0"]).0, 1);
+    let (code, _, err) = run_plain(&env, &["open", "--detached", "--session", "0", "alpha"]);
+    assert!(code == 1 && err.contains("session 0 is one of your own"), "{err}");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!c.text().contains("pwned") && c.status().starts_with(" 0 ▸0 sh "), "{}", c.text());
+
+    // A host that asks for a password: the question is there to read and
+    // to answer.
+    let opened: serde_json::Value = serde_json::from_str(&run_plain(&env, &["open", "--detached", "--json", "beta"]).1).unwrap();
+    assert_eq!((opened["session"].as_str(), opened["window"].as_u64(), opened["target"].as_str()), (Some("agent"), Some(1), Some("beta")));
+    let beta = format!("%{}", opened["pane"]);
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &beta, "--text", "beta password:", "--timeout", "10"]).0, 0);
+    assert_eq!(run_plain(&env, &["send-keys", "-t", &beta, "secret", "Enter"]).0, 0);
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &beta, "--state", "ssh", "--timeout", "10"]).0, 0);
+
+    // The user can look in on that session and take over; a pane they
+    // split off there is theirs.
+    c.send(&format!("{PREFIX}:switch-client -t agent\r"));
+    c.wait_for(" agent ·0 alpha ▸1 beta ");
+
+    // Closing, and names that are no pane.
+    assert_eq!(run_plain(&env, &["kill-pane", "-t", &beta]).0, 0);
+    c.wait_for(" agent ▸0 alpha ");
+    let (code, _, err) = run_plain(&env, &["capture-pane", "-t", &beta]);
+    assert!(code == 1 && err.contains(&format!("there is no pane {beta}")), "{err}");
+    let (code, _, err) = run_plain(&env, &["capture-pane", "-t", "x"]);
+    assert!(code == 1 && err.contains("x is not a pane"), "{err}");
+    c.send(&format!("{PREFIX}%"));
+    c.wait("a split in the agent session", |t| t.contains('│'));
+    let t = tree(&env);
+    let agent = t["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "agent").unwrap();
+    let split = agent["windows"][0]["panes"].as_array().unwrap().iter().find(|p| p["outside"] == false).unwrap();
+    let (code, _, err) = run_plain(&env, &["send-keys", "-t", &format!("%{}", split["id"]), "x"]);
+    assert!(code == 1 && err.contains("was not opened from outside"), "{err}");
+}
+
+#[test]
+fn outside_control_of_every_pane_is_a_setting() {
+    let env = Env::new("[control]\nall_panes = true\nsession = \"bots\"\n");
+    let c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    let t: serde_json::Value = serde_json::from_str(&run_plain(&env, &["ls", "--json"]).1).unwrap();
+    let mine = format!("%{}", t["sessions"][0]["windows"][0]["panes"][0]["id"]);
+    assert_eq!(run_plain(&env, &["send-keys", "-t", &mine, "echo typed-$((3+4))", "Enter"]).0, 0);
+    c.wait_for("typed-7");
+    assert!(run_plain(&env, &["capture-pane", "-t", &mine]).1.contains("typed-7"));
+    // Tabs from outside still go to their own session, here renamed.
+    let opened: serde_json::Value = serde_json::from_str(&run_plain(&env, &["open", "--detached", "--json", "local"]).1).unwrap();
+    assert_eq!(opened["session"].as_str(), Some("bots"));
+}
+
+#[test]
+fn a_tab_from_outside_starts_the_server() {
+    let env = Env::new("");
+    let (code, out, err) = run_plain(&env, &["open", "--detached", "local"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().to_string();
+    assert_eq!(run_plain(&env, &["send-keys", "-t", &pane, "echo alone-$((4+4))", "Enter"]).0, 0);
+    assert_eq!(run_plain(&env, &["wait-for", "-t", &pane, "--text", "alone-8", "--timeout", "10"]).0, 0);
+    // Its last pane closed, the server is gone.
+    assert_eq!(run_plain(&env, &["kill-pane", "-t", &pane]).0, 0);
+    let end = Instant::now() + Duration::from_secs(5);
+    while env.dir.join("rt/default.sock").exists() {
+        assert!(Instant::now() < end, "the server stayed");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
 fn messages_in_another_language() {
     let env = Env::new("");
     std::fs::create_dir_all(env.dir.join("locales")).unwrap();

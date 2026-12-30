@@ -183,6 +183,34 @@ impl Term {
         self.parser.screen()
     }
 
+    /// Where the cursor is: (row, column), from 0.
+    pub fn cursor(&self) -> (u16, u16) {
+        self.parser.screen().cursor_position()
+    }
+
+    /// The screen as plain text, after up to `history` lines of what
+    /// scrolled off it. Blank space at the ends of lines and blank lines at
+    /// the end are left out.
+    pub fn text(&mut self, history: usize) -> String {
+        let (rows, cols) = self.size();
+        let screen = self.parser.screen_mut();
+        let mut lines: Vec<String> = Vec::new();
+        screen.set_scrollback(history);
+        let mut off = screen.scrollback();
+        while off > 0 {
+            screen.set_scrollback(off);
+            let take = off.min(rows as usize);
+            lines.extend(screen.rows(0, cols).take(take));
+            off -= take;
+        }
+        screen.set_scrollback(0);
+        lines.extend(screen.rows(0, cols));
+        while lines.last().is_some_and(|l| l.trim_end().is_empty()) {
+            lines.pop();
+        }
+        lines.iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
+    }
+
     /// Escape sequences that rebuild this pane, scrollback included, in a
     /// fresh parser of the same size.
     pub fn snapshot(&mut self) -> Vec<u8> {
@@ -246,6 +274,22 @@ mod tests {
         assert_eq!(t.feed(b"\x1b[c").replies, b"\x1b[?1;2c");
         let v = t.feed(b"\x1b[>q").replies;
         assert!(String::from_utf8(v).unwrap().starts_with("\x1bP>|peermux "));
+    }
+
+    #[test]
+    fn text_of_the_screen_and_its_history() {
+        let mut t = Term::new(3, 10, 100);
+        t.feed(b"one\r\ntwo  \r\n\x1b[31mthree\x1b[m\r\nfour\r\nfive");
+        assert_eq!(t.text(0), "three\nfour\nfive");
+        assert_eq!(t.text(1), "two\nthree\nfour\nfive");
+        assert_eq!(t.text(1000), "one\ntwo\nthree\nfour\nfive");
+        assert_eq!(t.cursor(), (2, 4));
+        // Looking does not move the view.
+        assert_eq!(t.text(0), "three\nfour\nfive");
+        let mut t = Term::new(3, 10, 100);
+        t.feed(b"a\r\n\r\nb\r\n");
+        assert_eq!(t.text(5), "a\n\nb");
+        assert_eq!(Term::new(3, 10, 0).text(5), "");
     }
 
     #[test]

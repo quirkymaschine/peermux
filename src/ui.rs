@@ -857,7 +857,7 @@ impl Ui {
 
     pub fn on_server(&mut self, msg: S2C, out: &mut Vec<Effect>) {
         match msg {
-            S2C::Hello { .. } | S2C::OpenResult(_) | S2C::Sessions(_) => {}
+            S2C::Hello { .. } | S2C::OpenResult(_) | S2C::Sessions(_) | S2C::Tree(_) | S2C::Opened(_) | S2C::Controlled(_) => {}
             S2C::View(v) => {
                 self.parsers.retain(|id, _| v.panes.iter().any(|p| p.id == *id));
                 for p in &v.panes {

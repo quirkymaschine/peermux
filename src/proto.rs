@@ -112,6 +112,94 @@ pub enum C2S {
     List {
         proto: u32,
     },
+    // The requests below are for programs, not for a person at a
+    // terminal. They come last so that the ones above keep their numbers.
+    /// One-shot: everything there is, for `ls --json`.
+    Tree {
+        proto: u32,
+    },
+    /// One-shot: open a target as a tab in a session for outside programs.
+    OpenDetached {
+        proto: u32,
+        target: String,
+        session: Option<String>,
+    },
+    /// One-shot: act on a pane from outside.
+    Control {
+        proto: u32,
+        pane: PaneId,
+        op: ControlOp,
+    },
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum ControlOp {
+    /// Bytes to type into the pane.
+    Keys(Vec<u8>),
+    /// The screen as text, with this many lines of history before it.
+    Capture {
+        history: u32,
+    },
+    Kill,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub enum ControlOut {
+    Done,
+    Screen(Captured),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Captured {
+    pub pane: PaneId,
+    pub text: String,
+    pub rows: u16,
+    pub cols: u16,
+    pub cursor_row: u16,
+    pub cursor_col: u16,
+    pub state: String,
+    /// How much the pane has printed since it was made: unchanged between
+    /// two looks means nothing was printed in between.
+    pub output_bytes: u64,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct Opened {
+    pub pane: PaneId,
+    pub session: String,
+    pub window: usize,
+    pub target: String,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TreeSession {
+    pub name: String,
+    pub attached: bool,
+    /// Made for outside programs.
+    pub outside: bool,
+    pub windows: Vec<TreeWindow>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TreeWindow {
+    pub index: usize,
+    pub name: String,
+    pub active: bool,
+    pub panes: Vec<TreePane>,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct TreePane {
+    pub id: PaneId,
+    pub route: Vec<String>,
+    pub label: String,
+    pub state: String,
+    pub rows: u16,
+    pub cols: u16,
+    pub focused: bool,
+    /// Opened from outside: such a pane can be typed into and read from
+    /// outside.
+    pub outside: bool,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -125,6 +213,9 @@ pub enum S2C {
     Exit(String),
     OpenResult(Result<String, String>),
     Sessions(Vec<String>),
+    Tree(Vec<TreeSession>),
+    Opened(Result<Opened, String>),
+    Controlled(Result<ControlOut, String>),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
