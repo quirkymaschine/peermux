@@ -68,7 +68,7 @@ pub enum Effect {
 
 pub struct Ui {
     prefix: Vec<u8>,
-    prefix_name: String,
+    pub prefix_name: String,
     pub bindings: BTreeMap<String, String>,
     repeat: Vec<String>,
     /// Goes up each time repeat mode is (re)entered, to restart its timer.
@@ -91,22 +91,22 @@ fn forward(out: &mut Vec<Effect>, bytes: &[u8]) {
     }
 }
 
-/// The left of the status line, and where each window sits in it
-/// (start column, end column, window index).
+/// The left of the status line: the session, then one tab per window, the
+/// active one marked `▸` and the one before it `·`. Also where each tab sits
+/// (start column, end column, window index); the session takes what is
+/// before the first.
 pub fn status_left(view: &View) -> (String, Vec<(u16, u16, usize)>) {
-    let mut left = format!("[{}] ", view.session);
+    let mut left = format!(" {} ", view.session);
     let mut spans = Vec::new();
     for win in &view.windows {
-        let flag = match (win.active, win.last) {
-            (true, _) if view.zoomed => "*Z",
-            (true, _) => "*",
-            (_, true) => "-",
-            _ => "",
+        let mark = match (win.active, win.last) {
+            (true, _) => '▸',
+            (_, true) => '·',
+            _ => ' ',
         };
         let start = left.chars().count() as u16;
-        left.push_str(&format!("{}:{}{}", win.index, win.name, flag));
+        left.push_str(&format!("{mark}{} {} ", win.index, win.name));
         spans.push((start, left.chars().count() as u16, win.index));
-        left.push(' ');
     }
     (left, spans)
 }
@@ -779,9 +779,11 @@ mod tests {
         let mut ui = ui_with("mouse = true");
         // A click in the other pane focuses it; on a window name, selects it.
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M\x1b[<0;5;3m"]), [cmd(Command::SelectPane(PaneSel::Id(2)))]);
-        assert_eq!(status_left(&ui.view).0, "[0] 0:sh- 1:db* ");
+        assert_eq!(status_left(&ui.view).0, " 0 ·0 sh ▸1 db ");
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;6;11M"]), [cmd(Command::SelectWindow(0))]);
-        assert_eq!(feed(&mut ui, &[b"\x1b[<0;4;11M"]), []);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;11;11M"]), [cmd(Command::SelectWindow(1))]);
+        // The session name is not a tab.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;2;11M"]), []);
         // The wheel scrolls history in copy mode and back out of it.
         let lines: Vec<u8> = (0..50).flat_map(|i| format!("l{i}\r\n").into_bytes()).collect();
         output(&mut ui, 1, &lines);

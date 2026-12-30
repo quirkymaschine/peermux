@@ -212,13 +212,13 @@ const PREFIX: &str = "\x02";
 fn local_tabs_splits_detach_reattach() {
     let env = Env::new("");
     let mut c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     c.send("echo one-$((40+2))\r");
     c.wait_for("one-42");
 
     // New window: tmux's `c`, shown tmux's way.
     c.send(&format!("{PREFIX}c"));
-    c.wait_for("0:sh- 1:sh*");
+    c.wait_for("·0 sh ▸1 sh ");
     assert!(!c.text().contains("one-42"));
     c.send("echo two-$((1+1))\r");
     c.wait_for("two-2");
@@ -235,7 +235,7 @@ fn local_tabs_splits_detach_reattach() {
 
     // Zoom hides the separator; again restores it.
     c.send(&format!("{PREFIX}z"));
-    c.wait_for("1:sh*Z");
+    c.wait_for(" zoom ");
     assert!(!c.text().contains('│'));
     c.send(&format!("{PREFIX}z"));
     c.wait("separator back", |t| t.contains('│'));
@@ -250,16 +250,16 @@ fn local_tabs_splits_detach_reattach() {
     c.send(&format!("{PREFIX}d"));
     c.wait_exit();
     let mut c = env.attach();
-    c.wait_for("0:sh- 1:sh*");
+    c.wait_for("·0 sh ▸1 sh ");
     c.wait_for("three-3");
     c.wait_for("four-4");
     c.send(&format!("{PREFIX}0"));
     c.wait_for("one-42");
-    c.wait_for("0:sh* 1:sh-");
+    c.wait_for("▸0 sh ·1 sh ");
 
     // The last shell exiting ends the server and the client.
     c.send("exit\r");
-    c.wait_for("1:sh*");
+    c.wait_for("▸1 sh ");
     c.send("exit\r");
     c.wait("one pane left", |t| !t.contains('│'));
     c.send(&format!("{PREFIX}xy"));
@@ -270,16 +270,16 @@ fn local_tabs_splits_detach_reattach() {
 fn ssh_tab_and_tab_from_there() {
     let env = Env::new("[osc]\nallow = []\n");
     let mut c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
 
     // Open a host: its password prompt shows up in the new tab.
     c.send(&format!("{PREFIX}S"));
     c.wait_for("(ssh)");
     c.send("alpha\r");
     c.wait_for("alpha password:");
-    c.wait_for("1:alpha*");
+    c.wait_for("▸1 alpha ");
     c.send("secret\r");
-    c.wait_for("\"alpha\" ssh");
+    c.wait_for("alpha ● ssh");
     c.send("echo on-$FAKE_HOST-$((1+1))\r");
     c.wait_for("on-alpha-2");
 
@@ -294,10 +294,10 @@ fn ssh_tab_and_tab_from_there() {
     c.wait_for("db password:");
     assert!(!c.text().contains("alpha password:"));
     c.send("secret\r");
-    c.wait_for("\"alpha›db\" ssh");
+    c.wait_for("alpha›db ● ssh");
     c.send("echo on-$FAKE_HOST-$((1+1))\r");
     c.wait_for("on-db-2");
-    assert!(c.status().contains("2:alpha›db*"), "{}", c.status());
+    assert!(c.status().contains("▸2 alpha›db "), "{}", c.status());
     // db is reached through alpha's shared connection, which was not
     // authenticated a second time.
     let log = env.ssh_log();
@@ -312,7 +312,7 @@ fn ssh_tab_and_tab_from_there() {
     c.send("\r");
     c.wait("second prompt", |t| t.matches("beta password:").count() == 2);
     c.send("secret\r");
-    c.wait_for("\"beta\" ssh");
+    c.wait_for("beta ● ssh");
 
     // A bad target is refused with a message, tmux style.
     c.send(&format!("{PREFIX}:new-window 'a;b'\r"));
@@ -333,7 +333,7 @@ fn ssh_tab_and_tab_from_there() {
 fn no_nesting_requests_go_to_the_outer_peermux() {
     let env = Env::new("");
     let mut c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
 
     // Started inside a pane, peermux refuses to nest. Without the
     // environment variable it still finds out, by asking the terminal.
@@ -346,28 +346,28 @@ fn no_nesting_requests_go_to_the_outer_peermux() {
     c.wait_for("asks to open gamma");
     c.send("n");
     c.wait("prompt gone", |t| !t.contains("asks to open gamma"));
-    assert!(c.status().starts_with("[0] 0:sh* "), "{}", c.status());
+    assert!(c.status().starts_with(" 0 ▸0 sh "), "{}", c.status());
     c.send("clear; env -u PEERMUX -u PEERMUX_PANE peermux open gamma\r");
     c.wait_for("asks to open gamma");
     c.send("y");
     c.wait_for("gamma password:");
-    c.wait_for("1:gamma*");
+    c.wait_for("▸1 gamma ");
 
     // A raw escape sequence can ask too, but never for anything but ssh,
     // and never without the question.
     c.send(&format!("{PREFIX}0"));
-    c.wait_for("0:sh*");
+    c.wait_for("▸0 sh ");
     c.send(
         "clear; printf '\\033]7717;open;abs;-oProxyCommand=evil\\007\\033]7717;run;abs;x\\007\\033]7717;open;rel;local\\007'; echo done-$((1+1))\r",
     );
     c.wait_for("done-2");
     std::thread::sleep(Duration::from_millis(300));
-    assert!(c.status().starts_with("[0] 0:sh* 1:gamma- "), "{}", c.status());
+    assert!(c.status().starts_with(" 0 ▸0 sh ·1 gamma "), "{}", c.status());
 
     // With the socket at hand (a local pane) no question is needed.
     c.send("clear; peermux open delta\r");
     c.wait_for("delta password:");
-    c.wait_for("2:delta*");
+    c.wait_for("▸2 delta ");
 }
 
 #[test]
@@ -375,11 +375,11 @@ fn agent_pane_survives_a_dropped_link() {
     let env = Env::new("");
     env.touch("agent.omega");
     let mut c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     c.send(&format!("{PREFIX}Somega\r"));
     c.wait_for("omega password:");
     c.send("secret\r");
-    c.wait_for("\"omega\" agent");
+    c.wait_for("omega ● agent");
     c.send("KEEP=kept; echo on-$FAKE_HOST-$((1+1))\r");
     c.wait_for("on-omega-2");
 
@@ -388,13 +388,13 @@ fn agent_pane_survives_a_dropped_link() {
     std::fs::remove_file(env.dir.join("ssh/master.omega")).unwrap();
     let pid = std::fs::read_to_string(env.dir.join("ssh/bridge.pid")).unwrap();
     std::process::Command::new("kill").arg(pid.trim()).status().unwrap();
-    c.wait_for("\"omega\" reconnecting");
+    c.wait_for("omega ● reconnecting");
     std::thread::sleep(Duration::from_millis(1500));
     assert!(c.status().contains("reconnecting"));
 
     // Back up: the same shell is there, screen and state intact.
     std::fs::remove_file(env.dir.join("ssh/down")).unwrap();
-    c.wait_for("\"omega\" agent");
+    c.wait_for("omega ● agent");
     c.wait_for("on-omega-2");
     c.send("echo still-$KEEP\r");
     c.wait_for("still-kept");
@@ -412,20 +412,20 @@ fn agent_pane_survives_a_dropped_link() {
     c.send(&format!("{PREFIX}Splain\r"));
     c.wait_for("plain password:");
     c.send("secret\r");
-    c.wait_for("\"plain\" ssh");
+    c.wait_for("plain ● ssh");
 }
 
 #[test]
 fn sessions() {
     let env = Env::new("");
     let mut c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     c.send("echo first-$((1+1))\r");
     c.wait_for("first-2");
 
     // A second session, by name, from the command prompt.
     c.send(&format!("{PREFIX}:new-session -s work\r"));
-    c.wait_for("[work] 0:sh*");
+    c.wait_for(" work ▸0 sh ");
     assert!(!c.text().contains("first-2"));
     c.send("echo second-$((1+1))\r");
     c.wait_for("second-2");
@@ -434,21 +434,21 @@ fn sessions() {
 
     // Switch back and forth; the tree lists both.
     c.send(&format!("{PREFIX}("));
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     c.wait_for("first-2");
     c.send(&format!("{PREFIX}s"));
     c.wait_for("work: 1 windows");
     c.send("jj\r");
-    c.wait_for("[work] 0:sh*");
+    c.wait_for(" work ▸0 sh ");
     c.wait_for("second-2");
     c.send(&format!("{PREFIX}$"));
     c.wait_for("(rename-session)");
     c.send("play\r");
-    c.wait_for("[play] 0:sh*");
+    c.wait_for(" play ▸0 sh ");
 
     // Another client can sit in the other session; `ls` shows who is where.
     let mut other = env.run(&["attach", "-t", "0"]);
-    other.wait_for("[0] 0:sh*");
+    other.wait_for(" 0 ▸0 sh ");
     other.wait_for("first-2");
     let ls = env.output(&["ls"]);
     assert_eq!(ls.trim(), "0: 1 windows (attached)\nplay: 1 windows (attached)");
@@ -457,7 +457,7 @@ fn sessions() {
 
     // Ending a session moves its client to one that is left.
     c.send("exit\r");
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     assert_eq!(env.output(&["ls"]).trim(), "0: 1 windows (attached)");
     other.send(&format!("{PREFIX}d"));
     other.wait_exit();
@@ -466,7 +466,7 @@ fn sessions() {
     c.send(&format!("{PREFIX}d"));
     c.wait_exit();
     let fresh = env.run(&["new", "-s", "third"]);
-    fresh.wait_for("[third] 0:sh*");
+    fresh.wait_for(" third ▸0 sh ");
     // In the same server, next to the session that was there.
     assert_eq!(env.output(&["ls"]).trim(), "0: 1 windows\nthird: 1 windows (attached)");
 }
@@ -476,11 +476,11 @@ fn a_new_server_picks_up_panes_held_by_agents() {
     let env = Env::new("");
     env.touch("agent.omega");
     let mut c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     c.send(&format!("{PREFIX}Somega\r"));
     c.wait_for("omega password:");
     c.send("secret\r");
-    c.wait_for("\"omega\" agent");
+    c.wait_for("omega ● agent");
     c.send("KEEP=kept; echo on-$FAKE_HOST-$((1+1))\r");
     c.wait_for("on-omega-2");
     c.send(&format!("{PREFIX}\""));
@@ -489,7 +489,7 @@ fn a_new_server_picks_up_panes_held_by_agents() {
     c.wait_for("lower-2");
     c.send(&format!("{PREFIX},"));
     c.send("remote\r");
-    c.wait_for("1:remote*");
+    c.wait_for("▸1 remote ");
 
     // The server dies without a chance to tidy up.
     let pid = std::fs::read_to_string(env.dir.join("rt/default.pid")).unwrap();
@@ -499,25 +499,25 @@ fn a_new_server_picks_up_panes_held_by_agents() {
     // A new one finds the remote window as it was: both panes, their
     // screens and their shells. The local window is gone with the old server.
     let mut c = env.attach();
-    c.wait_for("1:remote*");
-    c.wait_for("\"omega\" agent");
+    c.wait_for("▸1 remote ");
+    c.wait_for("omega ● agent");
     c.wait_for("on-omega-2");
     c.wait_for("lower-2");
     assert!(c.text().contains('─'));
-    assert!(!c.status().contains("0:sh"), "{}", c.status());
+    assert!(!c.status().contains("0 sh"), "{}", c.status());
     c.send(&format!("{PREFIX}\x1b[A"));
     c.send("echo still-$KEEP\r");
     c.wait_for("still-kept");
     // New panes do not collide with the ones picked up.
     c.send(&format!("{PREFIX}c"));
-    c.wait_for("0:sh*");
+    c.wait_for("▸0 sh ");
 
     // Stopping it on purpose ends the remote panes too: nothing to pick up.
     c.send(&format!("{PREFIX}:kill-server\r"));
     c.wait_exit();
     assert!(!env.dir.join("state/default.json").exists());
     let c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     assert!(!c.status().contains("remote"));
 }
 
@@ -525,7 +525,7 @@ fn a_new_server_picks_up_panes_held_by_agents() {
 fn layouts_copy_mode_and_mouse() {
     let env = Env::new("mouse = true\ncopy_command = 'cat > @DIR@/clip'\n");
     let mut c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     c.send(&format!("{PREFIX}%"));
     c.wait("split", |t| t.contains('│'));
     c.send(&format!("{PREFIX}\""));
@@ -565,9 +565,9 @@ fn layouts_copy_mode_and_mouse() {
     c.wait("typing lands in the top pane", |t| t.lines().take(7).any(|l| l.contains("top-2")));
     // A click on a window in the status line selects it.
     c.send(&format!("{PREFIX}c"));
-    c.wait_for("0:sh- 1:sh*");
+    c.wait_for("·0 sh ▸1 sh ");
     c.send("\x1b[<0;6;24M\x1b[<0;6;24m");
-    c.wait_for("0:sh* 1:sh-");
+    c.wait_for("▸0 sh ·1 sh ");
 }
 
 #[test]
@@ -575,7 +575,7 @@ fn kitty_keyboard_protocol_passes_through() {
     let mut env = Env::new("");
     env.kitty = true;
     let mut c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     // A program turns the protocol on: the real terminal is told.
     c.send("printf '\\033[>1u'; cat -v\r");
     c.wait_raw("\x1b[=1;1u");
@@ -587,10 +587,10 @@ fn kitty_keyboard_protocol_passes_through() {
     c.send("\x1b[98;5u");
     c.wait_raw("\x1b[=0;1u");
     c.send("c");
-    c.wait_for("0:sh- 1:sh*");
+    c.wait_for("·0 sh ▸1 sh ");
     // The new window's shell asked for nothing; the first still has it.
     c.send(&format!("{PREFIX}p"));
-    c.wait_for("0:sh* 1:sh-");
+    c.wait_for("▸0 sh ·1 sh ");
     c.wait("protocol back on", |_| c.raw().matches("\x1b[=1;1u").count() >= 2);
     // A literal prefix reaches the program in the encoding it asked for.
     c.send("\x1b[98;5u");
@@ -612,7 +612,7 @@ fn real_ssh() {
     let remote = |t: &str, tag: &str| t.split(&format!("{tag}-2-")).nth(1).is_some_and(|r| r.starts_with(|c: char| c.is_ascii_hexdigit()));
     let env = Env::real();
     let mut c = env.attach();
-    c.wait_for("[0] 0:");
+    c.wait_for(" 0 ▸0 ");
     c.send(&format!("{PREFIX}S{host}\r"));
     c.wait("a connected pane", |t| {
         let l = t.lines().last().unwrap_or("").trim_end().to_string();
@@ -718,7 +718,7 @@ fn real_restore() {
     let host = std::env::var("PEERMUX_TEST_HOST").expect("set PEERMUX_TEST_HOST");
     let env = Env::real();
     let mut c = env.attach();
-    c.wait_for("[0] 0:sh*");
+    c.wait_for(" 0 ▸0 sh ");
     c.send(&format!("{PREFIX}S{host}\r"));
     c.wait("an agent pane", |t| t.lines().last().is_some_and(|l| l.trim_end().ends_with(" agent")));
     c.send("KEEP=kept; echo marker-$((20+3))\r");
@@ -747,7 +747,7 @@ fn real_agent() {
     };
     let env = Env::real();
     let mut c = env.attach();
-    c.wait_for("[0] 0:");
+    c.wait_for(" 0 ▸0 ");
     c.send(&format!("{PREFIX}S{host}\r"));
     state(&c, "agent");
     c.send("KEEP=kept; echo one-$((1+1))-$SSH_CONNECTION\r");

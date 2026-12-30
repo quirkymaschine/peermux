@@ -67,6 +67,19 @@ for as long as that pane has the focus. The prefix is recognised in that
 encoding too, and while peermux itself reads a key (after the prefix, in
 prompts and copy mode) the terminal is back in the plain encoding.
 
+## The bar
+
+```
+ work ·0 sh ▸1 db  2 logs                          C-b  bastion›db ● agent
+```
+
+The session, then one tab per window: `▸` is the current one, `·` the one
+before it (`prefix l`). On the right, what peermux is doing with the keys
+(the prefix is pending, copy mode, zoom), then the focused pane's host and
+how it is held: grey dot local, blue ssh, green agent, yellow while
+connecting or reconnecting, red dead. Keys and commands are tmux's; the look
+is not.
+
 ## Sessions
 
 A server holds any number of sessions, each with its own windows; a client

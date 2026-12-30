@@ -404,6 +404,24 @@ fn color(c: vt100::Color) -> Color {
     }
 }
 
+/// Peermux's colours. The bar is dark with one blue accent; a host's state
+/// is a dot: grey local, blue ssh, green agent, yellow on its way, red dead.
+const ACCENT: Color = Color::Indexed(75);
+const BAR_BG: Color = Color::Indexed(236);
+const BAR_FG: Color = Color::Indexed(250);
+const TAB_BG: Color = Color::Indexed(239);
+const WARN: Color = Color::Indexed(221);
+
+fn state_color(state: &str) -> Color {
+    match state {
+        "local" => Color::Indexed(245),
+        "ssh" => ACCENT,
+        "agent" => Color::Indexed(114),
+        "dead" => Color::Indexed(203),
+        _ => WARN,
+    }
+}
+
 fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, style: Style) {
     let area = buf.area;
     if y < area.height && x < area.width {
@@ -452,7 +470,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 (false, true) => "─",
                 _ => "│",
             };
-            let fg = if near_focus[i] { Color::Green } else { Color::DarkGray };
+            let fg = if near_focus[i] { ACCENT } else { Color::Indexed(240) };
             put(buf, x, y, glyph, Style::default().fg(fg));
         }
     }
@@ -516,7 +534,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                     let at = (top + row as usize, col);
                     if at >= start && at <= end {
                         let cell = &mut buf[(p.x + col, p.y + row)];
-                        cell.set_style(Style::default().fg(Color::Black).bg(Color::Yellow));
+                        cell.set_style(Style::default().fg(Color::Black).bg(ACCENT));
                     }
                 }
             }
@@ -533,7 +551,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         // Keep the selection on screen.
         let first = sel.saturating_sub(body.saturating_sub(1) as usize);
         for (row, (i, item)) in items.iter().enumerate().skip(first).take(body as usize).enumerate() {
-            let style = if i == *sel { Style::default().add_modifier(Modifier::REVERSED) } else { Style::default() };
+            let style = if i == *sel { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() };
             let line: String = format!("{:<1$}", item.text, w as usize).chars().take(w as usize).collect();
             put(buf, 0, row as u16, &line, style);
         }
@@ -554,46 +572,74 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
     }
 
-    // Status line, tmux style.
+    // The bar.
     let y = h - 1;
-    let bar = Style::default().fg(Color::Black).bg(Color::Green);
-    let alert = Style::default().fg(Color::Black).bg(Color::Yellow);
-    let blank = " ".repeat(w as usize);
+    let bar = Style::default().fg(BAR_FG).bg(BAR_BG);
+    let chip = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
+    let warn = Style::default().fg(Color::Black).bg(WARN).add_modifier(Modifier::BOLD);
+    let bright = Style::default().fg(Color::White).bg(BAR_BG);
+    put(buf, 0, y, &" ".repeat(w as usize), bar);
+    // Pieces in a row from `x`; returns where the next one goes.
+    let row = |buf: &mut Buffer, mut x: u16, parts: &[(&str, Style)]| {
+        for (text, style) in parts {
+            put(buf, x, y, text, *style);
+            x = x.saturating_add(text.chars().count() as u16);
+        }
+        x
+    };
     match &ui.mode {
         Mode::Prompt { label, input, .. } => {
-            let text = format!("{label} {input}");
-            put(buf, 0, y, &blank, alert);
-            put(buf, 0, y, &text, alert);
-            cursor = Some(Position::new((text.chars().count() as u16).min(w - 1), y));
+            let x = row(buf, 0, &[(&format!(" {label} "), chip), (" ", bar), (input, bright)]);
+            cursor = Some(Position::new(x.min(w - 1), y));
         }
         Mode::Confirm { text, .. } => {
-            put(buf, 0, y, &blank, alert);
-            put(buf, 0, y, text, alert);
+            row(buf, 0, &[(" ? ", warn), (" ", bar), (text, bright)]);
         }
         _ if ui.message.is_some() => {
-            put(buf, 0, y, &blank, alert);
-            put(buf, 0, y, ui.message.as_deref().unwrap(), alert);
+            row(buf, 0, &[(" ", bar), (ui.message.as_deref().unwrap(), Style::default().fg(WARN).bg(BAR_BG))]);
         }
         mode => {
-            let left = status_left(&ui.view).0;
-            let mut right = match ui.focused() {
-                Some(p) => format!(" \"{}\" {} ", p.label, p.state),
-                None => String::new(),
-            };
-            if *mode == Mode::Prefix {
-                right.insert_str(0, " ^");
-            }
-            if let (Mode::Copy(_), Some(s)) = (mode, ui.focused_screen()) {
-                right.insert_str(0, &format!(" [{}/{}]", s.scrollback(), s.scrollback_len()));
-            }
-            put(buf, 0, y, &blank, bar);
-            put(buf, 0, y, &left, bar);
-            // The pane's state always shows; the window list gives way.
-            let short = ui.focused().map(|p| format!(" {} ", p.state)).unwrap_or_default();
+            let (left, spans) = status_left(&ui.view);
             let lw = left.chars().count() as u16;
-            let right = if right.chars().count() as u16 + lw <= w { right } else { short };
-            let rw = (right.chars().count() as u16).min(w);
-            put(buf, w - rw, y, &right, bar);
+            put(buf, 0, y, &left, bar);
+            if let Some((first, _, _)) = spans.first() {
+                put(buf, 0, y, &left.chars().take(*first as usize).collect::<String>(), chip);
+            }
+            for ((a, b, _), win) in spans.iter().zip(&ui.view.windows) {
+                if win.active {
+                    let tab: String = left.chars().skip(*a as usize).take((b - a) as usize).collect();
+                    put(buf, *a, y, &tab, Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD));
+                }
+            }
+            // What peermux is doing with the keys, then the focused pane's
+            // host and how it is held.
+            let note = match (mode, ui.focused_screen()) {
+                (Mode::Prefix, _) => Some((format!(" {} ", ui.prefix_name), chip)),
+                (Mode::Repeat, _) => Some((format!(" {}… ", ui.prefix_name), chip)),
+                (Mode::Copy(_), Some(s)) => Some((format!(" copy {}/{} ", s.scrollback(), s.scrollback_len()), warn)),
+                _ if ui.view.zoomed => Some((" zoom ".to_string(), warn)),
+                _ => None,
+            };
+            let (label, state) = ui.focused().map(|p| (format!(" {} ", p.label), p.state.clone())).unwrap_or_default();
+            let dot = Style::default().fg(state_color(&state)).bg(BAR_BG);
+            let state = format!(" {state} ");
+            let mut parts: Vec<(&str, Style)> = Vec::new();
+            if let Some((text, style)) = &note {
+                parts.push((text, *style));
+            }
+            parts.push((&label, bright));
+            if !state.trim().is_empty() {
+                parts.push(("●", dot));
+                parts.push((&state, bar));
+            }
+            // The pane's state always shows; the tabs give way, and before
+            // them the note and the host's name.
+            let width = |parts: &[(&str, Style)]| parts.iter().map(|(t, _)| t.chars().count() as u16).sum::<u16>();
+            while parts.len() > 2 && width(&parts) + lw > w {
+                parts.remove(0);
+            }
+            let rw = width(&parts).min(w);
+            row(buf, w - rw, &parts);
         }
     }
     cursor
@@ -631,9 +677,17 @@ mod tests {
         let line = |y: u16| (0..12).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
         assert_eq!(line(0), "left │right ");
         assert_eq!(line(1), "     │      ");
-        assert_eq!(line(3), "[0] 0:z ssh ");
+        assert_eq!(line(3), " 0 ▸0 ● ssh ");
         assert_eq!(buf[(6, 0)].fg, Color::Indexed(1));
-        assert_eq!(buf[(5, 0)].fg, Color::Green);
+        assert_eq!(buf[(5, 0)].fg, ACCENT);
+        // The session chip, the active tab, the state dot.
+        assert_eq!((buf[(1, 3)].bg, buf[(3, 3)].fg, buf[(6, 3)].fg), (ACCENT, ACCENT, ACCENT));
+        // With room: tabs on the left, the host and its state on the right.
+        let area = Rect::new(0, 0, 40, 4);
+        let mut buf = Buffer::empty(area);
+        draw(&ui, area, &mut buf);
+        let bar = (0..40).map(|x| buf[(x, 3)].symbol().to_string()).collect::<String>();
+        assert_eq!(bar, format!(" 0 ▸0 zsh {:>30}", " db ● ssh "));
         assert_eq!(cursor, Some(Position::new(11, 0)));
         // Smaller than the view: must not panic.
         let area = Rect::new(0, 0, 3, 2);
