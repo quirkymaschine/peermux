@@ -220,26 +220,6 @@ impl Outer {
     }
 }
 
-struct Restore {
-    outer: Outer,
-    kitty_ok: bool,
-}
-
-impl Drop for Restore {
-    fn drop(&mut self) {
-        let mut out = Vec::new();
-        self.outer.switch(OUTER_OFF, &mut out);
-        if self.kitty_ok {
-            // Give back the keyboard mode that was there before us.
-            out.extend_from_slice(b"\x1b[<u");
-        }
-        out.extend_from_slice(b"\x1b[?25h\x1b[?1049l");
-        let _ = std::io::stdout().write_all(&out);
-        let _ = std::io::stdout().flush();
-        let _ = crossterm::terminal::disable_raw_mode();
-    }
-}
-
 fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::new();
@@ -299,20 +279,83 @@ fn server_rows(hints: bool, rows: u16) -> u16 {
     if hints && rows >= 4 { rows - 1 } else { rows }
 }
 
+/// What reaches the client from its own side: the terminal, or a browser.
+pub enum In {
+    /// Keys, mouse and paste, as a terminal sends them.
+    Bytes(Vec<u8>),
+    /// The screen has this size now.
+    Resize { rows: u16, cols: u16 },
+    /// A command, as typed at the command prompt.
+    #[allow(dead_code)] // for the web client
+    Command(String),
+}
+
+/// What the client has for its own side.
+pub enum Out {
+    /// For the screen.
+    Bytes(Vec<u8>),
+    /// For the clipboard.
+    Copy(String),
+}
+
+pub struct Opts {
+    /// The screen speaks the kitty keyboard protocol.
+    pub kitty: bool,
+    /// Start on the welcome screen.
+    pub welcome: bool,
+    /// Draw the hints bar.
+    pub hints: bool,
+    pub rows: u16,
+    pub cols: u16,
+    pub session: SessionReq,
+}
+
+/// Where ratatui draws: memory, handed on after each frame.
+#[derive(Clone, Default)]
+struct Frame(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl Write for Frame {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Undo what the client asked of the terminal, whatever state it is in.
+struct Restore {
+    kitty_ok: bool,
+}
+
+impl Drop for Restore {
+    fn drop(&mut self) {
+        let mut out = b"\x1b[?1l\x1b>\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l".to_vec();
+        if self.kitty_ok {
+            // Give back the keyboard mode that was there before us.
+            out.extend_from_slice(b"\x1b[=0;1u\x1b[<u");
+        }
+        out.extend_from_slice(b"\x1b[?25h\x1b[?1049l");
+        let _ = std::io::stdout().write_all(&out);
+        let _ = std::io::stdout().flush();
+        let _ = crossterm::terminal::disable_raw_mode();
+    }
+}
+
+/// The client in a terminal: its keys in, its screen out.
 async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: bool) -> Result<()> {
     let cfg = Config::load()?;
     let stream = connect(&socket_path(name)?, Some(name)).await?;
-    let (mut rd, mut wr) = stream.into_split();
 
     crossterm::terminal::enable_raw_mode().context(msg!("client.raw_mode"))?;
-    let mut restore = Restore { outer: OUTER_OFF, kitty_ok: info.kitty };
+    let restore = Restore { kitty_ok: info.kitty };
     std::io::stdout().write_all(if info.kitty { b"\x1b[?1049h\x1b[>u" } else { b"\x1b[?1049h" })?;
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     let (cols, rows) = crossterm::terminal::size()?;
-    let own_cols = cols;
-    write_frame(&mut wr, &C2S::Hello { proto: PROTO_VERSION, rows: server_rows(cfg.hints, rows), cols, kitty: info.kitty, session }).await?;
 
-    let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (in_tx, in_rx) = mpsc::unbounded_channel::<In>();
+    let keys = in_tx.clone();
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
         let mut stdin = std::io::stdin().lock();
@@ -320,13 +363,65 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
             match stdin.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
-                    if in_tx.send(buf[..n].to_vec()).is_err() {
+                    if keys.send(In::Bytes(buf[..n].to_vec())).is_err() {
                         break;
                     }
                 }
             }
         }
     });
+    let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
+    // Holds the channel weakly: when the keys end, the client ends.
+    let sizes = in_tx.downgrade();
+    drop(in_tx);
+    tokio::spawn(async move {
+        while winch.recv().await.is_some() {
+            let (Some(tx), Ok((cols, rows))) = (sizes.upgrade(), crossterm::terminal::size()) else { break };
+            if tx.send(In::Resize { rows, cols }).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut sink = |out: Out| -> Result<()> {
+        match out {
+            Out::Bytes(bytes) => {
+                let mut stdout = std::io::stdout();
+                stdout.write_all(&bytes)?;
+                stdout.flush()?;
+            }
+            Out::Copy(text) => copy_out(&cfg, text)?,
+        }
+        Ok(())
+    };
+    let opts = Opts { kitty: info.kitty, welcome: welcome && cfg.welcome, hints: cfg.hints, rows, cols, session };
+    let bye = drive(&cfg, stream, in_rx, &mut sink, opts).await;
+    drop(restore);
+    println!("{}", bye?);
+    Ok(())
+}
+
+/// The client itself, wherever its screen is: keys and sizes come in on a
+/// channel, what to show goes out through `sink`. Returns its last words.
+pub async fn drive(
+    cfg: &Config,
+    stream: UnixStream,
+    mut inputs: mpsc::UnboundedReceiver<In>,
+    sink: &mut (dyn FnMut(Out) -> Result<()> + Send),
+    opts: Opts,
+) -> Result<String> {
+    let (mut rd, mut wr) = stream.into_split();
+    let frame = Frame::default();
+    // A fixed viewport: the size is what we are told, never asked of a tty.
+    let area = |rows: u16, cols: u16| Rect::new(0, 0, cols, rows);
+    let mut terminal = ratatui::Terminal::with_options(
+        ratatui::backend::CrosstermBackend::new(frame.clone()),
+        ratatui::TerminalOptions { viewport: ratatui::Viewport::Fixed(area(opts.rows, opts.cols)) },
+    )?;
+    let hello =
+        C2S::Hello { proto: PROTO_VERSION, rows: server_rows(opts.hints, opts.rows), cols: opts.cols, kitty: opts.kitty, session: opts.session };
+    write_frame(&mut wr, &hello).await?;
+
     let (srv_tx, mut srv_rx) = mpsc::unbounded_channel::<S2C>();
     tokio::spawn(async move {
         while let Ok(Some(m)) = read_frame::<_, S2C>(&mut rd).await {
@@ -335,15 +430,16 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
             }
         }
     });
-    let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
 
-    let mut ui = Ui::new(&cfg);
-    ui.screen_cols = Some(own_cols);
-    if welcome && cfg.welcome {
+    let mut ui = Ui::new(cfg);
+    ui.hints_on = opts.hints;
+    ui.screen_cols = Some(opts.cols);
+    if opts.welcome {
         ui.hosts = crate::config::ssh_hosts();
         ui.aliases = crate::alias::listed();
         ui.welcome();
     }
+    let mut outer = OUTER_OFF;
     let mut scanner = Scanner::default();
     let mut effects = Vec::new();
     let mut repeat_seq = ui.repeat_seq;
@@ -353,13 +449,21 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
         // A lone ESC is the Escape key only if nothing follows it shortly.
         let flush = async { if scanner.pending() { tokio::time::sleep(Duration::from_millis(40)).await } else { std::future::pending().await } };
         tokio::select! {
-            bytes = in_rx.recv() => {
-                let Some(bytes) = bytes else { bye = msg!("client.bye.input_closed"); break };
-                scanner.feed(&bytes);
-                while let Some(u) = scanner.next(false) {
-                    ui.on_unit(&u, &mut effects);
+            input = inputs.recv() => match input {
+                None => { bye = msg!("client.bye.input_closed"); break }
+                Some(In::Bytes(bytes)) => {
+                    scanner.feed(&bytes);
+                    while let Some(u) = scanner.next(false) {
+                        ui.on_unit(&u, &mut effects);
+                    }
                 }
-            }
+                Some(In::Resize { rows, cols }) => {
+                    terminal.resize(area(rows, cols))?;
+                    ui.screen_cols = Some(cols);
+                    effects.push(Effect::Send(C2S::Resize { rows: server_rows(opts.hints, rows), cols }));
+                }
+                Some(In::Command(cmd)) => ui.run(&cmd, &mut effects),
+            },
             _ = flush => {
                 while let Some(u) = scanner.next(true) {
                     ui.on_unit(&u, &mut effects);
@@ -376,11 +480,6 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
                     }
                 }
             }
-            _ = winch.recv() => {
-                let (cols, rows) = crossterm::terminal::size()?;
-                ui.screen_cols = Some(cols);
-                effects.push(Effect::Send(C2S::Resize { rows: server_rows(cfg.hints, rows), cols }));
-            }
             _ = tokio::time::sleep_until(repeat_until), if ui.mode == Mode::Repeat => ui.end_repeat(),
         }
         if ui.repeat_seq != repeat_seq {
@@ -390,7 +489,7 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
         for e in effects.drain(..) {
             match e {
                 Effect::Send(m) => write_frame(&mut wr, &m).await?,
-                Effect::Copy(text) => copy_out(&cfg, text)?,
+                Effect::Copy(text) => sink(Out::Copy(text))?,
                 Effect::Detach => {
                     bye = msg!("client.bye.detached");
                     break 'main;
@@ -407,19 +506,17 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
                 f.set_cursor_position(pos);
             }
         })?;
-        let want = Outer::wanted(&ui, info.kitty);
-        if want != restore.outer {
-            let mut out = Vec::new();
-            restore.outer.switch(want, &mut out);
-            restore.outer = want;
-            std::io::stdout().write_all(&out)?;
-            std::io::stdout().flush()?;
+        let mut out = std::mem::take(&mut *frame.0.lock().unwrap());
+        let want = Outer::wanted(&ui, opts.kitty);
+        if want != outer {
+            outer.switch(want, &mut out);
+            outer = want;
+        }
+        if !out.is_empty() {
+            sink(Out::Bytes(out))?;
         }
     }
-    drop(terminal);
-    drop(restore);
-    println!("{bye}");
-    Ok(())
+    Ok(bye)
 }
 
 fn color(c: vt100::Color) -> Color {
