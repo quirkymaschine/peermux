@@ -50,7 +50,10 @@ pub enum Mode {
         action: Confirming,
     },
     Copy(CopyState),
-    Keys,
+    /// The list of keys, `scroll` rows down.
+    Keys {
+        scroll: usize,
+    },
     Tree {
         items: Vec<TreeItem>,
         sel: usize,
@@ -239,7 +242,7 @@ impl Ui {
                     ("q", msg!("hint.quit")),
                 ]),
             },
-            Mode::Keys => Hints { lead: None, items: vec![(msg!("hint.any_key"), msg!("hint.close"))] },
+            Mode::Keys { .. } => Hints { lead: None, items: fixed(&[("↑↓ PgUp PgDn", msg!("hint.scroll")), ("q", msg!("hint.close"))]) },
             Mode::Tree { .. } => {
                 Hints { lead: None, items: fixed(&[("↑↓", msg!("hint.move")), ("Enter", msg!("hint.switch")), ("q", msg!("hint.close"))]) }
             }
@@ -253,6 +256,35 @@ impl Ui {
                 ]),
             },
         }
+    }
+
+    /// The bindings as the key list shows them: the key, and what it does
+    /// with the asking left out (`…` is what a prompt will ask for, `?` a
+    /// confirmation).
+    pub fn key_list(&self) -> Vec<(String, String)> {
+        let show = |cmd: &String| match command::parse_str(cmd) {
+            Ok(Command::CommandPrompt { template: Some(t), .. }) => t.replace("'%%'", "…").replace("%%", "…"),
+            Ok(Command::ConfirmBefore { command, .. }) => format!("{} ?", command.join(" ")),
+            _ => cmd.clone(),
+        };
+        self.bindings.iter().map(|(k, v)| (pretty(k), show(v))).collect()
+    }
+
+    /// How the key list is laid out on a screen `w` wide: (columns, column
+    /// width, rows, width of the keys). Every entry fits whole; what does
+    /// not fit in height is reached by scrolling.
+    pub fn key_layout(&self, w: u16) -> (usize, usize, usize, usize) {
+        let list = self.key_list();
+        let keys = list.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(1);
+        let widest = list.iter().map(|(_, v)| v.chars().count()).max().unwrap_or(1);
+        let colw = (keys + widest + 6).min((w as usize).max(1));
+        let cols = ((w as usize) / colw).max(1);
+        (cols, colw, list.len().div_ceil(cols), keys)
+    }
+
+    /// Rows of the key list a screen shows: all but the bar and a heading.
+    pub fn key_page(&self) -> usize {
+        (self.view.rows.saturating_sub(2) as usize).max(1)
     }
 
     /// Start on the welcome screen.
@@ -393,7 +425,25 @@ impl Ui {
                 }
             }
             Mode::Copy(state) => self.copy_key(state, key_name(unit).as_deref(), out),
-            Mode::Keys => {}
+            Mode::Keys { mut scroll } => {
+                let page = self.key_page();
+                let max = self.key_layout(self.view.cols).2.saturating_sub(page);
+                match key_name(unit).as_deref() {
+                    Some("q") | Some("Escape") | Some("Enter") | Some("C-c") => {}
+                    key => {
+                        match key {
+                            Some("Up") | Some("k") => scroll = scroll.saturating_sub(1),
+                            Some("Down") | Some("j") => scroll += 1,
+                            Some("PPage") | Some("C-b") => scroll = scroll.saturating_sub(page),
+                            Some("NPage") | Some("C-f") | Some("Space") => scroll += page,
+                            Some("g") | Some("Home") => scroll = 0,
+                            Some("G") | Some("End") => scroll = max,
+                            _ => {}
+                        }
+                        self.mode = Mode::Keys { scroll: scroll.min(max) };
+                    }
+                }
+            }
             Mode::Welcome { mut input, mut sel } => {
                 let items = self.welcome_items(&input);
                 sel = sel.min(items.len().saturating_sub(1));
@@ -501,7 +551,7 @@ impl Ui {
                 let text = prompt.unwrap_or_else(|| msg!("ui.confirm", command = command.join(" ")));
                 self.mode = Mode::Confirm { text, action: Confirming::Local(command) };
             }
-            Command::ListKeys => self.mode = Mode::Keys,
+            Command::ListKeys => self.mode = Mode::Keys { scroll: 0 },
             Command::ChooseTree => {
                 let mut items = Vec::new();
                 let mut sel = 0;
@@ -1083,6 +1133,41 @@ mod tests {
         // is not offered.
         let ui = ui_with("[keys]\n\"c\" = \"\"\n\"t\" = \"new-window\"\n\"S\" = \"\"\n\"%\" = \"\"");
         assert!(keys(&ui).starts_with("t new tab | F ssh from here | \" split | "), "{}", keys(&ui));
+    }
+
+    #[test]
+    fn key_list_fits_and_scrolls() {
+        let mut ui = ui();
+        let list = ui.key_list();
+        let find = |k: &str| list.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str()).unwrap();
+        assert_eq!(find("c"), "new-window");
+        assert_eq!(find("S"), "new-window …");
+        assert_eq!(find("$"), "rename-session …");
+        assert_eq!(find("x"), "kill-pane ?");
+        assert_eq!(find("←"), "select-pane -L");
+        // 90 columns: two whole columns.
+        let (cols, colw, rows, _) = ui.key_layout(90);
+        assert!(cols == 2 && cols * colw <= 90 && rows == list.len().div_ceil(2), "{cols} {colw} {rows}");
+        assert!(list.iter().all(|(k, v)| k.chars().count() + 2 + v.chars().count() < colw));
+        // This screen is 81 wide and shows 9 rows: one column, scrolled.
+        let (cols, _, rows, _) = ui.key_layout(81);
+        assert!(cols == 1 && rows == list.len() && rows > ui.key_page());
+        // Too narrow for one: still one column.
+        assert_eq!(ui.key_layout(10).0, 1);
+        feed(&mut ui, &[b"\x02?"]);
+        assert_eq!(ui.mode, Mode::Keys { scroll: 0 });
+        feed(&mut ui, &[b"jj\x1b[A"]);
+        assert_eq!(ui.mode, Mode::Keys { scroll: 1 });
+        feed(&mut ui, &[b"G"]);
+        assert_eq!(ui.mode, Mode::Keys { scroll: rows - ui.key_page() });
+        feed(&mut ui, &[b"jjjj \x1b[6~"]);
+        assert_eq!(ui.mode, Mode::Keys { scroll: rows - ui.key_page() });
+        feed(&mut ui, &[b"g"]);
+        assert_eq!(ui.mode, Mode::Keys { scroll: 0 });
+        // Other keys neither close it nor reach the pane; q closes.
+        assert_eq!(feed(&mut ui, &[b"xc"]), []);
+        assert_eq!(ui.mode, Mode::Keys { scroll: 0 });
+        assert_eq!(feed(&mut ui, &[b"qz"]), [input(b"z")]);
     }
 
     #[test]

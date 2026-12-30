@@ -570,18 +570,27 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
     }
 
-    if ui.mode == Mode::Keys {
-        let style = Style::default();
+    if let Mode::Keys { scroll } = &ui.mode {
         for y in 0..body {
-            put(buf, 0, y, &" ".repeat(w as usize), style);
+            put(buf, 0, y, &" ".repeat(w as usize), Style::default());
         }
-        let width = 44u16;
-        for (i, (k, v)) in ui.bindings.iter().enumerate() {
-            let (col, row) = ((i / body.max(1) as usize) as u16, (i % body.max(1) as usize) as u16);
-            if col * width < w {
-                let line: String = format!("{k:>8}  {v}").chars().take(width as usize - 1).collect();
-                put(buf, col * width, row, &line, style);
+        let list = ui.key_list();
+        let (_, colw, rows, keys) = ui.key_layout(w);
+        let page = body.saturating_sub(1) as usize;
+        let scroll = (*scroll).min(rows.saturating_sub(page));
+        put(buf, 0, 0, &format!(" {} ", msg!("keys.title", prefix = &ui.prefix_name)), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+        if rows > page {
+            let range = format!(" {} ", msg!("keys.range", first = scroll + 1, last = (scroll + page).min(rows), total = rows));
+            put(buf, w.saturating_sub(range.width() as u16), 0, &range, Style::default().fg(Color::Indexed(245)));
+        }
+        for (i, (k, v)) in list.iter().enumerate() {
+            let (col, row) = (i / rows.max(1), i % rows.max(1));
+            if row < scroll || row >= scroll + page {
+                continue;
             }
+            let (x, y) = ((col * colw) as u16, (row - scroll) as u16 + 1);
+            put(buf, x + 1, y, &format!("{k:>keys$}"), Style::default().add_modifier(Modifier::BOLD));
+            put(buf, x + keys as u16 + 3, y, v, Style::default());
         }
     }
 

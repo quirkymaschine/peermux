@@ -114,6 +114,12 @@ struct Client {
     session: u64,
 }
 
+/// Is a pane on `pane_route`, at `stage`, one that the agent reached over
+/// `link_route` may speak for?
+fn agent_owns(link_route: &Route, pane_route: &Route, stage: &Stage) -> bool {
+    *stage == Stage::Agent && pane_route == link_route
+}
+
 struct Link {
     tx: Option<mpsc::UnboundedSender<ToAgent>>,
     epoch: u64,
@@ -341,7 +347,7 @@ impl Server {
             }
             Event::AgentMsg { route, epoch, evt } => {
                 if self.links.get(&route).is_some_and(|l| l.epoch == epoch) {
-                    self.agent_evt(evt);
+                    self.agent_evt(&route, evt);
                 }
             }
             Event::AgentDown { route, epoch } => self.agent_down(route, epoch),
@@ -677,7 +683,8 @@ impl Server {
             }
             let mut windows: Vec<Window> = Vec::new();
             for w in ss.windows {
-                let routes: HashMap<PaneId, Route> = w.panes.into_iter().map(|(id, hops)| (id, Route(hops))).collect();
+                // The file is ours, but a route is never taken unchecked.
+                let routes: HashMap<PaneId, Route> = w.panes.into_iter().filter_map(|(id, hops)| Some((id, Route::from_hops(hops)?))).collect();
                 let panes = w.root.panes();
                 let bad = |id: &PaneId| !routes.contains_key(id) || routes[id].is_local() || self.panes.contains_key(id);
                 if panes.is_empty() || panes.iter().any(bad) || windows.iter().any(|x| x.index == w.index) {
@@ -1123,7 +1130,18 @@ impl Server {
         tokio::spawn(agent_bridge(self.ssh.agent(route, "--stdio"), self.owner.clone(), self.kitty, route.clone(), link.epoch, rx, self.tx.clone()));
     }
 
-    fn agent_evt(&mut self, evt: PaneEvt) {
+    fn agent_evt(&mut self, route: &Route, evt: PaneEvt) {
+        // An agent speaks only for the panes it holds. Whatever it says
+        // about a pane of another host, or a local one, is dropped: a host
+        // that has been taken over must not reach beyond itself.
+        let (PaneEvt::Output { id, .. }
+        | PaneEvt::Snapshot { id, .. }
+        | PaneEvt::Exit { id, .. }
+        | PaneEvt::Gone { id }
+        | PaneEvt::Request { id, .. }) = &evt;
+        if !self.panes.get(id).is_some_and(|p| agent_owns(route, &p.route, &p.stage)) {
+            return;
+        }
         match evt {
             PaneEvt::Output { id, data } => {
                 let Some(p) = self.panes.get_mut(&id).filter(|p| p.stage == Stage::Agent) else {
@@ -1474,6 +1492,27 @@ impl Server {
             .collect();
         for mut c in closing {
             let _ = c.wait();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_agent_speaks_only_for_its_own_panes() {
+        let (a, b, ab) = (Route::parse("a").unwrap(), Route::parse("b").unwrap(), Route::parse("a>b").unwrap());
+        assert!(agent_owns(&a, &a, &Stage::Agent));
+        // Not for another host's panes, a host behind it, or local ones.
+        assert!(!agent_owns(&a, &b, &Stage::Agent));
+        assert!(!agent_owns(&a, &ab, &Stage::Agent));
+        assert!(!agent_owns(&ab, &a, &Stage::Agent));
+        assert!(!agent_owns(&a, &Route::local(), &Stage::Local));
+        // Nor for a pane on its host that it does not hold: a plain ssh
+        // pane, one still connecting, one waiting to reconnect.
+        for stage in [Stage::Ssh, Stage::Connecting, Stage::Starting, Stage::Probing, Stage::Reconnecting, Stage::Dead, Stage::Local] {
+            assert!(!agent_owns(&a, &a, &stage), "{stage:?}");
         }
     }
 }

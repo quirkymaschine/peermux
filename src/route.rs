@@ -25,6 +25,11 @@ impl Route {
         self.0.is_empty()
     }
 
+    /// Hops that were stored, checked as `parse` checks them.
+    pub fn from_hops(hops: Vec<String>) -> Option<Self> {
+        (hops.len() <= 16 && hops.iter().all(|h| valid_hop(h))).then_some(Route(hops))
+    }
+
     /// `local`, `host`, `user@host:port`, or `bastion>mid>host`.
     pub fn parse(s: &str) -> Result<Self> {
         let s = s.trim();

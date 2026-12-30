@@ -21,7 +21,7 @@ pub struct Ssh {
 }
 
 fn shell_quote(s: &str) -> String {
-    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-./:=@,+[]%".contains(c)) {
+    if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-./:=@,+".contains(c)) {
         s.to_string()
     } else {
         format!("'{}'", s.replace('\'', r"'\''"))
@@ -42,11 +42,12 @@ impl Ssh {
         let mut a = vec!["-o".to_string(), format!("ControlPath={}", r.control_path(&self.runtime).replace('%', "%%"))];
         if r.0.len() > 1 {
             let parent = r.parent();
-            let mut proxy: Vec<String> = vec![shell_quote(&self.command)];
+            // ssh expands % in the whole command, then a shell reads it.
+            let mut proxy: Vec<String> = vec![shell_quote(&self.command.replace('%', "%%"))];
             // One more level of % expansion applies to what is embedded.
             proxy.extend(self.options(&parent).iter().map(|o| shell_quote(&o.replace('%', "%%"))));
-            proxy.extend(["-o", "ControlMaster=no", "-W", "[%h]:%p", "--"].map(String::from));
-            proxy.push(shell_quote(&parent.destination()));
+            proxy.extend(["-o", "ControlMaster=no", "-W", "'[%h]:%p'", "--"].map(String::from));
+            proxy.push(shell_quote(&parent.destination().replace('%', "%%")));
             a.push("-o".into());
             a.push(format!("ProxyCommand={}", proxy.join(" ")));
         }
@@ -143,13 +144,17 @@ mod tests {
         let rt = Path::new("/tmp/pm");
         let (a, ab, abc) = (Route::parse("a").unwrap(), Route::parse("a>b").unwrap(), Route::parse("a>b>c").unwrap());
         let cp = |r: &Route| format!("ControlPath={}", r.control_path(rt));
-        let proxy_b = format!("ProxyCommand=ssh -o {} -o ControlMaster=no -W [%h]:%p -- a", cp(&a));
+        let proxy_b = format!("ProxyCommand=ssh -o {} -o ControlMaster=no -W '[%h]:%p' -- a", cp(&a));
         assert_eq!(s.shell(&ab), ["ssh", "-o", &cp(&ab), "-o", &proxy_b, "-o", "ControlMaster=no", "-tt", "--", "b"]);
         // Two levels: the inner proxy is quoted, and its % doubled so that
         // only the innermost ssh expands them.
-        let inner = format!("ProxyCommand=ssh -o {} -o ControlMaster=no -W [%%h]:%%p -- a", cp(&a));
-        let proxy_c = format!("ProxyCommand=ssh -o {} -o '{}' -o ControlMaster=no -W [%h]:%p -- b", cp(&ab), inner);
+        let inner = format!("ProxyCommand=ssh -o {} -o ControlMaster=no -W '[%%h]:%%p' -- a", cp(&a)).replace('\'', r"'\''");
+        let proxy_c = format!("ProxyCommand=ssh -o {} -o '{}' -o ControlMaster=no -W '[%h]:%p' -- b", cp(&ab), inner);
         assert_eq!(s.shell(&abc)[4], proxy_c);
+        // Nothing a shell reads as a pattern, and no % for ssh to expand,
+        // comes from a host's name.
+        let odd = Route::parse("u@[fe80::1%en0]>b").unwrap();
+        assert!(s.shell(&odd)[4].ends_with("-W '[%h]:%p' -- 'ssh://u@[fe80::1%%en0]'"), "{}", s.shell(&odd)[4]);
     }
 
     #[test]
@@ -157,6 +162,8 @@ mod tests {
         assert_eq!(shell_quote("a b"), "'a b'");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
         assert_eq!(shell_quote("/usr/bin/ssh"), "/usr/bin/ssh");
+        assert_eq!(shell_quote("[a]"), "'[a]'");
+        assert_eq!(shell_quote("50%"), "'50%'");
         assert_eq!(shell_quote(""), "''");
     }
 }

@@ -21,6 +21,11 @@ fn local_platform() -> (String, String) {
     (os.to_string(), arch.to_string())
 }
 
+/// What `uname` may say and still be used in a file name.
+fn platform_word(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 32 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 fn norm_arch(a: &str) -> &str {
     match a {
         "aarch64" => "arm64",
@@ -82,6 +87,9 @@ pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
     let uname = String::from_utf8_lossy(&out.stdout);
     let mut parts = uname.split_whitespace();
     let (ros, rarch) = (parts.next().unwrap_or(""), norm_arch(parts.next().unwrap_or("")));
+    if !platform_word(ros) || !platform_word(rarch) {
+        fail!("install.bad_platform", host = route.label(), answer = format!("{:?}", uname.trim()));
+    }
     let (los, larch) = local_platform();
 
     let binary = match binary {
@@ -126,5 +134,9 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(norm_arch("aarch64"), "arm64");
         assert_eq!(norm_arch("amd64"), "x86_64");
+        assert!(platform_word("Linux") && platform_word("x86_64"));
+        for bad in ["", "x/../../y", "..", "a b", "Linux-gnu", "é"] {
+            assert!(!platform_word(bad), "{bad}");
+        }
     }
 }

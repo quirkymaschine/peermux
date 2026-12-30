@@ -312,7 +312,7 @@ fn ssh_tab_and_tab_from_there() {
     // db is reached through alpha's shared connection, which was not
     // authenticated a second time.
     let log = env.ssh_log();
-    assert!(log.lines().any(|l| l.contains("ProxyCommand=") && l.contains("-W [%h]:%p -- alpha") && l.ends_with("-tt -- db")), "{log}");
+    assert!(log.lines().any(|l| l.contains("ProxyCommand=") && l.contains("-W '[%h]:%p' -- alpha") && l.ends_with("-tt -- db")), "{log}");
     assert_eq!(log.lines().filter(|l| l.ends_with("-fN -- alpha")).count(), 1, "{log}");
 
     // Wrong password: the pane stays, and Enter tries again.
@@ -568,6 +568,50 @@ fn messages_in_another_language() {
         .env("PEERMUX_STATE_DIR", env.dir.join("state"));
     let out = String::from_utf8_lossy(&ls.output().unwrap().stdout).into_owned();
     assert_eq!(out.trim(), "0 : 2 fenêtres");
+}
+
+#[test]
+fn list_keys() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.send("echo before-$((1+1))\r");
+    c.wait_for("before-2");
+    c.send(&format!("{PREFIX}?"));
+    c.wait("the key list", |t| t.contains("after C-b:") && t.contains("break-pane") && t.contains("rows 1–22 of"));
+    assert!(!c.text().contains("before-2"), "{}", c.text());
+    // Every binding can be read in full: what is not on the first screen
+    // is on the last.
+    let top = c.text();
+    c.send("G");
+    c.wait("the end of the list", |t| t.contains("swap-pane -D") && !t.contains("rows 1–22"));
+    let seen = format!("{top}\n{}", c.text());
+    for cmd in [
+        "new-window",
+        "new-window -r …",
+        "split-window -h",
+        "detach-client",
+        "list-keys",
+        "kill-pane ?",
+        "copy-mode -u",
+        "choose-tree",
+        "next-layout",
+        "select-layout main-horizontal",
+        "select-window -t 9",
+        "resize-pane -R 5",
+        "rename-session …",
+        "send-prefix",
+    ] {
+        assert!(seen.lines().any(|l| l.contains(&format!("  {cmd} ")) || l.trim_end().ends_with(&format!("  {cmd}"))), "missing {cmd}:\n{seen}");
+    }
+    // Other keys do nothing; q closes it and nothing reached the shell.
+    c.send("xg");
+    c.wait("the top again", |t| t.contains("rows 1–22 of"));
+    c.send("q");
+    c.wait("the pane again", |t| t.contains("before-2") && !t.contains("after C-b:"));
+    c.send("echo after-$((1+1))\r");
+    c.wait_for("after-2");
+    assert!(!c.text().contains("xecho") && !c.text().contains("gecho"), "{}", c.text());
 }
 
 #[test]
@@ -853,6 +897,16 @@ fn install_copies_the_binary_and_checks_it_runs() {
     let (ok, text) = run(&mut base());
     assert!(ok && text.contains("installed ~/.local/bin/peermux on linux (peermux-agent ") && text.contains("Linux riscv64"), "{text}");
     assert_eq!(std::fs::read(env.dir.join("home/.local/bin/peermux")).unwrap().len(), marked.len());
+
+    // A host that describes itself with something other than a plain word
+    // gets nothing: its answer is never used as part of a path.
+    std::fs::create_dir_all(dist.join("peermux-x")).unwrap();
+    std::fs::write(env.dir.join("secret"), "private").unwrap();
+    std::fs::write(env.dir.join("ssh/uname.linux"), "x/../../secret riscv64\n").unwrap();
+    let before = std::fs::read(env.dir.join("home/.local/bin/peermux")).unwrap();
+    let (ok, text) = run(&mut base());
+    assert!(!ok && text.contains("described itself in a way peermux cannot use"), "{text}");
+    assert_eq!(std::fs::read(env.dir.join("home/.local/bin/peermux")).unwrap(), before);
 
     // Not a remote target, or a bad one: refused before anything is run.
     for bad in ["local", "a b"] {

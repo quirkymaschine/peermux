@@ -37,7 +37,7 @@ The defaults are tmux's. Prefix `C-b`, then:
 | `(` `)` | previous, next session |
 | `:` | command prompt (tmux command names) |
 | `d` | detach |
-| `?` | list keys |
+| `?` | list keys (scroll with the arrows, `PgUp`/`PgDn`, `g`/`G`; `q` closes) |
 | `C-b` | send a literal `C-b` |
 | **`S`** | open an SSH target in a new window |
 | **`F`** | open an SSH target *from here*: reached through the focused pane's host |
