@@ -1,0 +1,23 @@
+# Peermux reads only this file: ~/.config/peermux/config.toml
+# (or $XDG_CONFIG_HOME/peermux/config.toml, or the path in $PEERMUX_CONFIG).
+# Every setting is optional; these are the defaults.
+
+prefix = "C-b"               # tmux notation: C-a, M-a, `
+scrollback = 2000            # lines of history per pane
+split_inherits_route = true  # a split opens on the focused pane's host
+
+[ssh]
+command = "ssh"              # the ssh binary; your ~/.ssh/config applies as usual
+control_persist = "10m"      # how long an idle shared connection is kept
+agent = true                 # use the remote agent on hosts that have peermux
+
+[osc]
+# Panes on these routes (as shown in the status line, e.g. "bastion›db",
+# or "*") may open tabs with `peermux open` without the y/n question.
+allow = []
+
+[keys]
+# Added to the default table (see `prefix ?`). Commands are tmux's.
+# An empty command removes a default binding.
+# "|" = "split-window -h"
+# "c" = ""
