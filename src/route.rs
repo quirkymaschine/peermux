@@ -14,6 +14,37 @@ fn valid_hop(h: &str) -> bool {
         && !h.starts_with('-')
         && h.chars().all(|c| c.is_ascii_alphanumeric() || "._-@:[]%".contains(c))
         && h.chars().any(|c| c.is_ascii_alphanumeric())
+        && split_hop(h).is_some()
+}
+
+/// A hop as ssh takes it: `user@host` or `host`, and the port if one was
+/// given. `host:port`, `[address]` and `[address]:port` are understood; an
+/// address with more than one colon and no brackets is an IPv6 address with
+/// no port.
+fn split_hop(h: &str) -> Option<(String, Option<u16>)> {
+    let (user, rest) = match h.rsplit_once('@') {
+        Some((u, r)) => (Some(u), r),
+        None => (None, h),
+    };
+    let port = |p: &str| p.parse::<u16>().ok().filter(|p| *p != 0);
+    let (host, port) = if let Some(inner) = rest.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        match after.strip_prefix(':') {
+            Some(p) => (host, Some(port(p)?)),
+            None if after.is_empty() => (host, None),
+            None => return None,
+        }
+    } else {
+        match rest.split_once(':') {
+            Some((host, p)) if !p.contains(':') => (host, Some(port(p)?)),
+            _ => (rest, None),
+        }
+    };
+    let plain = |s: &str| !s.is_empty() && !s.starts_with('-') && !s.contains(['[', ']', '@']);
+    if !plain(host) || user.is_some_and(|u| !plain(u) || u.contains(':')) {
+        return None;
+    }
+    Some((user.map_or(host.to_string(), |u| format!("{u}@{host}")), port))
 }
 
 impl Route {
@@ -78,11 +109,12 @@ impl Route {
         runtime.join(format!("cm-{}", self.id())).to_string_lossy().into_owned()
     }
 
-    /// The last hop as an ssh destination.
-    pub fn destination(&self) -> String {
+    /// The last hop as an ssh destination, and its port if it names one.
+    /// The port goes in `-p`: ssh takes neither `host:port` nor, for an
+    /// IPv6 address, the `ssh://` form.
+    pub fn destination(&self) -> (String, Option<u16>) {
         let hop = self.0.last().expect("destination of the local route");
-        // `ssh host:port` is not valid; the URI form is.
-        if hop.contains(':') { format!("ssh://{hop}") } else { hop.to_string() }
+        split_hop(hop).expect("hops are checked when a route is made")
     }
 
     /// The route to the host this one is reached through.
@@ -129,8 +161,18 @@ mod tests {
     fn paths_and_parents() {
         let rt = Path::new("/tmp/pm");
         let r = Route::parse("a>b:2200>me@c").unwrap();
-        assert_eq!(r.destination(), "me@c");
-        assert_eq!(r.parent().destination(), "ssh://b:2200");
+        assert_eq!(r.destination(), ("me@c".to_string(), None));
+        assert_eq!(r.parent().destination(), ("b".to_string(), Some(2200)));
+        let dest = |s: &str| Route::parse(s).unwrap().destination();
+        assert_eq!(dest("me@mid:2222"), ("me@mid".to_string(), Some(2222)));
+        // IPv6: bare, with a zone, in brackets, with a port.
+        assert_eq!(dest("::1"), ("::1".to_string(), None));
+        assert_eq!(dest("u@fe80::1%en0"), ("u@fe80::1%en0".to_string(), None));
+        assert_eq!(dest("[fe80::1%en0]"), ("fe80::1%en0".to_string(), None));
+        assert_eq!(dest("u@[2001:db8::7]:2200"), ("u@2001:db8::7".to_string(), Some(2200)));
+        for bad in ["h:0", "h:70000", "h:x", "h:", "[::1", "[::1]x", "[::1]:", "[]", "[-x]", "a@b@c", "u@", "@h", "[a]@h", "u:p@h"] {
+            assert!(Route::parse(bad).is_err(), "{bad}");
+        }
         assert_eq!(r.prefixes().iter().map(Route::label).collect::<Vec<_>>(), ["a", "a›b:2200", "a›b:2200›me@c"]);
         assert_ne!(Route::parse("a>b").unwrap().control_path(rt), Route::parse("b").unwrap().control_path(rt));
         assert!(r.control_path(rt).len() < 90);

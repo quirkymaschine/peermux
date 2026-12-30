@@ -109,7 +109,7 @@ separate server.
 
 ## Targets
 
-`host`, `user@host`, `user@host:port`, or a chain `bastion>mid>host`. Peermux
+`host`, `user@host`, `user@host:port`, an IPv6 address (`fe80::1%en0`, or `[2001:db8::7]:2200` with a port), or a chain `bastion>mid>host`. Peermux
 runs the system `ssh`, so `~/.ssh/config`, your agent, known hosts and 2FA
 prompts all work as usual; password and host-key prompts appear in the pane.
 Peermux passes its options on ssh's command line and never writes to your ssh

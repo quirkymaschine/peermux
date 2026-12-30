@@ -40,6 +40,9 @@ impl Ssh {
     fn options(&self, r: &Route) -> Vec<String> {
         // ssh expands % in these values.
         let mut a = vec!["-o".to_string(), format!("ControlPath={}", r.control_path(&self.runtime).replace('%', "%%"))];
+        if let Some(port) = r.destination().1 {
+            a.extend(["-p".to_string(), port.to_string()]);
+        }
         if r.0.len() > 1 {
             let parent = r.parent();
             // ssh expands % in the whole command, then a shell reads it.
@@ -47,7 +50,7 @@ impl Ssh {
             // One more level of % expansion applies to what is embedded.
             proxy.extend(self.options(&parent).iter().map(|o| shell_quote(&o.replace('%', "%%"))));
             proxy.extend(["-o", "ControlMaster=no", "-W", "'[%h]:%p'", "--"].map(String::from));
-            proxy.push(shell_quote(&parent.destination().replace('%', "%%")));
+            proxy.push(shell_quote(&parent.destination().0.replace('%', "%%")));
             a.push("-o".into());
             a.push(format!("ProxyCommand={}", proxy.join(" ")));
         }
@@ -60,7 +63,7 @@ impl Ssh {
         a.extend(self.options(r));
         a.extend(extra.iter().map(|s| s.to_string()));
         a.push("--".into());
-        a.push(r.destination());
+        a.push(r.destination().0);
         a.extend(remote.map(str::to_string));
         a
     }
@@ -135,7 +138,13 @@ mod tests {
         let a = s.agent(&r, "--probe");
         assert!(a.last().unwrap().ends_with("peermux --probe"));
         assert_eq!(a[a.len() - 2], "db");
-        assert_eq!(s.shell(&Route::parse("h:2222").unwrap()).last().unwrap(), "ssh://h:2222");
+        let with_port = s.shell(&Route::parse("me@h:2222").unwrap());
+        assert_eq!(with_port[3..], ["-p", "2222", "-o", "ControlMaster=no", "-tt", "--", "me@h"]);
+        // An IPv6 address goes as it is, never as a URI.
+        assert_eq!(
+            s.shell(&Route::parse("u@[fe80::1%en0]:2200").unwrap())[3..],
+            ["-p", "2200", "-o", "ControlMaster=no", "-tt", "--", "u@fe80::1%en0"]
+        );
     }
 
     #[test]
@@ -153,8 +162,8 @@ mod tests {
         assert_eq!(s.shell(&abc)[4], proxy_c);
         // Nothing a shell reads as a pattern, and no % for ssh to expand,
         // comes from a host's name.
-        let odd = Route::parse("u@[fe80::1%en0]>b").unwrap();
-        assert!(s.shell(&odd)[4].ends_with("-W '[%h]:%p' -- 'ssh://u@[fe80::1%%en0]'"), "{}", s.shell(&odd)[4]);
+        let odd = Route::parse("u@[fe80::1%en0]:2200>b").unwrap();
+        assert!(s.shell(&odd)[4].ends_with("-p 2200 -o ControlMaster=no -W '[%h]:%p' -- 'u@fe80::1%%en0'"), "{}", s.shell(&odd)[4]);
     }
 
     #[test]
