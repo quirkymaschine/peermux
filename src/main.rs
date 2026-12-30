@@ -11,6 +11,7 @@ mod layout;
 mod proto;
 mod pty;
 mod route;
+mod run;
 mod server;
 mod ssh;
 mod term;
@@ -60,9 +61,33 @@ enum Cmd {
         #[arg(long)]
         absolute: bool,
     },
+    /// Run a command on a target and return its output and exit status,
+    /// without a terminal: `peermux run 'bastion>db' -- uptime`. Nothing is
+    /// ever asked: a host that wants a password has to be opened in peermux
+    /// first. Exit status 124: timed out; 255: could not connect.
+    Run {
+        /// Give up after this many seconds.
+        #[arg(long, value_name = "SECONDS")]
+        timeout: Option<u64>,
+        /// Print one JSON object with the exit status and what was printed.
+        #[arg(long)]
+        json: bool,
+        target: String,
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
+        command: Vec<String>,
+    },
+    /// List what can be named as a target: aliases and the hosts of the ssh
+    /// configuration.
+    Hosts {
+        #[arg(long)]
+        json: bool,
+    },
     /// Saved names for routes: `+name` then stands for the route. Without
     /// a subcommand, lists them.
     Alias {
+        /// List them as JSON.
+        #[arg(long)]
+        json: bool,
         #[command(subcommand)]
         cmd: Option<AliasCmd>,
     },
@@ -93,7 +118,11 @@ enum Cmd {
 #[derive(Subcommand)]
 enum AliasCmd {
     /// List the aliases.
-    Ls,
+    Ls {
+        /// As JSON.
+        #[arg(long)]
+        json: bool,
+    },
     /// Save ROUTE (`host`, `bastion>host`, or with aliases in it) as ALIAS.
     Add {
         /// Replace an alias of that name.
@@ -116,8 +145,14 @@ async fn main() {
         Cmd::New { session } => client::attach(&cli.name, cli.nest, SessionReq::New(session)).await,
         Cmd::Ls => client::list(&cli.name).await,
         Cmd::Open { target, absolute } => client::open(&cli.name, &target, absolute).await,
-        Cmd::Alias { cmd } => alias::cli(match cmd {
-            None | Some(AliasCmd::Ls) => alias::Cli::List,
+        Cmd::Run { target, command, timeout, json } => match run::cli(&target, &command, timeout, json).await {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
+        Cmd::Hosts { json } => run::hosts(json),
+        Cmd::Alias { json, cmd } => alias::cli(match cmd {
+            None => alias::Cli::List { json },
+            Some(AliasCmd::Ls { json: j }) => alias::Cli::List { json: json || j },
             Some(AliasCmd::Add { force, alias, route }) => alias::Cli::Add { name: alias, route, force },
             Some(AliasCmd::Rm { alias }) => alias::Cli::Remove { name: alias },
             Some(AliasCmd::Mv { old, new }) => alias::Cli::Rename { old, new },

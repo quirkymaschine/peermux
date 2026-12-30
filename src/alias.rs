@@ -125,6 +125,11 @@ impl Aliases {
         Ok(())
     }
 
+    /// For scripts: each alias with the target that names it and its hops.
+    pub fn json(&self) -> serde_json::Value {
+        self.0.iter().map(|(name, route)| serde_json::json!({ "name": name, "target": format!("{MARK}{name}"), "route": route.0 })).collect()
+    }
+
     /// A name of four words that is not taken.
     pub fn generate(&self) -> Result<String> {
         let mut random = std::fs::File::open("/dev/urandom").with_context(|| msg!("io.opening", path = "/dev/urandom"))?;
@@ -171,7 +176,7 @@ pub fn listed() -> Vec<(String, String)> {
 
 /// `peermux alias …`
 pub enum Cli {
-    List,
+    List { json: bool },
     Add { name: String, route: String, force: bool },
     Remove { name: String },
     Rename { old: String, new: String },
@@ -179,7 +184,8 @@ pub enum Cli {
 
 pub fn cli(cmd: Cli) -> Result<()> {
     match cmd {
-        Cli::List => {
+        Cli::List { json: true } => println!("{}", Aliases::load(&path()?)?.json()),
+        Cli::List { json: false } => {
             let all = Aliases::load(&path()?)?;
             if all.0.is_empty() {
                 println!("{}", msg!("alias.none"));

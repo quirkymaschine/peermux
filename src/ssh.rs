@@ -20,7 +20,7 @@ pub struct Ssh {
     pub persist: String,
 }
 
-fn shell_quote(s: &str) -> String {
+pub fn shell_quote(s: &str) -> String {
     if !s.is_empty() && s.chars().all(|c| c.is_ascii_alphanumeric() || "_-./:=@,+".contains(c)) {
         s.to_string()
     } else {
@@ -102,6 +102,21 @@ impl Ssh {
     pub fn agent(&self, r: &Route, flag: &str) -> Vec<String> {
         self.exec(r, &format!("{REMOTE_AGENT} {flag}"))
     }
+}
+
+/// Bring up the shared connection of each hop of a route, nearest first,
+/// without a terminal: nothing can be asked, so a hop that wants a
+/// password or a host-key answer fails. Err is the hop that could not be
+/// reached.
+pub async fn ensure_masters(ssh: &Ssh, route: &Route) -> Result<(), Route> {
+    for hop in route.prefixes() {
+        let up = run_quiet(&ssh.check(&hop), Duration::from_secs(5)).await.is_some_and(|(ok, _)| ok)
+            || run_quiet(&ssh.master(&hop, true), Duration::from_secs(20)).await.is_some_and(|(ok, _)| ok);
+        if !up {
+            return Err(hop);
+        }
+    }
+    Ok(())
 }
 
 /// Run to completion without a terminal; None on timeout or spawn failure.

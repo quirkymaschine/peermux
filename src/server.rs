@@ -7,7 +7,7 @@ use crate::layout::{LAYOUTS, Node, Rect, neighbor};
 use crate::proto::*;
 use crate::pty::{Pty, shell_argv};
 use crate::route::Route;
-use crate::ssh::{Ssh, run_quiet};
+use crate::ssh::{Ssh, ensure_masters, run_quiet};
 use crate::term::Term;
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
@@ -1229,18 +1229,10 @@ impl Server {
         link.retrying = true;
         let (first, max) = (self.cfg.ssh.retry_first.max(1), self.cfg.ssh.retry_max.max(self.cfg.ssh.retry_first.max(1)));
         link.backoff = link.backoff.saturating_mul(2).clamp(first, max);
-        let steps: Vec<_> = route.prefixes().iter().map(|r| (self.ssh.check(r), self.ssh.master(r, true))).collect();
-        let (delay, tx, route) = (link.backoff, self.tx.clone(), route.clone());
+        let (delay, tx, route, ssh) = (link.backoff, self.tx.clone(), route.clone(), self.ssh.clone());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(delay)).await;
-            let mut ok = true;
-            for (check, master) in steps {
-                ok = run_quiet(&check, Duration::from_secs(5)).await.is_some_and(|(ok, _)| ok)
-                    || run_quiet(&master, Duration::from_secs(20)).await.is_some_and(|(ok, _)| ok);
-                if !ok {
-                    break;
-                }
-            }
+            let ok = ensure_masters(&ssh, &route).await.is_ok();
             let _ = tx.send(Event::RetryResult { route, ok }).await;
         });
     }

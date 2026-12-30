@@ -516,6 +516,7 @@ mod tests {
             include_str!("proto.rs"),
             include_str!("pty.rs"),
             include_str!("route.rs"),
+            include_str!("run.rs"),
             include_str!("server.rs"),
             include_str!("ssh.rs"),
             include_str!("term.rs"),

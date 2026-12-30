@@ -690,6 +690,87 @@ fn aliases_on_the_welcome_screen() {
     c.wait("the alias as a tab", |t| t.lines().last().unwrap().contains("▸1 alpha›db "));
 }
 
+/// Run to completion without a terminal: (exit status, stdout, stderr).
+fn run_plain(env: &Env, args: &[&str]) -> (i32, String, String) {
+    let mut cmd = std::process::Command::new(BIN);
+    cmd.args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", env.dir.join("home"))
+        .env("PEERMUX_RUNTIME_DIR", env.dir.join("rt"))
+        .env("PEERMUX_CONFIG", env.dir.join("config.toml"))
+        .env("PEERMUX_STATE_DIR", env.dir.join("state"))
+        .env("FAKE_SSH_DIR", env.dir.join("ssh"))
+        .stdin(std::process::Stdio::null());
+    let out = cmd.output().unwrap();
+    (out.status.code().unwrap_or(-1), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn run_a_command_on_a_target() {
+    let env = Env::new("");
+    // Nothing can be asked: a host that wants a password is not reached,
+    // and the message names it. No server is needed or started.
+    let (code, out, err) = run_plain(&env, &["run", "alpha", "--", "echo", "hi"]);
+    assert_eq!((code, out.as_str()), (255, ""), "{err}");
+    assert!(err.contains("could not connect to alpha without asking you anything"), "{err}");
+    assert!(!env.dir.join("rt/default.sock").exists());
+
+    // Hosts that let this machine in without a question.
+    for known in ["known.alpha", "known.db"] {
+        env.touch(known);
+    }
+    let (code, out, err) = run_plain(&env, &["run", "alpha", "--", "sh", "-c", "echo on-$FAKE_HOST; echo oops >&2; exit 7"]);
+    assert_eq!((code, out.as_str(), err.as_str()), (7, "on-alpha\n", "oops\n"));
+    // Words stay whole, and options after the target are the command's.
+    let (code, out, _) = run_plain(&env, &["run", "alpha", "printf", "%s|", "a b", "-n", "it's"]);
+    assert_eq!((code, out.as_str()), (0, "a b|-n|it's|"));
+    // Behind a bastion, through the bastion's shared connection; and the
+    // hop that fails is the one named.
+    let (code, out, _) = run_plain(&env, &["run", "alpha>db", "--", "sh", "-c", "echo on-$FAKE_HOST"]);
+    assert_eq!((code, out.as_str()), (0, "on-db\n"));
+    let log = env.ssh_log();
+    assert!(log.lines().any(|l| l.contains("ProxyCommand=") && l.contains("BatchMode=yes -T -- db ")), "{log}");
+    assert_eq!(log.lines().filter(|l| l.ends_with("-fN -o BatchMode=yes -- alpha")).count(), 2, "{log}");
+    let (code, _, err) = run_plain(&env, &["run", "alpha>beta", "true"]);
+    assert!(code == 255 && err.contains("could not connect to alpha›beta"), "{err}");
+
+    // By alias, and on this machine.
+    assert!(env.output(&["alias", "add", "work", "alpha>db"]).contains("saved +work"));
+    let (code, out, _) = run_plain(&env, &["run", "+work", "--", "sh", "-c", "echo via-$FAKE_HOST"]);
+    assert_eq!((code, out.as_str()), (0, "via-db\n"));
+    let (code, out, _) = run_plain(&env, &["run", "local", "--", "sh", "-c", "echo here-${FAKE_HOST:-none}; exit 2"]);
+    assert_eq!((code, out.as_str()), (2, "here-none\n"));
+
+    // A time limit, and everything as one JSON object.
+    let begun = Instant::now();
+    let (code, out, err) = run_plain(&env, &["run", "--timeout", "1", "alpha", "--", "sh", "-c", "echo early; sleep 30"]);
+    assert_eq!((code, out.as_str()), (124, "early\n"), "{err}");
+    assert!(err.contains("timed out after 1 second") && begun.elapsed() < Duration::from_secs(10), "{err}");
+    let (code, out, err) = run_plain(&env, &["run", "--json", "alpha", "--", "sh", "-c", "echo out; echo err >&2; exit 3"]);
+    assert_eq!((code, err.as_str()), (3, ""));
+    assert_eq!(out, "{\"exit\":3,\"stdout\":\"out\\n\",\"stderr\":\"err\\n\",\"timed_out\":false,\"truncated\":false}\n");
+    let (code, out, _) = run_plain(&env, &["run", "--json", "gamma", "true"]);
+    assert!(code == 255 && out.contains("\"exit\":255") && out.contains("could not connect to gamma"), "{out}");
+
+    // Bad targets and missing commands are refused before anything runs.
+    let (code, _, err) = run_plain(&env, &["run", "a;b", "true"]);
+    assert!(code == 1 && err.contains("invalid host"), "{err}");
+    let (code, _, err) = run_plain(&env, &["run", "+nope", "true"]);
+    assert!(code == 1 && err.contains("no alias +nope"), "{err}");
+    assert_ne!(run_plain(&env, &["run", "alpha"]).0, 0);
+
+    // What can be named as a target.
+    let (code, out, _) = run_plain(&env, &["hosts"]);
+    assert_eq!(code, 0);
+    assert!(out.contains("+work\talpha›db\n"), "{out}");
+    let (_, out, _) = run_plain(&env, &["hosts", "--json"]);
+    assert!(out.starts_with("{\"aliases\":[{\"name\":\"work\",\"route\":[\"alpha\",\"db\"],\"target\":\"+work\"}],\"hosts\":["), "{out}");
+    let (_, out, _) = run_plain(&env, &["alias", "--json"]);
+    assert_eq!(out, "[{\"name\":\"work\",\"route\":[\"alpha\",\"db\"],\"target\":\"+work\"}]\n");
+    assert_eq!(run_plain(&env, &["alias", "ls", "--json"]).1, out);
+}
+
 #[test]
 fn messages_in_another_language() {
     let env = Env::new("");
