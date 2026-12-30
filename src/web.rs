@@ -6,10 +6,13 @@
 //! terminal would be. The browser only ever gets the frames that client
 //! draws, never what a pane's program wrote as it wrote it.
 //!
-//! Who may use it: whoever has the link `peermux web` prints. The secret in
-//! it is exchanged for a cookie; every request must also name this server
-//! as its host (against DNS rebinding) and, if it changes anything or opens
-//! a terminal, come from this server's own page (against other sites).
+//! Who may use it: whoever has the link `peermux web` prints. The page
+//! trades the secret in it for a session id, which it keeps for its own
+//! origin and sends itself with each request. Not a cookie: a browser
+//! sends cookies to every port of a host, and so to whatever else listens
+//! there. Every request must also name this server as its host (against
+//! DNS rebinding) and, if it changes anything or opens a terminal, come
+//! from this server's own page.
 
 use crate::client::{self, In, Opts, Out};
 use crate::config::Config;
@@ -40,6 +43,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/", "text/html; charset=utf-8", include_bytes!("../web/index.html")),
     ("/app.js", "text/javascript; charset=utf-8", include_bytes!("../web/app.js")),
     ("/app.css", "text/css; charset=utf-8", include_bytes!("../web/app.css")),
+    ("/icon.svg", "image/svg+xml", include_bytes!("../web/icon.svg")),
     ("/vendor/xterm.js", "text/javascript; charset=utf-8", include_bytes!("../web/vendor/xterm.js")),
     ("/vendor/xterm.css", "text/css; charset=utf-8", include_bytes!("../web/vendor/xterm.css")),
     ("/vendor/addon-fit.js", "text/javascript; charset=utf-8", include_bytes!("../web/vendor/addon-fit.js")),
@@ -60,12 +64,13 @@ const SESSIONS_MAX: usize = 32;
 const FAILS_MAX: usize = 10;
 const FAILS_WINDOW: Duration = Duration::from_secs(60);
 const FAIL_DELAY: Duration = Duration::from_millis(400);
+/// How long a new WebSocket has to say who it is.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(10);
 
 struct State {
     /// The peermux server's name (`-L`).
     server: String,
     token: String,
-    cookie: String,
     /// The names this server answers to, lower case, without a port.
     names: Vec<String>,
     sessions: Mutex<VecDeque<String>>,
@@ -137,11 +142,16 @@ fn same(a: &str, b: &str) -> bool {
 /// The name in a Host header: lower case, without port or brackets.
 fn host_name(host: &str) -> String {
     let h = host.trim().to_ascii_lowercase();
+    let port = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
     if let Some(rest) = h.strip_prefix('[') {
-        return rest.split(']').next().unwrap_or("").to_string();
+        // `[::1]` or `[::1]:7717`, and nothing else after the bracket.
+        return match rest.split_once(']') {
+            Some((name, after)) if after.is_empty() || after.strip_prefix(':').is_some_and(port) => name.to_string(),
+            _ => String::new(),
+        };
     }
     match h.rsplit_once(':') {
-        Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) && !name.contains(':') => name.to_string(),
+        Some((name, p)) if port(p) && !name.contains(':') => name.to_string(),
         _ => h,
     }
 }
@@ -173,10 +183,6 @@ fn header_str<B>(req: &Request<B>, name: HeaderName) -> Option<&str> {
     req.headers().get(name).and_then(|v| v.to_str().ok())
 }
 
-fn cookie_value<'a>(cookies: &'a str, name: &str) -> Option<&'a str> {
-    cookies.split(';').filter_map(|c| c.trim().split_once('=')).find(|(n, _)| *n == name).map(|(_, v)| v)
-}
-
 /// `a=1&b=x%20y`, the value of one name.
 fn query_value(query: &str, name: &str) -> Option<String> {
     let (_, v) = query.split('&').filter_map(|p| p.split_once('=')).find(|(n, _)| *n == name)?;
@@ -195,9 +201,13 @@ fn query_value(query: &str, name: &str) -> Option<String> {
 }
 
 impl State {
-    fn signed_in<B>(&self, req: &Request<B>) -> bool {
-        let Some(id) = header_str(req, header::COOKIE).and_then(|c| cookie_value(c, &self.cookie)) else { return false };
+    /// This is the id of a browser that signed in.
+    fn knows(&self, id: &str) -> bool {
         is_secret(id) && self.sessions.lock().unwrap().iter().any(|s| same(s, id))
+    }
+
+    fn signed_in<B>(&self, req: &Request<B>) -> bool {
+        header_str(req, header::AUTHORIZATION).and_then(|a| a.strip_prefix("Bearer ")).is_some_and(|id| self.knows(id))
     }
 
     /// One more wrong secret may be tried now.
@@ -225,16 +235,47 @@ impl State {
             sessions.pop_front();
         }
         sessions.push_back(id.clone());
-        let mut r = json_reply(StatusCode::OK, &json!({}));
-        let cookie = format!("{}={id}; HttpOnly; SameSite=Strict; Path=/", self.cookie);
-        r.headers_mut().insert(header::SET_COOKIE, HeaderValue::from_str(&cookie).expect("hex"));
-        Ok(r)
+        Ok(json_reply(StatusCode::OK, &json!({ "session": id })))
     }
 }
 
 async fn body_json(req: Request<Incoming>) -> Result<Value, Refuse> {
     let body = Limited::new(req.into_body(), BODY_MAX).collect().await.map_err(|_| Refuse(StatusCode::PAYLOAD_TOO_LARGE, msg!("web.bad_request")))?;
     serde_json::from_slice(&body.to_bytes()).map_err(|_| Refuse(StatusCode::BAD_REQUEST, msg!("web.bad_request")))
+}
+
+/// The page's own words.
+fn strings() -> Value {
+    json!({
+        "aliases": msg!("web.ui.aliases"),
+        "attach": msg!("web.ui.attach"),
+        "attached": msg!("web.ui.attached"),
+        "bad_target": msg!("web.ui.bad_target"),
+        "close": msg!("web.ui.close"),
+        "delete": msg!("web.ui.delete"),
+        "hosts": msg!("web.ui.hosts"),
+        "keys": msg!("web.ui.keys"),
+        "key_copy": msg!("web.ui.key_copy"),
+        "key_paste": msg!("web.ui.key_paste"),
+        "key_prefix": msg!("web.ui.key_prefix"),
+        "key_split": msg!("web.ui.key_split"),
+        "key_zoom": msg!("web.ui.key_zoom"),
+        "new_session": msg!("web.ui.new_session"),
+        "no_aliases": msg!("web.ui.no_aliases"),
+        "no_hosts": msg!("web.ui.no_hosts"),
+        "no_paste": msg!("web.ui.no_paste"),
+        "no_programs": msg!("web.ui.no_programs"),
+        "no_sessions": msg!("web.ui.no_sessions"),
+        "open": msg!("web.ui.open"),
+        "open_target": msg!("web.ui.open_target"),
+        "programs": msg!("web.ui.programs"),
+        "programs_what": msg!("web.ui.programs_what"),
+        "rename": msg!("web.ui.rename"),
+        "save": msg!("web.ui.save"),
+        "sessions": msg!("web.ui.sessions"),
+        "sure": msg!("web.ui.sure"),
+        "target_hint": msg!("web.ui.target_hint"),
+    })
 }
 
 /// What the page shows around the terminal: sessions, aliases, hosts.
@@ -252,6 +293,9 @@ async fn state(st: &State) -> Reply {
             "hosts": crate::config::ssh_hosts(),
             "suggest": crate::alias::suggest(),
             "hints": cfg.hints,
+            "font": cfg.web.font,
+            "prefix": cfg.prefix_bytes().map_err(bad)?,
+            "strings": strings(),
         }),
     ))
 }
@@ -297,12 +341,16 @@ async fn route(st: &Arc<State>, req: Request<Incoming>) -> Reply {
     if method == Method::POST && path == "/api/login" {
         return st.login(req).await;
     }
+    // A browser cannot put a header on a WebSocket: there the id is the
+    // first thing said on it, before anything else is done.
+    if method == Method::GET && path == "/ws" {
+        return upgrade(st, req);
+    }
     if !st.signed_in(&req) {
         return refuse(StatusCode::UNAUTHORIZED, msg!("web.needs_login"));
     }
     let pane = path.strip_prefix("/api/pane/").map(crate::control::parse_pane);
     match (method, path.as_str(), pane) {
-        (Method::GET, "/ws", _) => upgrade(st, req),
         (Method::GET, "/api/state", _) => state(st).await,
         (Method::POST, "/api/alias", _) => alias(&body_json(req).await?),
         // Through the same door as any outside program: the server decides
@@ -398,6 +446,20 @@ where
         }
         let _ = to_page.close().await;
     });
+    // First the id of a signed-in browser, and soon; nothing before that.
+    let first = tokio::time::timeout(SIGN_IN_WAIT, from_page.next()).await;
+    let known = match first {
+        Ok(Some(Ok(Message::Text(t)))) => {
+            serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| v["type"] == "auth" && st.knows(v["session"].as_str().unwrap_or("")))
+        }
+        _ => false,
+    };
+    if !known {
+        let _ = out_tx.try_send(Message::text(json!({ "type": "bye", "text": msg!("web.needs_login"), "signed_out": true }).to_string()));
+        drop(out_tx);
+        let _ = writer.await;
+        return;
+    }
     let (in_tx, in_rx) = mpsc::unbounded_channel::<In>();
     tokio::spawn(async move {
         while let Some(Ok(m)) = from_page.next().await {
@@ -420,6 +482,7 @@ where
         let stream = client::connect(&socket_path(&st.server)?, Some(&st.server)).await?;
         let session = match query_value(query, "session").filter(|s| !s.is_empty()) {
             Some(name) => SessionReq::Named(name),
+            None if query_value(query, "new").is_some() => SessionReq::New(None),
             None => SessionReq::Default,
         };
         let hints = cfg.hints && query_value(query, "hints").as_deref() != Some("0");
@@ -455,8 +518,6 @@ pub async fn serve(server: &str, listen: Option<String>, new_token: bool) -> Res
     let st = Arc::new(State {
         server: server.to_string(),
         token,
-        // By port: browsers keep cookies by host alone.
-        cookie: format!("peermux_{}", addr.port()),
         names: allowed_names(&addr, &cfg.web.hosts),
         sessions: Mutex::default(),
         fails: Mutex::default(),
@@ -488,9 +549,15 @@ mod tests {
 
     #[test]
     fn host_names_and_who_may_ask() {
-        for (given, name) in
-            [("127.0.0.1:7717", "127.0.0.1"), ("LocalHost:80", "localhost"), ("[::1]:7717", "::1"), ("mini.example", "mini.example"), ("", "")]
-        {
+        for (given, name) in [
+            ("127.0.0.1:7717", "127.0.0.1"),
+            ("LocalHost:80", "localhost"),
+            ("[::1]:7717", "::1"),
+            ("[::1]", "::1"),
+            ("[::1]evil.example", ""),
+            ("mini.example", "mini.example"),
+            ("", ""),
+        ] {
             assert_eq!(host_name(given), name, "{given}");
         }
         let local = allowed_names(&"127.0.0.1:7717".parse().unwrap(), &[]);
@@ -521,8 +588,6 @@ mod tests {
         assert!(is_secret(&a) && a != random_hex().unwrap());
         assert!(same(&a, &a.clone()) && !same(&a, &a[1..]) && !same(&a, &format!("{}0", &a[1..])));
         assert!(!is_secret("") && !is_secret(&"g".repeat(64)));
-        assert_eq!(cookie_value("a=1; peermux_7717=abc; b=2", "peermux_7717"), Some("abc"));
-        assert_eq!(cookie_value("xpeermux_7717=abc", "peermux_7717"), None);
         assert_eq!(query_value("rows=30&session=my%20work&cols=100", "session").as_deref(), Some("my work"));
         assert_eq!(query_value("rows=30", "cols"), None);
         assert_eq!(query_value("session=%zz", "session"), None);
@@ -540,18 +605,16 @@ mod tests {
 
     #[test]
     fn wrong_secrets_are_counted() {
-        let st = State {
-            server: "x".into(),
-            token: random_hex().unwrap(),
-            cookie: "c".into(),
-            names: vec![],
-            sessions: Mutex::default(),
-            fails: Mutex::default(),
-        };
+        let st = State { server: "x".into(), token: random_hex().unwrap(), names: vec![], sessions: Mutex::default(), fails: Mutex::default() };
         let now = Instant::now();
         assert!(st.may_try(now));
         st.fails.lock().unwrap().extend(std::iter::repeat_n(now, FAILS_MAX));
         assert!(!st.may_try(now + Duration::from_secs(1)));
+        // Only ids that were given out are known.
+        let id = random_hex().unwrap();
+        assert!(!st.knows(&id) && !st.knows(""));
+        st.sessions.lock().unwrap().push_back(id.clone());
+        assert!(st.knows(&id) && !st.knows(&random_hex().unwrap()));
         assert!(st.may_try(now + FAILS_WINDOW));
     }
 }

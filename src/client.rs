@@ -468,7 +468,10 @@ pub async fn drive(
                 }
                 Some(In::Resize { rows, cols }) => {
                     terminal = screen(rows, cols)?;
-                    frame.0.lock().unwrap().extend_from_slice(b"\x1b[2J");
+                    // Whatever the screen made of its old contents at its
+                    // new size (wrapped, scrolled) goes. Not its history:
+                    // in a terminal that is the user's own scrollback.
+                    frame.0.lock().unwrap().extend_from_slice(b"\x1b[r\x1b[H\x1b[2J");
                     ui.screen_cols = Some(cols);
                     effects.push(Effect::Send(C2S::Resize { rows: server_rows(opts.hints, rows), cols }));
                 }

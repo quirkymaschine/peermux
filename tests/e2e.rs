@@ -1127,7 +1127,6 @@ fn web_ui() {
     // Nothing else without signing in.
     let (status, _, body) = http(addr, "GET", "/api/state", &[("Host", addr)], "");
     assert!(status == 401 && body.contains("open the link"), "{status} {body}");
-    assert_eq!(http(addr, "GET", "/ws", &[("Host", addr), ("Origin", &origin)], "").0, 401);
     assert_eq!(http(addr, "GET", "/api/pane/0", &[("Host", addr)], "").0, 401);
 
     // Signing in: the secret, from the page itself.
@@ -1136,21 +1135,24 @@ fn web_ui() {
     assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &wrong).0, 403);
     assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", "http://evil.example")], &good).0, 403);
     assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr)], &good).0, 403);
-    let (status, head, _) = http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &good);
-    assert_eq!(status, 200, "{head}");
-    let cookie = head.lines().find_map(|l| l.strip_prefix("set-cookie: ")).unwrap();
-    assert!(cookie.contains("httponly") && cookie.contains("samesite=strict"), "{cookie}");
-    let cookie = cookie.split(';').next().unwrap().to_string();
-    let signed = [("Host", addr), ("Cookie", cookie.as_str())];
-    let signed_ours = [("Host", addr), ("Cookie", cookie.as_str()), ("Origin", origin.as_str())];
+    let (status, head, body) = http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &good);
+    // No cookie: a browser would send one to every port of this host.
+    assert!(status == 200 && !head.contains("set-cookie"), "{head}");
     let parsed = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}")) };
+    let id = parsed(&body)["session"].as_str().unwrap().to_string();
+    let bearer = format!("Bearer {id}");
+    let signed = [("Host", addr), ("Authorization", bearer.as_str())];
+    let signed_ours = [("Host", addr), ("Authorization", bearer.as_str()), ("Origin", origin.as_str())];
+    assert_eq!(http(addr, "GET", "/api/state", &[("Host", addr), ("Authorization", &format!("Bearer {}", "0".repeat(64)))], "").0, 401);
+    assert_eq!(http(addr, "GET", "/api/state", &[("Host", addr), ("Cookie", &format!("peermux-session={id}"))], "").0, 401);
 
     // Signed in. No server yet: no sessions.
     let (status, _, body) = http(addr, "GET", "/api/state", &signed, "");
     assert!(status == 200 && parsed(&body)["sessions"] == serde_json::json!([]), "{status} {body}");
-    // A terminal is not for another site's page, cookie or not.
+    assert_eq!((&parsed(&body)["strings"]["open"], &parsed(&body)["prefix"]), (&serde_json::json!("Open"), &serde_json::json!([2])));
+    // A terminal is not for another site's page.
     assert_eq!(http(addr, "GET", "/ws", &signed, "").0, 403);
-    assert_eq!(http(addr, "GET", "/ws", &[("Host", addr), ("Cookie", &cookie), ("Origin", "http://evil.example")], "").0, 403);
+    assert_eq!(http(addr, "GET", "/ws", &[("Host", addr), ("Authorization", &bearer), ("Origin", "http://evil.example")], "").0, 403);
     assert_eq!(http(addr, "POST", "/api/alias", &signed, r#"{"op":"add","name":"w","target":"alpha"}"#).0, 403);
 
     // Aliases.
@@ -1167,12 +1169,36 @@ fn web_ui() {
     assert_eq!(http(addr, "POST", "/api/alias", &signed_ours, r#"{"op":"explode"}"#).0, 400);
 
     // A terminal: the client, over a WebSocket. It starts the server.
-    let mut req = format!("ws://{addr}/ws?rows=24&cols=80").into_client_request().unwrap();
-    req.headers_mut().insert("Origin", origin.parse().unwrap());
-    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
-    let stream = std::net::TcpStream::connect(addr).unwrap();
-    stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
-    let (mut ws, _) = tungstenite::client(req, stream).unwrap();
+    let dial = || {
+        let mut req = format!("ws://{addr}/ws?rows=24&cols=80").into_client_request().unwrap();
+        req.headers_mut().insert("Origin", origin.parse().unwrap());
+        let stream = std::net::TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+        tungstenite::client(req, stream).unwrap().0
+    };
+    // The first thing said on it is who is asking; anything else ends it,
+    // and no server was started for it.
+    for first in [
+        tungstenite::Message::binary(b"echo no\r".to_vec()),
+        tungstenite::Message::text(format!(r#"{{"type":"auth","session":"{}"}}"#, "0".repeat(64))),
+    ] {
+        let mut ws = dial();
+        ws.send(first).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        let said = loop {
+            assert!(Instant::now() < end);
+            match ws.read() {
+                Ok(tungstenite::Message::Text(t)) => break t.to_string(),
+                Ok(other) => panic!("{other:?}"),
+                Err(tungstenite::Error::Io(_)) => {}
+                Err(e) => panic!("{e}"),
+            }
+        };
+        assert!(said.contains("open the link") && said.contains("signed_out"), "{said}");
+    }
+    assert!(!env.dir.join("rt/default.sock").exists());
+    let mut ws = dial();
+    ws.send(tungstenite::Message::text(format!(r#"{{"type":"auth","session":"{id}"}}"#))).unwrap();
     let mut screen = vt100::Parser::new(24.try_into().unwrap(), 80.try_into().unwrap(), 0);
     let mut views: Vec<serde_json::Value> = Vec::new();
     let until = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>,

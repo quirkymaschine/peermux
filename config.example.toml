@@ -30,6 +30,17 @@ retry_max = 30               # ...up to this many seconds (agent panes use the s
 # or "*") may open tabs with `peermux open` without the y/n question.
 allow = []
 
+[web]
+# `peermux web` serves peermux to a browser. It listens on this machine only
+# unless you say otherwise; whoever has the link it prints has your shells.
+listen = "127.0.0.1:7717"
+# Names it is reached under besides that address, such as the name of a
+# proxy that puts TLS in front of it.
+hosts = []
+# A font for the terminal in the page, tried before the browser's monospace
+# fonts; it has to be installed where the browser runs.
+font = ""
+
 [control]
 # For scripts and AI agents: `peermux open --detached` opens a tab in this
 # session, apart from your own, and send-keys, capture-pane, wait-for and

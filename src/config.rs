@@ -82,11 +82,14 @@ pub struct Web {
     /// Names it is reached under besides that address, such as a name a
     /// proxy in front of it has.
     pub hosts: Vec<String>,
+    /// A font for the terminal in the page, before the browser's own
+    /// monospace fonts: one installed where the browser runs.
+    pub font: String,
 }
 
 impl Default for Web {
     fn default() -> Self {
-        Web { listen: "127.0.0.1:7717".into(), hosts: Vec::new() }
+        Web { listen: "127.0.0.1:7717".into(), hosts: Vec::new(), font: String::new() }
     }
 }
 

@@ -1,23 +1,48 @@
 // Peermux in a browser. The terminal area is the peermux client itself,
 // running in `peermux web` and drawn here by xterm.js; this file is the
-// connection to it and the page around it.
+// connection to it and the page around it: tabs to click, a start page,
+// a view of what programs opened, keys for a touch screen.
 "use strict";
 (() => {
   const $ = (id) => document.getElementById(id);
+  const small = window.matchMedia("(max-width: 700px)");
+  let S = {}; // the page's words, from the server's catalogue
+  let state = { sessions: [], aliases: [], hosts: [], prefix: [2], hints: true };
+  let term, fit, ws;
+  let view = null; // what the client says is on screen: session and tabs
+  let pending = null; // a command to say once attached
+  let sticky = { ctrl: false, alt: false };
+  let watching = null; // the timer of the programs' view
+
+  // An element: tag, properties, children. Text only, never markup.
+  function el(tag, props, ...kids) {
+    const e = document.createElement(tag);
+    for (const [k, v] of Object.entries(props || {})) {
+      if (k === "class") e.className = v;
+      else if (k === "on") for (const [name, f] of Object.entries(v)) e.addEventListener(name, f);
+      else e[k] = v;
+    }
+    for (const kid of kids.flat()) if (kid != null) e.append(kid);
+    return e;
+  }
 
   function notice(text) {
     $("notice").textContent = text || "";
     $("notice").hidden = !text;
   }
 
+  // Who this browser is to the server, since signing in. Kept for this
+  // origin alone (the port is part of that) and sent by the page itself:
+  // a cookie would go to every port of this host.
+  const KEY = "peermux-session";
+  const who = () => localStorage.getItem(KEY) || "";
+
   async function api(method, path, body) {
-    const r = await fetch(path, {
-      method,
-      credentials: "same-origin",
-      headers: body ? { "content-type": "application/json" } : {},
-      body: body ? JSON.stringify(body) : undefined,
-    });
+    const headers = body ? { "content-type": "application/json" } : {};
+    if (who()) headers.authorization = `Bearer ${who()}`;
+    const r = await fetch(path, { method, credentials: "omit", headers, body: body ? JSON.stringify(body) : undefined });
     const data = await r.json().catch(() => ({}));
+    if (r.status === 401) localStorage.removeItem(KEY);
     if (!r.ok) throw Object.assign(new Error(data.error || r.statusText), { status: r.status });
     return data;
   }
@@ -26,11 +51,21 @@
   async function signIn() {
     const m = location.hash.match(/token=([0-9a-fA-F]{64})/);
     if (!m) return;
-    history.replaceState(null, "", location.pathname);
-    await api("POST", "/api/login", { token: m[1] });
+    history.replaceState(null, "", location.pathname + location.search);
+    try {
+      localStorage.setItem(KEY, (await api("POST", "/api/login", { token: m[1] })).session);
+    } catch (e) {
+      // An old link, in a browser that is still signed in: carry on.
+      if (!who()) throw e;
+    }
   }
 
-  let term, fit, ws;
+  async function refresh() {
+    state = await api("GET", "/api/state");
+    S = state.strings;
+  }
+
+  // ---- the terminal ------------------------------------------------------
 
   function copy(text) {
     if (navigator.clipboard && window.isSecureContext) {
@@ -38,34 +73,13 @@
       return;
     }
     // Not a secure context (plain http from another machine): the old way.
-    const t = document.createElement("textarea");
-    t.value = text;
+    const t = el("textarea", { value: text });
     t.style.position = "fixed";
     t.style.opacity = "0";
-    document.body.appendChild(t);
+    document.body.append(t);
     t.select();
     try { document.execCommand("copy"); } catch (_) { /* nothing more to try */ }
     t.remove();
-    term.focus();
-  }
-
-  function connect(session) {
-    term.reset();
-    fit.fit();
-    const q = new URLSearchParams({ rows: term.rows, cols: term.cols });
-    if (session) q.set("session", session);
-    const scheme = location.protocol === "https:" ? "wss" : "ws";
-    ws = new WebSocket(`${scheme}://${location.host}/ws?${q}`);
-    ws.binaryType = "arraybuffer";
-    ws.onmessage = (e) => {
-      if (typeof e.data !== "string") return term.write(new Uint8Array(e.data));
-      const m = JSON.parse(e.data);
-      if (m.type === "copy") copy(m.text);
-      else if (m.type === "bye") notice(m.text);
-      else if (m.type === "view") document.dispatchEvent(new CustomEvent("peermux-view", { detail: m.view }));
-    };
-    ws.onclose = () => document.dispatchEvent(new CustomEvent("peermux-closed"));
-    notice("");
     term.focus();
   }
 
@@ -73,10 +87,29 @@
     if (ws && ws.readyState === WebSocket.OPEN) ws.send(data);
   }
 
+  // Pasted text goes marked as pasted, so that nothing in it is read as
+  // keys: the client always understands the marks. Without escapes, which
+  // could end the marking early. The page does this itself: xterm.js marks
+  // a paste only in some modes and leaves escapes in.
+  function paste(text) {
+    const clean = (text || "").replace(/\x1b/g, "").replace(/\r?\n/g, "\r");
+    if (clean) send(new TextEncoder().encode(`\x1b[200~${clean}\x1b[201~`));
+  }
+
+  const command = (text) => send(JSON.stringify({ type: "command", text }));
+  const bytes = (text) => send(new TextEncoder().encode(text));
+
+  // A word of a command: quoted, if it can be.
+  function word(text) {
+    return /^[^'\s\x00-\x1f]+$/.test(text) ? `'${text}'` : null;
+  }
+
   function startTerminal() {
+    const mono = getComputedStyle(document.documentElement).getPropertyValue("--mono");
     term = new Terminal({
-      fontFamily: 'ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace',
-      fontSize: 14,
+      // The user's font first, if they named one: a name, nothing more.
+      fontFamily: (/^[\w .-]+$/.test(state.font || "") ? `"${state.font}", ` : "") + mono,
+      fontSize: small.matches ? 12 : 14,
       scrollback: 0,
       cursorBlink: true,
       macOptionIsMeta: true,
@@ -85,23 +118,346 @@
     fit = new FitAddon.FitAddon();
     term.loadAddon(fit);
     term.open($("screen"));
-    const enc = new TextEncoder();
-    term.onData((d) => send(enc.encode(d)));
+    term.onData((d) => {
+      // The keys of the key row that hold for the next key typed.
+      if (d.length === 1 && sticky.ctrl) d = String.fromCharCode(d.toUpperCase().charCodeAt(0) & 31);
+      if (sticky.alt) d = "\x1b" + d;
+      if (sticky.ctrl || sticky.alt) {
+        sticky = { ctrl: false, alt: false };
+        drawKeys();
+      }
+      bytes(d);
+    });
     term.onBinary((d) => send(Uint8Array.from(d, (c) => c.charCodeAt(0))));
     term.onResize(({ rows, cols }) => send(JSON.stringify({ type: "resize", rows, cols })));
-    new ResizeObserver(() => fit.fit()).observe($("screen"));
+    new ResizeObserver(() => { if (!$("term").hidden) fit.fit(); }).observe($("screen"));
+    // Before xterm.js sees it.
+    $("screen").addEventListener(
+      "paste",
+      (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        paste(e.clipboardData.getData("text/plain"));
+      },
+      true,
+    );
   }
 
-  window.peermux = { api, connect, send, notice, command: (text) => send(JSON.stringify({ type: "command", text })) };
+  // Attach: to a session by name, to a new one, or to the first of the
+  // user's own.
+  function connect(how, then) {
+    show("term");
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+    }
+    view = null;
+    pending = then || null;
+    drawTop();
+    term.reset();
+    fit.fit();
+    const q = new URLSearchParams({ rows: term.rows, cols: term.cols });
+    if (how && how.session) q.set("session", how.session);
+    if (how && how.fresh) q.set("new", "1");
+    if (small.matches) q.set("hints", "0");
+    const scheme = location.protocol === "https:" ? "wss" : "ws";
+    const mine = (ws = new WebSocket(`${scheme}://${location.host}/ws?${q}`));
+    ws.binaryType = "arraybuffer";
+    ws.onopen = () => mine.send(JSON.stringify({ type: "auth", session: who() }));
+    let said = "";
+    ws.onmessage = (e) => {
+      if (typeof e.data !== "string") return term.write(new Uint8Array(e.data));
+      const m = JSON.parse(e.data);
+      if (m.type === "copy") copy(m.text);
+      else if (m.type === "bye") {
+        if (m.signed_out) localStorage.removeItem(KEY);
+        said = m.text;
+      }
+      else if (m.type === "view") {
+        view = m.view;
+        // Attached, once the client knows its session.
+        if (pending && view.session) {
+          command(pending);
+          pending = null;
+        }
+        drawTop();
+      }
+    };
+    ws.onclose = async () => {
+      if (ws !== mine) return;
+      ws = null;
+      view = null;
+      await home();
+      // The client's last words: detached, the session ended, not signed in.
+      notice(said);
+    };
+    notice("");
+    term.focus();
+  }
 
-  (async () => {
+  // ---- the bar on top ----------------------------------------------------
+
+  function drawTop() {
+    const attached = !!(view && view.session);
+    $("tabs").replaceChildren(
+      ...(attached ? view.windows : []).map((w) =>
+        el("button", {
+          type: "button",
+          class: w.active ? "active" : "",
+          textContent: `${w.index} ${w.name}`,
+          on: { click: () => { command(`select-window -t ${w.index}`); term.focus(); } },
+        }),
+      ),
+    );
+    $("add").hidden = !attached;
+    const pick = $("sessions");
+    pick.hidden = !attached || view.sessions.length < 2;
+    if (attached) pick.replaceChildren(...view.sessions.map((s) => el("option", { value: s, textContent: s, selected: s === view.session })));
+    $("keyboard").hidden = !attached;
+    $("agents").textContent = S.programs || "";
+    $("keyboard").textContent = S.keys || "";
+  }
+
+  // ---- keys for a touch screen -------------------------------------------
+
+  function arrow(letter) {
+    return (term.modes.applicationCursorKeysMode ? "\x1bO" : "\x1b[") + letter;
+  }
+
+  function drawKeys() {
+    const key = (label, act, on) => el("button", { type: "button", textContent: label, class: on ? "on" : "", on: { click: () => { act(); term.focus(); } } });
+    const hold = (name) => () => { sticky[name] = !sticky[name]; drawKeys(); };
+    $("keys").replaceChildren(
+      key("esc", () => bytes("\x1b")),
+      key("tab", () => bytes("\t")),
+      key("ctrl", hold("ctrl"), sticky.ctrl),
+      key("alt", hold("alt"), sticky.alt),
+      key("←", () => bytes(arrow("D"))),
+      key("↓", () => bytes(arrow("B"))),
+      key("↑", () => bytes(arrow("A"))),
+      key("→", () => bytes(arrow("C"))),
+      key(S.key_prefix, () => send(new Uint8Array(state.prefix))),
+      key(S.key_zoom, () => command("resize-pane -Z")),
+      key("‹", () => command("previous-window")),
+      key("›", () => command("next-window")),
+      key(S.key_split, () => command("split-window")),
+      key(S.key_copy, () => command("copy-mode")),
+      key(S.key_paste, async () => {
+        try { paste(await navigator.clipboard.readText()); } catch (_) { notice(S.no_paste); }
+      }),
+    );
+  }
+
+  // ---- the start page ----------------------------------------------------
+
+  function show(which) {
+    for (const id of ["start", "watch", "term"]) $(id).hidden = id !== which;
+    if (which !== "watch" && watching) {
+      clearInterval(watching);
+      watching = null;
+    }
+    $("top").hidden = false;
+  }
+
+  // A button that asks once more before it acts.
+  function sure(label, act) {
+    const b = el("button", { type: "button", textContent: label });
+    b.addEventListener("click", () => {
+      if (b.classList.contains("danger")) return act();
+      b.classList.add("danger");
+      b.textContent = S.sure;
+      setTimeout(() => { b.classList.remove("danger"); b.textContent = label; }, 3000);
+    });
+    return b;
+  }
+
+  async function act(f) {
     try {
-      await signIn();
-      await api("GET", "/api/state");
+      notice("");
+      await f();
+    } catch (e) {
+      notice(e.message);
+    }
+  }
+
+  // Open a target as a tab of the user's session.
+  function open(target) {
+    const w = word(target.trim());
+    if (!w) return notice(S.bad_target);
+    if (ws && view && view.session) {
+      command(`new-window ${w}`);
+      show("term");
+      term.focus();
+    } else {
+      connect(null, `new-window ${w}`);
+    }
+  }
+
+  function section(title, ...kids) {
+    return el("section", null, el("h2", { textContent: title }), ...kids);
+  }
+
+  function rows(list, none) {
+    return el("div", { class: "rows" }, list.length ? list : el("div", { class: "empty", textContent: none }));
+  }
+
+  function aliasRow(a) {
+    const name = el("span", { class: "name", textContent: a.target });
+    const row = el("div", { class: "row" }, name, el("span", { class: "what", textContent: a.route.join(" › ") }));
+    const rename = el("button", { type: "button", textContent: S.rename });
+    rename.addEventListener("click", () => {
+      const box = el("input", { value: a.name, spellcheck: false, autocapitalize: "off" });
+      const save = () => act(async () => {
+        if (box.value !== a.name) await api("POST", "/api/alias", { op: "rename", name: a.name, to: box.value });
+        await home();
+      });
+      box.addEventListener("keydown", (e) => { if (e.key === "Enter") save(); else if (e.key === "Escape") home(); });
+      row.replaceChildren(box, el("button", { type: "button", class: "main", textContent: S.save, on: { click: save } }));
+      box.focus();
+    });
+    row.append(
+      el("button", { type: "button", class: "main", textContent: S.open, on: { click: () => open(a.target) } }),
+      rename,
+      sure(S.delete, () => act(async () => { await api("POST", "/api/alias", { op: "delete", name: a.name }); await home(); })),
+    );
+    return row;
+  }
+
+  async function home() {
+    try {
+      await refresh();
     } catch (e) {
       return notice(e.message);
     }
+    show("start");
+    drawTop();
+    const own = state.sessions.filter((s) => !s.outside);
+    const target = el("input", { placeholder: S.target_hint, spellcheck: false, autocapitalize: "off", autocomplete: "off" });
+    target.addEventListener("keydown", (e) => { if (e.key === "Enter") open(target.value); });
+    const name = el("input", { value: state.suggest, spellcheck: false, autocapitalize: "off" });
+    const route = el("input", { placeholder: S.target_hint, spellcheck: false, autocapitalize: "off" });
+    const add = () => act(async () => {
+      await api("POST", "/api/alias", { op: "add", name: name.value, target: route.value });
+      await home();
+    });
+    route.addEventListener("keydown", (e) => { if (e.key === "Enter") add(); });
+    $("start").replaceChildren(
+      section(
+        S.sessions,
+        rows(
+          own.map((s) =>
+            el(
+              "div",
+              { class: "row" },
+              el("span", { class: "name", textContent: s.name }),
+              el("span", { class: "what", textContent: s.windows.map((w) => `${w.index} ${w.name}`).join("  ") }),
+              s.attached ? el("span", { class: "tag", textContent: S.attached }) : null,
+              el("button", { type: "button", class: "main", textContent: S.attach, on: { click: () => connect({ session: s.name }) } }),
+            ),
+          ),
+          S.no_sessions,
+        ),
+        el("div", { class: "row" }, el("button", { type: "button", class: own.length ? "" : "main", textContent: S.new_session, on: { click: () => connect(own.length ? { fresh: true } : null) } })),
+      ),
+      section(S.open_target, el("div", { class: "rows" }, el("div", { class: "row" }, target, el("button", { type: "button", class: "main", textContent: S.open, on: { click: () => open(target.value) } })))),
+      section(
+        S.aliases,
+        rows(state.aliases.map(aliasRow), S.no_aliases),
+        el("div", { class: "row" }, name, route, el("button", { type: "button", textContent: S.save, on: { click: add } })),
+      ),
+      section(
+        S.hosts,
+        rows(
+          state.hosts.map((h) => el("div", { class: "row" }, el("span", { class: "name", textContent: h }), el("span", { class: "what" }), el("button", { type: "button", class: "main", textContent: S.open, on: { click: () => open(h) } }))),
+          S.no_hosts,
+        ),
+      ),
+    );
+  }
+
+  // ---- what programs opened ----------------------------------------------
+
+  async function watch() {
+    show("watch");
+    const shown = new Map(); // pane id → its <pre>
+    const draw = async () => {
+      try {
+        await refresh();
+      } catch (e) {
+        return notice(e.message);
+      }
+      const panes = [];
+      for (const s of state.sessions) for (const w of s.windows) for (const p of w.panes) if (p.outside) panes.push({ s, w, p });
+      const cards = panes.map(({ s, w, p }) => {
+        const pre = shown.get(p.id) || el("pre");
+        shown.set(p.id, pre);
+        api("GET", `/api/pane/${p.id}`).then((c) => { pre.textContent = c.text.replace(/\s+$/, ""); }, () => {});
+        return el(
+          "div",
+          { class: "pane" },
+          el(
+            "div",
+            { class: "row" },
+            el("span", { class: `dot ${p.state}` }),
+            el("span", { class: "name", textContent: p.label }),
+            el("span", { class: "what", textContent: `${p.state} · ${s.name}:${w.index} · %${p.id}` }),
+            el("button", { type: "button", textContent: S.attach, on: { click: () => connect({ session: s.name }, `select-window -t ${w.index}`) } }),
+            sure(S.close, () => act(async () => { await api("DELETE", `/api/pane/${p.id}`); await draw(); })),
+          ),
+          pre,
+        );
+      });
+      // Not under a button that is being pressed twice.
+      if (!$("watch").querySelector("button.danger") || cards.length !== $("watch").querySelectorAll(".pane").length) {
+        $("watch").replaceChildren(section(S.programs, el("p", { class: "empty", textContent: S.programs_what }), ...(cards.length ? cards : [el("div", { class: "rows" }, el("div", { class: "empty", textContent: S.no_programs }))])));
+      }
+    };
+    await draw();
+    if (watching) clearInterval(watching);
+    watching = setInterval(draw, 1500);
+  }
+
+  // ---- start -------------------------------------------------------------
+
+  let started = false;
+
+  async function boot() {
+    try {
+      await signIn();
+      await refresh();
+    } catch (e) {
+      return notice(e.message);
+    }
+    notice("");
+    if (started) return home();
+    started = true;
     startTerminal();
-    connect(new URLSearchParams(location.search).get("session"));
-  })();
+    drawKeys();
+    $("keys").hidden = !small.matches;
+    small.addEventListener("change", () => {
+      $("keys").hidden = !small.matches;
+      term.options.fontSize = small.matches ? 12 : 14;
+      fit.fit();
+    });
+    $("home").addEventListener("click", () => ($("start").hidden ? home() : ws ? (show("term"), term.focus()) : home()));
+    $("agents").addEventListener("click", watch);
+    $("add").addEventListener("click", () => { command("new-window"); show("term"); term.focus(); });
+    $("keyboard").addEventListener("click", () => { $("keys").hidden = !$("keys").hidden; fit.fit(); term.focus(); });
+    $("sessions").addEventListener("change", (e) => {
+      const w = word(e.target.value);
+      // A name that cannot be written in a command: attach to it afresh.
+      if (!w) return connect({ session: e.target.value });
+      command(`switch-client -t ${w}`);
+      show("term");
+      term.focus();
+    });
+    const session = new URLSearchParams(location.search).get("session");
+    if (session) connect({ session });
+    else await home();
+  }
+
+  // The link opened in a tab that already shows the page changes only the
+  // fragment: nothing is loaded again, so sign in from here.
+  window.addEventListener("hashchange", () => { if (/token=/.test(location.hash)) boot(); });
+  boot();
 })();

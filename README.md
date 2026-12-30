@@ -11,6 +11,7 @@ peermux open db              # open a host as a tab
 peermux open 'bastion>db'    # a host behind a bastion (any number of hops)
 peermux alias add work 'bastion>db'   # save a route; then: peermux open +work
 peermux run db -- uptime     # a command on a host, for scripts: output and exit status
+peermux web                  # the same in a browser; it prints the link to open
 peermux install db           # optional: let db hold its panes across disconnects
 peermux new -s work          # another session in the same server
 peermux attach -t work
@@ -231,6 +232,61 @@ client's JSON configuration:
 
 What a command prints and what a pane shows comes from other machines; an
 agent should treat it as data.
+
+## Web UI
+
+`peermux web` serves peermux to a browser: the same sessions, tabs, splits
+and prefix keys, drawn by the same client as in a terminal.
+
+```
+$ peermux web
+peermux web: http://127.0.0.1:7717/#token=…
+```
+
+Open the link. Around the terminal the page has:
+
+- **Tabs** on top to click, `+` for a new one, and a menu of sessions.
+- **A start page** (click `peermux`): sessions to attach to, a field to open
+  a tab on a host, your saved aliases (open, add, rename, delete) and the
+  hosts of your ssh configuration.
+- **Programs**: the tabs that scripts and AI agents opened (see above), as
+  they are now, each with a button to close it or to attach to it.
+- **Keys for a touch screen** (`keys`; shown by itself on a narrow screen):
+  esc, tab, ctrl and alt for the next key, arrows, the prefix, zoom,
+  previous and next tab, split, copy mode, paste.
+
+Text copied in copy mode goes to the browser's clipboard. A browser is one
+more client: a session has one size for everyone attached to it, so a phone
+attaching to a session that is also open in a terminal shrinks it there.
+Browsers keep a few keys for themselves (Ctrl-W, Ctrl-T, Ctrl-N); the prefix
+`C-b` and what follows it are not among them.
+
+**Who can use it.** Whoever has the link has your shells, on this machine
+and every host you can reach from it. The secret in the link is kept in
+peermux's state directory so the link stays good across restarts;
+`peermux web --new-token` makes a new one. The page trades the secret for a
+session id that the browser keeps for that page alone, until `peermux web`
+is restarted. Requests under another host name, or from another site's
+page, are refused.
+
+**From another machine.** It listens on this machine only. To use it from a
+phone or another computer on your tailnet, the safe way is to leave it there
+and put TLS in front (Tailscale's `serve`, or a reverse proxy), and add the
+name it is then reached under:
+
+```toml
+[web]
+hosts = ["laptop.your-tailnet.ts.net"]
+```
+
+It can also listen on another address itself (`peermux web --listen
+100.64.0.7:7717`, or `listen` under `[web]`), but that connection is plain
+HTTP: anyone who can read the traffic gets the link and with it your shells.
+A tailnet encrypts between its machines; a plain local network does not.
+
+`font` under `[web]` names a font for the terminal in the page, for prompts
+that need one with extra symbols; it has to be installed where the browser
+runs. xterm.js (MIT) is bundled; nothing is loaded from the internet.
 
 ## Persistence
 

@@ -5,13 +5,28 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
 <meta name="referrer" content="no-referrer">
 <title>Peermux</title>
+<link rel="icon" href="/icon.svg">
 <link rel="stylesheet" href="/vendor/xterm.css">
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
 <div id="app">
+  <header id="top" hidden>
+    <button id="home" class="plain" type="button">peermux</button>
+    <nav id="tabs"></nav>
+    <button id="add" class="plain" type="button" hidden>+</button>
+    <span class="grow"></span>
+    <select id="sessions" hidden></select>
+    <button id="agents" class="plain" type="button"></button>
+    <button id="keyboard" class="plain" type="button" hidden></button>
+  </header>
   <div id="notice" hidden></div>
-  <div id="screen"></div>
+  <main id="start" hidden></main>
+  <main id="watch" hidden></main>
+  <main id="term" hidden>
+    <div id="screen"></div>
+    <div id="keys" hidden></div>
+  </main>
 </div>
 <script src="/vendor/xterm.js"></script>
 <script src="/vendor/addon-fit.js"></script>
