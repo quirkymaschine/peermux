@@ -505,7 +505,22 @@ fn welcome_screen_and_hints_bar() {
     c.wait_for("Local shells and SSH hosts");
     c.wait_for("Continue in session 0");
     c.wait("hosts from the ssh configuration", |t| t.contains("alpha") && t.contains("beta") && t.contains("gamma") && !t.contains("example"));
-    c.wait("hints for this screen", |t| last2(t)[0].contains("Enter open") && last2(t)[1].contains(" 0 ▸0 sh "));
+    c.wait("hints for this screen", |t| {
+        last2(t)[0].contains("Enter open") && last2(t)[0].contains("C-b ? all keys") && last2(t)[1].contains(" 0 ▸0 sh ")
+    });
+
+    // The prefix works from here: prefix ? is the key list, not a ? typed
+    // into the field.
+    c.send(&format!("{PREFIX}?"));
+    c.wait("the key list from the welcome screen", |t| {
+        t.contains("after C-b:") && t.contains("break-pane") && !t.contains("Local shells and SSH hosts")
+    });
+    c.send("q");
+    c.wait("the key list closed", |t| !t.contains("after C-b:"));
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    let mut c = env.attach();
+    c.wait_for("Local shells and SSH hosts");
 
     // Typing narrows the list; Enter opens the host as a tab.
     c.send("gam");

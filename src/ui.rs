@@ -256,6 +256,7 @@ impl Ui {
                     ("Enter", msg!("hint.open")),
                     ("a-z", msg!("hint.type_host")),
                     ("Esc", msg!("hint.close")),
+                    (&format!("{} ?", self.prefix_name), msg!("hint.all_keys")),
                 ]),
             },
         }
@@ -466,6 +467,9 @@ impl Ui {
                     }
                 }
             }
+            // The prefix works from the welcome screen as from a pane: it
+            // closes the screen and the next key is a command.
+            Mode::Welcome { .. } if self.is_prefix(unit) => self.mode = Mode::Prefix,
             Mode::Welcome { mut input, mut sel } => {
                 let items = self.welcome_items(&input);
                 sel = sel.min(items.len().saturating_sub(1));
@@ -1167,7 +1171,16 @@ mod tests {
 
     #[test]
     fn welcome_screen() {
+        // The prefix is the prefix here too: it does not type into the
+        // field, it closes the screen for the command that follows.
         let mut ui = ui();
+        ui.welcome();
+        feed(&mut ui, &[b"\x02?"]);
+        assert_eq!(ui.mode, Mode::Keys { scroll: 0 });
+        ui.welcome();
+        assert_eq!(feed(&mut ui, &[b"\x02c"]), [cmd(Command::NewWindow { target: None, relative: false })]);
+        assert_eq!(ui.mode, Mode::Normal);
+        let mut ui = ui_with("");
         ui.hosts = vec!["alpha".into(), "alice".into(), "db".into()];
         ui.welcome();
         let texts = |ui: &Ui, input: &str| ui.welcome_items(input).into_iter().map(|i| i.text).collect::<Vec<_>>();
