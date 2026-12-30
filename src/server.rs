@@ -86,6 +86,8 @@ struct Pane {
     agent_spawned: bool,
     /// The agent has answered for this pane at least once.
     agent_live: bool,
+    /// How many hops of the route have their shared connection up.
+    hop: usize,
     /// Keys typed while the connection was being set up, for the shell.
     typed: Vec<u8>,
 }
@@ -325,10 +327,13 @@ impl Server {
                 if !self.current(id, seq, Stage::Starting) {
                     return;
                 }
+                let p = self.panes.get_mut(&id).unwrap();
                 if ok {
-                    self.after_master(id);
+                    p.hop += 1;
+                    self.connect_step(id);
                 } else {
-                    let argv = self.ssh.master(&self.panes[&id].route, false);
+                    let hop = p.route.prefixes()[p.hop].clone();
+                    let argv = self.ssh.master(&hop, false);
                     self.spawn_pty(id, argv, Stage::Connecting);
                     self.sync();
                 }
@@ -605,6 +610,7 @@ impl Server {
                 agent_spawned: false,
                 agent_live: false,
                 typed: Vec::new(),
+                hop: 0,
             },
         );
         id
@@ -788,12 +794,27 @@ impl Server {
             self.spawn_pty(id, shell_argv(), Stage::Local);
             return;
         }
+        p.hop = 0;
+        let label = p.route.label();
+        self.routes.extend(p.route.prefixes());
+        self.note(id, &format!("connecting to {label}"));
+        self.connect_step(id);
+    }
+
+    /// Bring up the shared connection of each hop in turn, nearest first, so
+    /// each is authenticated once and reused by everything behind it.
+    fn connect_step(&mut self, id: PaneId) {
+        let Some(p) = self.panes.get_mut(&id) else {
+            return;
+        };
+        p.pty = None;
+        let hops = p.route.prefixes();
+        if p.hop >= hops.len() {
+            return self.after_master(id);
+        }
         p.seq += 1;
         p.stage = Stage::Starting;
-        self.routes.insert(p.route.clone());
-        let (seq, argv, tx) = (p.seq, self.ssh.check(&p.route), self.tx.clone());
-        let label = p.route.label();
-        self.note(id, &format!("connecting to {label}"));
+        let (seq, argv, tx) = (p.seq, self.ssh.check(&hops[p.hop]), self.tx.clone());
         tokio::spawn(async move {
             let ok = run_quiet(&argv, Duration::from_secs(5))
                 .await
@@ -922,7 +943,10 @@ impl Server {
             return;
         };
         match (&p.stage, code) {
-            (Stage::Connecting, Some(0)) => return self.after_master(id),
+            (Stage::Connecting, Some(0)) => {
+                self.panes.get_mut(&id).unwrap().hop += 1;
+                return self.connect_step(id);
+            }
             (Stage::Connecting, _) => self.die(id, "could not connect"),
             (Stage::Ssh, c) if c != Some(0) => self.die(id, "connection lost"),
             (Stage::Local | Stage::Ssh, _) => self.close_pane(id),
@@ -1067,22 +1091,25 @@ impl Server {
         }
         link.retrying = true;
         link.backoff = (link.backoff * 2).clamp(1, 30);
-        let (delay, check, master, tx, route) = (
-            link.backoff,
-            self.ssh.check(route),
-            self.ssh.master(route, true),
-            self.tx.clone(),
-            route.clone(),
-        );
+        let steps: Vec<_> = route
+            .prefixes()
+            .iter()
+            .map(|r| (self.ssh.check(r), self.ssh.master(r, true)))
+            .collect();
+        let (delay, tx, route) = (link.backoff, self.tx.clone(), route.clone());
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(delay)).await;
-            let mut ok = run_quiet(&check, Duration::from_secs(5))
-                .await
-                .is_some_and(|(ok, _)| ok);
-            if !ok {
-                ok = run_quiet(&master, Duration::from_secs(20))
+            let mut ok = true;
+            for (check, master) in steps {
+                ok = run_quiet(&check, Duration::from_secs(5))
                     .await
-                    .is_some_and(|(ok, _)| ok);
+                    .is_some_and(|(ok, _)| ok)
+                    || run_quiet(&master, Duration::from_secs(20))
+                        .await
+                        .is_some_and(|(ok, _)| ok);
+                if !ok {
+                    break;
+                }
             }
             let _ = tx.send(Event::RetryResult { route, ok }).await;
         });

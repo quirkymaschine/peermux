@@ -81,7 +81,9 @@ impl Route {
             .into_owned()
     }
 
-    fn destination(hop: &str) -> String {
+    /// The last hop as an ssh destination.
+    pub fn destination(&self) -> String {
+        let hop = self.0.last().expect("destination of the local route");
         // `ssh host:port` is not valid; the URI form is.
         if hop.contains(':') {
             format!("ssh://{hop}")
@@ -90,30 +92,16 @@ impl Route {
         }
     }
 
-    /// Options common to every ssh invocation for this route. Everything is
-    /// passed on the command line: the user's ssh config is read by ssh but
-    /// never written by us.
-    pub fn ssh_options(&self, runtime: &Path) -> Vec<String> {
-        let mut a = vec![
-            "-o".to_string(),
-            format!("ControlPath={}", self.control_path(runtime)),
-        ];
-        if self.0.len() > 1 {
-            a.push("-J".into());
-            a.push(self.0[..self.0.len() - 1].join(","));
-        }
-        a
+    /// The route to the host this one is reached through.
+    pub fn parent(&self) -> Route {
+        Route(self.0[..self.0.len().saturating_sub(1)].to_vec())
     }
 
-    /// `[options…] extra… -- destination`
-    pub fn ssh_args(&self, runtime: &Path, extra: &[&str]) -> Vec<String> {
-        let mut a = self.ssh_options(runtime);
-        a.extend(extra.iter().map(|s| s.to_string()));
-        a.push("--".into());
-        a.push(Self::destination(
-            self.0.last().expect("ssh_args on the local route"),
-        ));
-        a
+    /// Every route on the way, nearest first, ending with this one.
+    pub fn prefixes(&self) -> Vec<Route> {
+        (1..=self.0.len())
+            .map(|n| Route(self.0[..n].to_vec()))
+            .collect()
     }
 }
 
@@ -176,17 +164,15 @@ mod tests {
     }
 
     #[test]
-    fn argv() {
+    fn paths_and_parents() {
         let rt = Path::new("/tmp/pm");
         let r = Route::parse("a>b:2200>me@c").unwrap();
-        let cp = format!("ControlPath={}", r.control_path(rt));
+        assert_eq!(r.destination(), "me@c");
+        assert_eq!(r.parent().destination(), "ssh://b:2200");
         assert_eq!(
-            r.ssh_args(rt, &["-tt"]),
-            ["-o", cp.as_str(), "-J", "a,b:2200", "-tt", "--", "me@c"]
+            r.prefixes().iter().map(Route::label).collect::<Vec<_>>(),
+            ["a", "a›b:2200", "a›b:2200›me@c"]
         );
-        let r = Route::parse("h:2222").unwrap();
-        let args = r.ssh_args(rt, &[]);
-        assert_eq!(&args[2..], ["--", "ssh://h:2222"]);
         assert_ne!(
             Route::parse("a>b").unwrap().control_path(rt),
             Route::parse("b").unwrap().control_path(rt)

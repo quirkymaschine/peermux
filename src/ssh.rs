@@ -18,6 +18,17 @@ pub struct Ssh {
     pub persist: String,
 }
 
+fn shell_quote(s: &str) -> String {
+    if !s.is_empty()
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:=@,+[]%".contains(c))
+    {
+        s.to_string()
+    } else {
+        format!("'{}'", s.replace('\'', r"'\''"))
+    }
+}
+
 impl Ssh {
     pub fn new(cfg: &Config, runtime: &Path) -> Self {
         Ssh {
@@ -27,19 +38,55 @@ impl Ssh {
         }
     }
 
-    fn argv(&self, mut args: Vec<String>) -> Vec<String> {
-        args.insert(0, self.command.clone());
-        args
+    /// Options every invocation for this route carries: its own shared
+    /// connection, and, behind a bastion, a proxy that goes through the
+    /// bastion's shared connection. Each hop is authenticated once and then
+    /// reused by everything behind it.
+    fn options(&self, r: &Route) -> Vec<String> {
+        // ssh expands % in these values.
+        let mut a = vec![
+            "-o".to_string(),
+            format!(
+                "ControlPath={}",
+                r.control_path(&self.runtime).replace('%', "%%")
+            ),
+        ];
+        if r.0.len() > 1 {
+            let parent = r.parent();
+            let mut proxy: Vec<String> = vec![shell_quote(&self.command)];
+            // One more level of % expansion applies to what is embedded.
+            proxy.extend(
+                self.options(&parent)
+                    .iter()
+                    .map(|o| shell_quote(&o.replace('%', "%%"))),
+            );
+            proxy.extend(["-o", "ControlMaster=no", "-W", "[%h]:%p", "--"].map(String::from));
+            proxy.push(shell_quote(&parent.destination()));
+            a.push("-o".into());
+            a.push(format!("ProxyCommand={}", proxy.join(" ")));
+        }
+        a
+    }
+
+    /// `ssh [options…] extra… -- destination [remote command]`
+    pub fn argv(&self, r: &Route, extra: &[&str], remote: Option<&str>) -> Vec<String> {
+        let mut a = vec![self.command.clone()];
+        a.extend(self.options(r));
+        a.extend(extra.iter().map(|s| s.to_string()));
+        a.push("--".into());
+        a.push(r.destination());
+        a.extend(remote.map(str::to_string));
+        a
     }
 
     /// Is the shared connection for this route up?
     pub fn check(&self, r: &Route) -> Vec<String> {
-        self.argv(r.ssh_args(&self.runtime, &["-O", "check"]))
+        self.argv(r, &["-O", "check"], None)
     }
 
     /// Close the shared connection.
     pub fn exit(&self, r: &Route) -> Vec<String> {
-        self.argv(r.ssh_args(&self.runtime, &["-O", "exit"]))
+        self.argv(r, &["-O", "exit"], None)
     }
 
     /// Bring up the shared connection and return once authenticated. Run on a
@@ -50,22 +97,21 @@ impl Ssh {
         if batch {
             extra.extend(["-o", "BatchMode=yes"]);
         }
-        self.argv(r.ssh_args(&self.runtime, &extra))
+        self.argv(r, &extra, None)
     }
 
     /// An interactive login shell over the shared connection.
     pub fn shell(&self, r: &Route) -> Vec<String> {
-        self.argv(r.ssh_args(&self.runtime, &["-o", "ControlMaster=no", "-tt"]))
+        self.argv(r, &["-o", "ControlMaster=no", "-tt"], None)
     }
 
     /// A non-interactive remote command over the shared connection.
     pub fn exec(&self, r: &Route, remote: &str) -> Vec<String> {
-        let mut a = r.ssh_args(
-            &self.runtime,
+        self.argv(
+            r,
             &["-o", "ControlMaster=no", "-o", "BatchMode=yes", "-T"],
-        );
-        a.push(remote.to_string());
-        self.argv(a)
+            Some(remote),
+        )
     }
 
     pub fn agent(&self, r: &Route, flag: &str) -> Vec<String> {
@@ -97,27 +143,26 @@ pub async fn run_quiet(argv: &[String], timeout: Duration) -> Option<(bool, Stri
 mod tests {
     use super::*;
 
-    #[test]
-    fn argv_shapes() {
-        let s = Ssh {
+    fn ssh() -> Ssh {
+        Ssh {
             command: "ssh".into(),
             runtime: "/tmp/pm".into(),
             persist: "10m".into(),
-        };
-        let r = Route::parse("bastion>db").unwrap();
+        }
+    }
+
+    #[test]
+    fn argv_shapes() {
+        let s = ssh();
+        let r = Route::parse("db").unwrap();
         let cp = format!("ControlPath={}", r.control_path(Path::new("/tmp/pm")));
-        assert_eq!(
-            s.check(&r),
-            ["ssh", "-o", &cp, "-J", "bastion", "-O", "check", "--", "db"]
-        );
+        assert_eq!(s.check(&r), ["ssh", "-o", &cp, "-O", "check", "--", "db"]);
         assert_eq!(
             s.master(&r, false),
             [
                 "ssh",
                 "-o",
                 &cp,
-                "-J",
-                "bastion",
                 "-o",
                 "ControlMaster=auto",
                 "-o",
@@ -134,8 +179,6 @@ mod tests {
                 "ssh",
                 "-o",
                 &cp,
-                "-J",
-                "bastion",
                 "-o",
                 "ControlMaster=no",
                 "-tt",
@@ -146,5 +189,60 @@ mod tests {
         let a = s.agent(&r, "--probe");
         assert!(a.last().unwrap().ends_with("peermux --probe"));
         assert_eq!(a[a.len() - 2], "db");
+        assert_eq!(
+            s.shell(&Route::parse("h:2222").unwrap()).last().unwrap(),
+            "ssh://h:2222"
+        );
+    }
+
+    #[test]
+    fn a_hop_goes_through_its_parents_shared_connection() {
+        let s = ssh();
+        let rt = Path::new("/tmp/pm");
+        let (a, ab, abc) = (
+            Route::parse("a").unwrap(),
+            Route::parse("a>b").unwrap(),
+            Route::parse("a>b>c").unwrap(),
+        );
+        let cp = |r: &Route| format!("ControlPath={}", r.control_path(rt));
+        let proxy_b = format!(
+            "ProxyCommand=ssh -o {} -o ControlMaster=no -W [%h]:%p -- a",
+            cp(&a)
+        );
+        assert_eq!(
+            s.shell(&ab),
+            [
+                "ssh",
+                "-o",
+                &cp(&ab),
+                "-o",
+                &proxy_b,
+                "-o",
+                "ControlMaster=no",
+                "-tt",
+                "--",
+                "b"
+            ]
+        );
+        // Two levels: the inner proxy is quoted, and its % doubled so that
+        // only the innermost ssh expands them.
+        let inner = format!(
+            "ProxyCommand=ssh -o {} -o ControlMaster=no -W [%%h]:%%p -- a",
+            cp(&a)
+        );
+        let proxy_c = format!(
+            "ProxyCommand=ssh -o {} -o '{}' -o ControlMaster=no -W [%h]:%p -- b",
+            cp(&ab),
+            inner
+        );
+        assert_eq!(s.shell(&abc)[4], proxy_c);
+    }
+
+    #[test]
+    fn quoting() {
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), r"'it'\''s'");
+        assert_eq!(shell_quote("/usr/bin/ssh"), "/usr/bin/ssh");
+        assert_eq!(shell_quote(""), "''");
     }
 }

@@ -37,16 +37,12 @@ pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
     let cfg = Config::load()?;
     let ssh = Ssh::new(&cfg, &runtime_dir()?);
     // Interactive on purpose: ssh may need to ask for a password here.
-    let base = |extra: &[&str], remote: &str| {
-        let mut a = route.ssh_args(&ssh.runtime, extra);
-        a.push(remote.to_string());
-        a
-    };
     let persist = format!("ControlPersist={}", ssh.persist);
     let shared = ["-o", "ControlMaster=auto", "-o", persist.as_str()];
+    let base = |remote: &str| ssh.argv(&route, &shared, Some(remote))[1..].to_vec();
 
     let out = tokio::process::Command::new(&ssh.command)
-        .args(base(&shared, "uname -sm"))
+        .args(base("uname -sm"))
         .stdin(Stdio::inherit())
         .stderr(Stdio::inherit())
         .output()
@@ -75,7 +71,7 @@ pub async fn install(target: &str, binary: Option<PathBuf>) -> Result<()> {
         std::fs::File::open(&binary).with_context(|| format!("opening {}", binary.display()))?;
     let remote = r#"set -e; mkdir -p "$HOME/.local/bin"; cat > "$HOME/.local/bin/peermux.new"; chmod 755 "$HOME/.local/bin/peermux.new"; mv "$HOME/.local/bin/peermux.new" "$HOME/.local/bin/peermux"; "$HOME/.local/bin/peermux" agent --probe"#;
     let out = tokio::process::Command::new(&ssh.command)
-        .args(base(&shared, &format!("sh -c '{remote}'")))
+        .args(base(&format!("sh -c '{remote}'")))
         .stdin(Stdio::from(file))
         .stderr(Stdio::inherit())
         .output()

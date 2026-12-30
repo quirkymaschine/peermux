@@ -288,17 +288,25 @@ fn ssh_tab_and_tab_from_there() {
     // A tab from here: `db` as reached from alpha, i.e. through it.
     c.send(&format!("{PREFIX}Fdb\r"));
     c.wait_for("db password:");
+    assert!(!c.text().contains("alpha password:"));
     c.send("secret\r");
     c.wait_for("\"alpha›db\" ssh");
     c.send("echo on-$FAKE_HOST-$((1+1))\r");
     c.wait_for("on-db-2");
     assert!(c.status().contains("2:alpha›db*"), "{}", c.status());
+    // db is reached through alpha's shared connection, which was not
+    // authenticated a second time.
+    let log = env.ssh_log();
     assert!(
-        env.ssh_log()
-            .lines()
-            .any(|l| l.contains("-J alpha ") && l.ends_with("-tt -- db")),
-        "{}",
-        env.ssh_log()
+        log.lines().any(|l| l.contains("ProxyCommand=")
+            && l.contains("-W [%h]:%p -- alpha")
+            && l.ends_with("-tt -- db")),
+        "{log}"
+    );
+    assert_eq!(
+        log.lines().filter(|l| l.ends_with("-fN -- alpha")).count(),
+        1,
+        "{log}"
     );
 
     // Wrong password: the pane stays, and Enter tries again.
