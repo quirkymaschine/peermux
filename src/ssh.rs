@@ -8,8 +8,10 @@ use std::process::Stdio;
 use std::time::Duration;
 
 /// Runs the remote peermux as an agent, wherever it is installed. `$@` is the
-/// agent's flags.
-const REMOTE_AGENT: &str = r#"sh -c 'for p in peermux "$HOME/.local/bin/peermux" "$HOME/.cargo/bin/peermux"; do if command -v "$p" >/dev/null 2>&1; then exec "$p" agent "$@"; fi; done; exit 127' peermux"#;
+/// agent's flags. `exec` twice, so the agent is the process ssh started and
+/// not the grandchild of a login shell that waits for it (dash does not
+/// replace itself for a last command; bash and zsh do).
+const REMOTE_AGENT: &str = r#"exec sh -c 'for p in peermux "$HOME/.local/bin/peermux" "$HOME/.cargo/bin/peermux"; do if command -v "$p" >/dev/null 2>&1; then exec "$p" agent "$@"; fi; done; exit 127' peermux"#;
 
 #[derive(Clone)]
 pub struct Ssh {
