@@ -1,0 +1,15 @@
+:root {
+  color-scheme: dark;
+  --bg: #1c1c1c;
+  --bar: #303030;
+  --tab: #4e4e4e;
+  --fg: #bcbcbc;
+  --accent: #5fafff;
+  --warn: #ffd75f;
+}
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.4 system-ui, sans-serif; }
+#app { display: flex; flex-direction: column; height: 100dvh; }
+#screen { flex: 1; min-height: 0; padding: 2px; }
+#screen .xterm { height: 100%; }
+#notice { padding: 0.6em 1em; background: var(--bar); color: var(--warn); }

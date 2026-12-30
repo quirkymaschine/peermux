@@ -34,6 +34,7 @@ pub struct Config {
     pub ssh: Ssh,
     pub osc: Osc,
     pub control: Control,
+    pub web: Web,
     /// Additions to the default table; an empty command unbinds the key.
     pub keys: BTreeMap<String, String>,
 }
@@ -72,6 +73,23 @@ pub struct Control {
     pub session: String,
 }
 
+/// `peermux web`.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct Web {
+    /// The address and port it listens on.
+    pub listen: String,
+    /// Names it is reached under besides that address, such as a name a
+    /// proxy in front of it has.
+    pub hosts: Vec<String>,
+}
+
+impl Default for Web {
+    fn default() -> Self {
+        Web { listen: "127.0.0.1:7717".into(), hosts: Vec::new() }
+    }
+}
+
 impl Default for Control {
     fn default() -> Self {
         Control { all_panes: false, session: "agent".into() }
@@ -93,6 +111,7 @@ impl Default for Config {
             ssh: Ssh::default(),
             osc: Osc::default(),
             control: Control::default(),
+            web: Web::default(),
             keys: BTreeMap::new(),
         }
     }

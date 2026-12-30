@@ -286,7 +286,6 @@ pub enum In {
     /// The screen has this size now.
     Resize { rows: u16, cols: u16 },
     /// A command, as typed at the command prompt.
-    #[allow(dead_code)] // for the web client
     Command(String),
 }
 
@@ -296,6 +295,8 @@ pub enum Out {
     Bytes(Vec<u8>),
     /// For the clipboard.
     Copy(String),
+    /// Which session and tabs there are now, when asked for.
+    View(serde_json::Value),
 }
 
 pub struct Opts {
@@ -305,6 +306,8 @@ pub struct Opts {
     pub welcome: bool,
     /// Draw the hints bar.
     pub hints: bool,
+    /// Say which session and tabs there are whenever that changes.
+    pub summary: bool,
     pub rows: u16,
     pub cols: u16,
     pub session: SessionReq,
@@ -391,10 +394,11 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
                 stdout.flush()?;
             }
             Out::Copy(text) => copy_out(&cfg, text)?,
+            Out::View(_) => {}
         }
         Ok(())
     };
-    let opts = Opts { kitty: info.kitty, welcome: welcome && cfg.welcome, hints: cfg.hints, rows, cols, session };
+    let opts = Opts { kitty: info.kitty, welcome: welcome && cfg.welcome, hints: cfg.hints, summary: false, rows, cols, session };
     let bye = drive(&cfg, stream, in_rx, &mut sink, opts).await;
     drop(restore);
     println!("{}", bye?);
@@ -412,12 +416,16 @@ pub async fn drive(
 ) -> Result<String> {
     let (mut rd, mut wr) = stream.into_split();
     let frame = Frame::default();
-    // A fixed viewport: the size is what we are told, never asked of a tty.
-    let area = |rows: u16, cols: u16| Rect::new(0, 0, cols, rows);
-    let mut terminal = ratatui::Terminal::with_options(
-        ratatui::backend::CrosstermBackend::new(frame.clone()),
-        ratatui::TerminalOptions { viewport: ratatui::Viewport::Fixed(area(opts.rows, opts.cols)) },
-    )?;
+    // A fixed viewport: the size is what we are told, never asked of a tty
+    // (there may be none). A new size is a new one of these, on a cleared
+    // screen: resizing one in place would ask the tty how large it is.
+    let screen = |rows: u16, cols: u16| {
+        ratatui::Terminal::with_options(
+            ratatui::backend::CrosstermBackend::new(frame.clone()),
+            ratatui::TerminalOptions { viewport: ratatui::Viewport::Fixed(Rect::new(0, 0, cols, rows)) },
+        )
+    };
+    let mut terminal = screen(opts.rows, opts.cols)?;
     let hello =
         C2S::Hello { proto: PROTO_VERSION, rows: server_rows(opts.hints, opts.rows), cols: opts.cols, kitty: opts.kitty, session: opts.session };
     write_frame(&mut wr, &hello).await?;
@@ -440,6 +448,7 @@ pub async fn drive(
         ui.welcome();
     }
     let mut outer = OUTER_OFF;
+    let mut summary = serde_json::Value::Null;
     let mut scanner = Scanner::default();
     let mut effects = Vec::new();
     let mut repeat_seq = ui.repeat_seq;
@@ -458,7 +467,8 @@ pub async fn drive(
                     }
                 }
                 Some(In::Resize { rows, cols }) => {
-                    terminal.resize(area(rows, cols))?;
+                    terminal = screen(rows, cols)?;
+                    frame.0.lock().unwrap().extend_from_slice(b"\x1b[2J");
                     ui.screen_cols = Some(cols);
                     effects.push(Effect::Send(C2S::Resize { rows: server_rows(opts.hints, rows), cols }));
                 }
@@ -514,6 +524,16 @@ pub async fn drive(
         }
         if !out.is_empty() {
             sink(Out::Bytes(out))?;
+        }
+        if opts.summary {
+            let v = &ui.view;
+            let windows: Vec<_> = v.windows.iter().map(|w| serde_json::json!({ "index": w.index, "name": w.name, "active": w.active })).collect();
+            let sessions: Vec<_> = v.sessions.iter().map(|s| &s.name).collect();
+            let now = serde_json::json!({ "session": v.session, "sessions": sessions, "windows": windows, "zoomed": v.zoomed });
+            if now != summary {
+                summary = now.clone();
+                sink(Out::View(now))?;
+            }
         }
     }
     Ok(bye)

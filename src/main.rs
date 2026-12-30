@@ -19,6 +19,7 @@ mod ssh;
 mod term;
 mod ui;
 mod util;
+mod web;
 mod words;
 
 use clap::{Parser, Subcommand};
@@ -166,6 +167,17 @@ enum Cmd {
     /// Context Protocol server on standard input and output, for AI
     /// clients.
     Mcp,
+    /// Serve peermux to a browser: the same sessions, tabs and keys. It
+    /// prints the link to open; whoever has the link has your shells.
+    Web {
+        /// The address and port to listen on, instead of `[web] listen`
+        /// (127.0.0.1:7717).
+        #[arg(long, value_name = "ADDR:PORT")]
+        listen: Option<String>,
+        /// Make a new secret: links printed before stop working.
+        #[arg(long)]
+        new_token: bool,
+    },
     /// Stop the server and everything in it.
     KillServer,
     /// Copy peermux to a host so its panes survive disconnects.
@@ -242,6 +254,7 @@ async fn main() {
             Some(AliasCmd::Mv { old, new }) => alias::Cli::Rename { old, new },
         }),
         Cmd::Mcp => mcp::serve(&cli.name).await,
+        Cmd::Web { listen, new_token } => web::serve(&cli.name, listen, new_token).await,
         Cmd::KillServer => client::kill_server(&cli.name).await,
         Cmd::Install { target, binary } => install::install(&target, binary).await,
         Cmd::Server => server::run(&cli.name).await,

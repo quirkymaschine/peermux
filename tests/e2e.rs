@@ -1071,6 +1071,184 @@ fn mcp_server_over_pipes() {
     }
 }
 
+/// One HTTP request on its own connection: status, headers, body.
+fn http(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &str) -> (u16, String, String) {
+    let mut s = std::net::TcpStream::connect(addr).unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nConnection: close\r\nContent-Length: {}\r\n", body.len());
+    for (name, value) in headers {
+        req += &format!("{name}: {value}\r\n");
+    }
+    s.write_all(format!("{req}\r\n{body}").as_bytes()).unwrap();
+    let mut got = String::new();
+    s.read_to_string(&mut got).unwrap();
+    let (head, body) = got.split_once("\r\n\r\n").unwrap_or((&got, ""));
+    let status = head.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+    (status, head.to_ascii_lowercase(), body.to_string())
+}
+
+#[test]
+fn web_ui() {
+    use std::io::{BufRead, BufReader};
+    use tungstenite::client::IntoClientRequest;
+    let env = Env::new(QUIET);
+    env.touch("known.alpha");
+    let mut child = std::process::Command::new(BIN)
+        .args(["web", "--listen", "127.0.0.1:0"])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", env.dir.join("home"))
+        .env("PEERMUX_RUNTIME_DIR", env.dir.join("rt"))
+        .env("PEERMUX_CONFIG", env.dir.join("config.toml"))
+        .env("PEERMUX_STATE_DIR", env.dir.join("state"))
+        .env("FAKE_SSH_DIR", env.dir.join("ssh"))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+    let link = line.trim().strip_prefix("peermux web: http://").unwrap_or_else(|| panic!("{line:?}"));
+    let (addr, token) = link.split_once("/#token=").unwrap();
+    let origin = format!("http://{addr}");
+    // The secret is kept for the user alone.
+    use std::os::unix::fs::PermissionsExt;
+    let kept = env.dir.join("state/web-token");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), token);
+    assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
+
+    // The page is there for anyone who asks under the right name...
+    let (status, head, body) = http(addr, "GET", "/", &[("Host", addr)], "");
+    assert!(status == 200 && body.contains("/app.js") && head.contains("content-security-policy: default-src 'self'"), "{status} {head}");
+    assert_eq!(http(addr, "GET", "/vendor/xterm.js", &[("Host", addr)], "").0, 200);
+    // ...and nothing under another: a name someone pointed at this address.
+    assert_eq!(http(addr, "GET", "/", &[("Host", "evil.example")], "").0, 403);
+    assert_eq!(http(addr, "GET", "/", &[], "").0, 403);
+    // Nothing else without signing in.
+    let (status, _, body) = http(addr, "GET", "/api/state", &[("Host", addr)], "");
+    assert!(status == 401 && body.contains("open the link"), "{status} {body}");
+    assert_eq!(http(addr, "GET", "/ws", &[("Host", addr), ("Origin", &origin)], "").0, 401);
+    assert_eq!(http(addr, "GET", "/api/pane/0", &[("Host", addr)], "").0, 401);
+
+    // Signing in: the secret, from the page itself.
+    let good = format!(r#"{{"token":"{token}"}}"#);
+    let wrong = format!(r#"{{"token":"{}"}}"#, "0".repeat(64));
+    assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &wrong).0, 403);
+    assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", "http://evil.example")], &good).0, 403);
+    assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr)], &good).0, 403);
+    let (status, head, _) = http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &good);
+    assert_eq!(status, 200, "{head}");
+    let cookie = head.lines().find_map(|l| l.strip_prefix("set-cookie: ")).unwrap();
+    assert!(cookie.contains("httponly") && cookie.contains("samesite=strict"), "{cookie}");
+    let cookie = cookie.split(';').next().unwrap().to_string();
+    let signed = [("Host", addr), ("Cookie", cookie.as_str())];
+    let signed_ours = [("Host", addr), ("Cookie", cookie.as_str()), ("Origin", origin.as_str())];
+    let parsed = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}")) };
+
+    // Signed in. No server yet: no sessions.
+    let (status, _, body) = http(addr, "GET", "/api/state", &signed, "");
+    assert!(status == 200 && parsed(&body)["sessions"] == serde_json::json!([]), "{status} {body}");
+    // A terminal is not for another site's page, cookie or not.
+    assert_eq!(http(addr, "GET", "/ws", &signed, "").0, 403);
+    assert_eq!(http(addr, "GET", "/ws", &[("Host", addr), ("Cookie", &cookie), ("Origin", "http://evil.example")], "").0, 403);
+    assert_eq!(http(addr, "POST", "/api/alias", &signed, r#"{"op":"add","name":"w","target":"alpha"}"#).0, 403);
+
+    // Aliases.
+    let aliases = env.dir.join("aliases.toml");
+    assert_eq!(http(addr, "POST", "/api/alias", &signed_ours, r#"{"op":"add","name":"w1","target":"alpha>beta"}"#).0, 200);
+    let (status, _, body) = http(addr, "POST", "/api/alias", &signed_ours, r#"{"op":"add","name":"w1","target":"gamma"}"#);
+    assert!(status == 400 && body.contains("already"), "{status} {body}");
+    assert_eq!(http(addr, "POST", "/api/alias", &signed_ours, r#"{"op":"rename","name":"w1","to":"w2"}"#).0, 200);
+    assert!(std::fs::read_to_string(&aliases).unwrap().contains("w2"));
+    let (_, _, body) = http(addr, "GET", "/api/state", &signed, "");
+    assert_eq!(parsed(&body)["aliases"][0]["target"], "+w2", "{body}");
+    assert_eq!(http(addr, "POST", "/api/alias", &signed_ours, r#"{"op":"delete","name":"w2"}"#).0, 200);
+    assert!(!std::fs::read_to_string(&aliases).unwrap().contains("w2"));
+    assert_eq!(http(addr, "POST", "/api/alias", &signed_ours, r#"{"op":"explode"}"#).0, 400);
+
+    // A terminal: the client, over a WebSocket. It starts the server.
+    let mut req = format!("ws://{addr}/ws?rows=24&cols=80").into_client_request().unwrap();
+    req.headers_mut().insert("Origin", origin.parse().unwrap());
+    req.headers_mut().insert("Cookie", cookie.parse().unwrap());
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let (mut ws, _) = tungstenite::client(req, stream).unwrap();
+    let mut screen = vt100::Parser::new(24.try_into().unwrap(), 80.try_into().unwrap(), 0);
+    let mut views: Vec<serde_json::Value> = Vec::new();
+    let until = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>,
+                 screen: &mut vt100::Parser,
+                 views: &mut Vec<serde_json::Value>,
+                 done: &dyn Fn(&str, &[serde_json::Value]) -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = screen.screen().contents();
+            if done(&text, views) {
+                return;
+            }
+            assert!(Instant::now() < end, "not reached; screen:\n{text}\nviews: {views:?}");
+            match ws.read() {
+                Ok(tungstenite::Message::Binary(b)) => screen.process(&b),
+                Ok(tungstenite::Message::Text(t)) => views.push(serde_json::from_str(t.as_str()).unwrap()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => panic!("{e}; screen:\n{text}\nviews: {views:?}"),
+            }
+        }
+    };
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.contains(" 0 ▸0 sh ") && text.contains("$"));
+    ws.send(tungstenite::Message::binary(b"echo web-$((20+3))\r".to_vec())).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.contains("web-23"));
+    // The page is told which tabs there are, and can say a command.
+    assert_eq!(views.last().unwrap()["view"]["windows"], serde_json::json!([{ "index": 0, "name": "sh", "active": true }]));
+    ws.send(tungstenite::Message::text(r#"{"type":"command","text":"new-window"}"#)).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, views| {
+        text.contains(" 0 ·0 sh ▸1 sh ") && views.last().unwrap()["view"]["windows"][1]["active"] == true
+    });
+    ws.send(tungstenite::Message::text(r#"{"type":"command","text":"select-window -t 0"}"#)).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.contains(" 0 ▸0 sh ·1 sh ") && text.contains("web-23"));
+    // The prefix keys, as in a terminal.
+    ws.send(tungstenite::Message::binary(format!("{PREFIX}n").into_bytes())).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.contains(" 0 ·0 sh ▸1 sh "));
+    // A new size.
+    ws.send(tungstenite::Message::text(r#"{"type":"resize","rows":30,"cols":100}"#)).unwrap();
+    screen.set_size(30.try_into().unwrap(), 100.try_into().unwrap());
+    ws.send(tungstenite::Message::binary(b"stty size\r".to_vec())).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.contains("29 100"));
+
+    // Panes of outside programs can be read and closed from the page; the
+    // user's own cannot, this way.
+    let (code, out, err) = run_plain(&env, &["open", "--detached", "alpha"]);
+    assert_eq!(code, 0, "{err}");
+    let pane = out.trim().trim_start_matches('%').to_string();
+    let (_, _, body) = http(addr, "GET", "/api/state", &signed, "");
+    let state = parsed(&body);
+    assert_eq!(state["sessions"].as_array().unwrap().len(), 2, "{body}");
+    let own = state["sessions"][0]["windows"][0]["panes"][0]["id"].as_u64().unwrap();
+    let (status, _, body) = http(addr, "GET", &format!("/api/pane/{pane}"), &signed, "");
+    assert!(status == 200 && parsed(&body)["text"].is_string(), "{status} {body}");
+    assert_eq!(http(addr, "GET", &format!("/api/pane/{own}"), &signed, "").0, 400);
+    assert_eq!(http(addr, "DELETE", &format!("/api/pane/{own}"), &signed_ours, "").0, 400);
+    assert_eq!(http(addr, "DELETE", &format!("/api/pane/{pane}"), &signed, "").0, 403);
+    assert_eq!(http(addr, "DELETE", &format!("/api/pane/{pane}"), &signed_ours, "").0, 200);
+    assert_eq!(http(addr, "GET", &format!("/api/pane/{pane}"), &signed, "").0, 400);
+    assert_eq!(http(addr, "GET", "/api/pane/x", &signed, "").0, 400);
+    assert_eq!(http(addr, "GET", "/nothing", &signed, "").0, 404);
+
+    // Detaching says goodbye and closes the connection.
+    ws.send(tungstenite::Message::binary(format!("{PREFIX}d").into_bytes())).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|_, views| views.last().is_some_and(|v| v["type"] == "bye"));
+
+    // Too many wrong secrets: no more tries for a while, not even a right one.
+    for _ in 0..9 {
+        assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &wrong).0, 403);
+    }
+    assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &good).0, 429);
+
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(run_plain(&env, &["kill-server"]).0, 0);
+}
+
 #[test]
 fn messages_in_another_language() {
     let env = Env::new("");
