@@ -21,6 +21,9 @@ repeat_time = 500
 command = "ssh"              # the ssh binary; your ~/.ssh/config applies as usual
 control_persist = "10m"      # how long an idle shared connection is kept
 agent = true                 # use the remote agent on hosts that have peermux
+reconnect = true             # a plain ssh pane that loses its connection tries again by itself
+retry_first = 1              # seconds before the first retry; the wait doubles each time...
+retry_max = 30               # ...up to this many seconds (agent panes use the same timing)
 
 [osc]
 # Panes on these routes (as shown in the status line, e.g. "bastion›db",

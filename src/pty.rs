@@ -57,7 +57,8 @@ impl Pty {
             let _ = done_tx.send(());
         });
         std::thread::spawn(move || {
-            let code = child.wait().ok().map(|s| s.exit_code());
+            // No code for a child that a signal ended.
+            let code = child.wait().ok().filter(|s| s.signal().is_none()).map(|s| s.exit_code());
             let _ = done_rx.recv_timeout(Duration::from_millis(300));
             on_exit(code);
         });

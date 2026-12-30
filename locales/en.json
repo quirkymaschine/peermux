@@ -86,6 +86,7 @@
   "pane.could_not_connect": "could not connect",
   "pane.link_lost": "connection lost; reconnecting (Enter to retry now)",
   "pane.note": "[peermux: {message}]",
+  "pane.reconnected": "reconnected; this is a new shell",
   "pane.reconnect_hint": "{reason} — press Enter to reconnect",
   "pane.session_gone": "the remote session is gone",
   "prompt.index": "(index)",

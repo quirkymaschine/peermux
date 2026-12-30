@@ -133,8 +133,12 @@ directory), so further panes on a host open at once.
 ## Persistence
 
 The local server keeps everything while you detach (`prefix d`) and reattach
-(`peermux`). A plain SSH pane dies with its connection (it stays on screen;
-Enter reconnects). On a host that has `peermux` installed (`peermux install
+(`peermux`). A plain SSH pane loses its shell with its connection: the pane
+stays on screen, shows `reconnecting`, tries again by itself (after
+`retry_first` seconds, doubling up to `retry_max`; Enter tries at once and
+can ask for a password) and gets a new shell when the host answers, with a
+line in the pane saying so.
+`[ssh] reconnect = false` makes it wait for Enter instead. On a host that has `peermux` installed (`peermux install
 <host>`, or any `peermux` on its PATH, `~/.local/bin` or `~/.cargo/bin`), panes
 are held by an agent there: when the link drops the pane shows `reconnecting`
 and comes back with its screen and shell intact. The status line shows which

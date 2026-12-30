@@ -44,6 +44,12 @@ pub struct Ssh {
     pub control_persist: String,
     /// Use the remote agent when a host has one.
     pub agent: bool,
+    /// A plain ssh pane whose connection is lost tries again by itself.
+    pub reconnect: bool,
+    /// Seconds before the first retry and the most between two; the wait
+    /// doubles from one to the other.
+    pub retry_first: u64,
+    pub retry_max: u64,
 }
 
 #[derive(Deserialize, Debug, Clone, Default)]
@@ -75,7 +81,7 @@ impl Default for Config {
 
 impl Default for Ssh {
     fn default() -> Self {
-        Ssh { command: "ssh".into(), control_persist: "10m".into(), agent: true }
+        Ssh { command: "ssh".into(), control_persist: "10m".into(), agent: true, reconnect: true, retry_first: 1, retry_max: 30 }
     }
 }
 
@@ -244,6 +250,7 @@ mod tests {
         assert_eq!((c.hints, c.welcome), (d.hints, d.welcome));
         assert_eq!((c.repeat, c.repeat_time), (d.repeat, d.repeat_time));
         assert_eq!((c.ssh.command, c.ssh.control_persist, c.ssh.agent), (d.ssh.command, d.ssh.control_persist, d.ssh.agent));
+        assert_eq!((c.ssh.reconnect, c.ssh.retry_first, c.ssh.retry_max), (d.ssh.reconnect, d.ssh.retry_first, d.ssh.retry_max));
         // Every default binding is a command that parses.
         for (key, cmd) in Config::default().bindings() {
             assert!(crate::command::parse_str(&cmd).is_ok(), "{key}: {cmd}");

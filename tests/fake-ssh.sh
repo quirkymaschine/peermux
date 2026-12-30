@@ -34,6 +34,7 @@ case $mode in
     [ -e "$FAKE_SSH_DIR/master.$dest" ] || { echo "no connection to $dest"; exit 255; }
     export FAKE_HOST="$dest"
     if [ $# -eq 0 ]; then
+      echo $$ > "$FAKE_SSH_DIR/shell.$dest.pid"
       exec /bin/sh
     fi
     # A host may claim to be another kind of machine.

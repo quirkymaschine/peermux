@@ -40,15 +40,11 @@ impl Env {
         }
         std::fs::set_permissions(dir.join("rt"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let shim = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake-ssh.sh");
-        std::fs::write(
-            dir.join("config.toml"),
-            format!(
-                "{}{}\n[ssh]\ncommand = '{shim}'\n",
-                if config.contains("welcome") { "" } else { QUIET },
-                config.replace("@DIR@", &dir.to_string_lossy())
-            ),
-        )
-        .unwrap();
+        let ssh = format!("[ssh]\ncommand = '{shim}'\n");
+        let config = config.replace("@DIR@", &dir.to_string_lossy());
+        // A test's own [ssh] settings go into the same table.
+        let config = if config.contains("[ssh]\n") { config.replace("[ssh]\n", &ssh) } else { format!("{config}\n{ssh}") };
+        std::fs::write(dir.join("config.toml"), format!("{}{config}", if config.contains("welcome") { "" } else { QUIET })).unwrap();
         Env { dir, real: false, kitty: false }
     }
 
@@ -431,6 +427,65 @@ fn agent_pane_survives_a_dropped_link() {
 }
 
 #[test]
+fn plain_ssh_pane_reconnects_by_itself() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.send(&format!("{PREFIX}Splain\r"));
+    c.wait_for("plain password:");
+    c.send("secret\r");
+    c.wait_for("plain ● ssh");
+    c.send("MARK=old; echo up-$((1+1))\r");
+    c.wait_for("up-2");
+
+    // The connection goes: the pane says so and keeps trying.
+    env.touch("down");
+    std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
+    let pid = std::fs::read_to_string(env.dir.join("ssh/shell.plain.pid")).unwrap();
+    std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+    c.wait_for("plain ● reconnecting");
+    c.wait_for("connection lost; reconnecting");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(c.status().contains("reconnecting"), "{}", c.status());
+
+    // The host is back: a new shell in the same pane, under what was there.
+    std::fs::remove_file(env.dir.join("ssh/down")).unwrap();
+    c.wait_for("plain ● ssh");
+    c.wait_for("reconnected; this is a new shell");
+    c.send("echo shell-${MARK:-new}\r");
+    c.wait_for("shell-new");
+    assert!(c.text().contains("up-2"), "{}", c.text());
+
+    // A shell that ends by itself closes the pane, whatever its last
+    // command returned: that is not a lost connection.
+    c.send("false\r");
+    c.send("exit\r");
+    c.wait("the pane closed", |t| t.contains(" 0 ▸0 sh ") && !t.lines().last().unwrap_or("").contains("plain"));
+}
+
+#[test]
+fn plain_ssh_pane_waits_for_enter_when_told_to() {
+    let env = Env::new("[ssh]\nreconnect = false\n");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.send(&format!("{PREFIX}Splain\r"));
+    c.wait_for("plain password:");
+    c.send("secret\r");
+    c.wait_for("plain ● ssh");
+    std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
+    let pid = std::fs::read_to_string(env.dir.join("ssh/shell.plain.pid")).unwrap();
+    std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+    c.wait_for("plain ● dead");
+    c.wait_for("connection lost — press Enter to reconnect");
+    std::thread::sleep(Duration::from_millis(2500));
+    assert!(c.status().contains("dead"), "{}", c.status());
+    c.send("\r");
+    c.wait_for("plain ● ssh");
+    c.send("echo back-$((1+1))\r");
+    c.wait_for("back-2");
+}
+
+#[test]
 fn welcome_screen_and_hints_bar() {
     let env = Env::new("welcome = true\nhints = true\n");
     std::fs::create_dir_all(env.dir.join("home/.ssh/config.d")).unwrap();
@@ -808,6 +863,55 @@ fn install_copies_the_binary_and_checks_it_runs() {
             .env("PEERMUX_STATE_DIR", env.dir.join("state"));
         assert!(!cmd.output().unwrap().status.success());
     }
+}
+
+/// Against a real host, without the agent: the pane loses its shell with the
+/// connection and gets a new one by itself.
+/// `PEERMUX_TEST_HOST=user@host cargo test -- --ignored real_reconnect`.
+#[test]
+#[ignore]
+fn real_reconnect() {
+    let host = std::env::var("PEERMUX_TEST_HOST").expect("set PEERMUX_TEST_HOST");
+    let state = |c: &Client, s: &str| {
+        let want = format!(" {s}");
+        c.wait(s, |t| t.lines().last().unwrap_or("").trim_end().ends_with(&want));
+    };
+    let env = Env::real();
+    let path = env.dir.join("config.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    let config =
+        if config.contains("[ssh]\n") { config.replace("[ssh]\n", "[ssh]\nagent = false\n") } else { format!("{config}[ssh]\nagent = false\n") };
+    std::fs::write(&path, config).unwrap();
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 ");
+    c.send(&format!("{PREFIX}S{host}\r"));
+    state(&c, "ssh");
+    c.send("KEEP=kept; echo one-$((1+1))-$SSH_CONNECTION\r");
+    c.wait("a remote shell", |t| t.contains("one-2-"));
+
+    let control = std::fs::read_dir(env.dir.join("rt"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.file_name().unwrap().to_string_lossy().starts_with("cm-"))
+        .expect("a control socket");
+    let ssh = std::env::var("PEERMUX_TEST_SSH").unwrap_or_else(|_| "ssh".into());
+    let ok = std::process::Command::new(ssh)
+        .args(["-o", &format!("ControlPath={}", control.display()), "-O", "exit", "--", &host])
+        .output()
+        .unwrap()
+        .status
+        .success();
+    assert!(ok, "could not close the shared connection");
+    c.wait_for("connection lost; reconnecting");
+    state(&c, "ssh");
+    c.wait_for("reconnected; this is a new shell");
+    c.send("echo shell-${KEEP:-new}\r");
+    c.wait_for("shell-new");
+    assert!(c.text().contains("one-2-"), "{}", c.text());
+
+    c.send(&format!("{PREFIX}:kill-server\r"));
+    c.wait_exit();
 }
 
 /// Against a real host that has peermux installed: a pane there outlives

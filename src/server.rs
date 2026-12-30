@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::mpsc;
 
@@ -61,6 +61,8 @@ struct Pane {
     hop: usize,
     /// Keys typed while the connection was being set up, for the shell.
     typed: Vec<u8>,
+    /// When its current process was started.
+    started: Instant,
 }
 
 struct Window {
@@ -789,6 +791,7 @@ impl Server {
                 agent_spawned: false,
                 agent_live: false,
                 typed: Vec::new(),
+                started: Instant::now(),
                 hop: 0,
             },
         );
@@ -931,6 +934,7 @@ impl Server {
                 }
                 p.pty = Some(pty);
                 p.stage = stage;
+                p.started = Instant::now();
             }
             Err(e) => self.die(id, &format!("{e:#}")),
         }
@@ -1075,7 +1079,24 @@ impl Server {
                 return self.connect_step(id);
             }
             (Stage::Connecting, _) => self.die(id, &msg!("pane.could_not_connect")),
-            (Stage::Ssh, c) if c != Some(0) => self.die(id, &msg!("pane.connection_lost")),
+            // ssh itself failing is 255 (or a signal); anything else is the
+            // remote shell's own exit status, however it ended.
+            (Stage::Ssh, None | Some(255)) if self.cfg.ssh.reconnect => {
+                let route = p.route.clone();
+                let settled = p.started.elapsed() > Duration::from_secs(10);
+                let p = self.panes.get_mut(&id).unwrap();
+                p.stage = Stage::Reconnecting;
+                p.pty = None;
+                self.note(id, &msg!("pane.link_lost"));
+                let link = self.links.entry(route.clone()).or_insert(Link { tx: None, epoch: 0, up: false, backoff: 0, retrying: false });
+                // A connection that had held starts over with short waits;
+                // one that keeps failing at once waits longer each time.
+                if settled {
+                    link.backoff = 0;
+                }
+                self.schedule_retry(&route);
+            }
+            (Stage::Ssh, None | Some(255)) => self.die(id, &msg!("pane.connection_lost")),
             (Stage::Local | Stage::Ssh, _) => self.close_pane(id),
             _ => return,
         }
@@ -1188,7 +1209,8 @@ impl Server {
             return;
         }
         link.retrying = true;
-        link.backoff = (link.backoff * 2).clamp(1, 30);
+        let (first, max) = (self.cfg.ssh.retry_first.max(1), self.cfg.ssh.retry_max.max(self.cfg.ssh.retry_first.max(1)));
+        link.backoff = link.backoff.saturating_mul(2).clamp(first, max);
         let steps: Vec<_> = route.prefixes().iter().map(|r| (self.ssh.check(r), self.ssh.master(r, true))).collect();
         let (delay, tx, route) = (link.backoff, self.tx.clone(), route.clone());
         tokio::spawn(async move {
@@ -1217,8 +1239,16 @@ impl Server {
         if !ok {
             return self.schedule_retry(&route);
         }
+        // Panes the agent holds are attached again; a plain ssh pane gets
+        // a new shell.
+        let agent = self.cfg.ssh.agent && self.agent_cache.get(&route) != Some(&false);
         for id in ids {
-            self.proceed(id, true);
+            if !agent {
+                // Said in the pane, so nothing meant for the old shell (the
+                // rest of a password, say) is typed into the new one unawares.
+                self.note(id, &msg!("pane.reconnected"));
+            }
+            self.proceed(id, agent);
         }
     }
 
