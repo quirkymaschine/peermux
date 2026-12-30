@@ -460,8 +460,9 @@ fn plain_ssh_pane_reconnects_by_itself() {
 
     // The connection goes: the pane says so and keeps trying.
     env.touch("down");
-    std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
+    // The shell first: it needs the connection to start at all.
     let pid = env.read_when_written("ssh/shell.plain.pid");
+    std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
     std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
     c.wait_for("plain ● reconnecting");
     c.wait_for("connection lost; reconnecting");
@@ -492,8 +493,9 @@ fn plain_ssh_pane_waits_for_enter_when_told_to() {
     c.wait_for("plain password:");
     c.send("secret\r");
     c.wait_for("plain ● ssh");
-    std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
+    // The shell first: it needs the connection to start at all.
     let pid = env.read_when_written("ssh/shell.plain.pid");
+    std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
     std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
     c.wait_for("plain ● dead");
     c.wait_for("connection lost — press Enter to reconnect");
