@@ -32,7 +32,7 @@ allow = []
 
 [web]
 # `peermux web` serves peermux to a browser. It listens on this machine only
-# unless you say otherwise; whoever has the link it prints has your shells.
+# unless you say otherwise; whoever has its passphrase has your shells.
 listen = "127.0.0.1:7717"
 # Names it is reached under besides that address, such as the name of a
 # proxy that puts TLS in front of it.
@@ -40,6 +40,12 @@ hosts = []
 # A font for the terminal in the page, tried before the browser's monospace
 # fonts; it has to be installed where the browser runs.
 font = ""
+# A browser signs in with a passphrase that `peermux web` prints: this many
+# words (4 to 12). It works once and is replaced after this many hours, which
+# is also how long a browser stays signed in before it has to renew (0: never
+# replaced, never signed out).
+passphrase_words = 8
+passphrase_hours = 24
 
 [control]
 # For scripts and AI agents: `peermux open --detached` opens a tab in this

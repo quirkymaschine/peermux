@@ -136,6 +136,13 @@ pub enum C2S {
         pane: PaneId,
         op: ControlOp,
     },
+    /// One-shot: a line for the bar of every attached client, from another
+    /// part of peermux that has something to tell the user. Answered with
+    /// `Controlled`.
+    Notice {
+        proto: u32,
+        text: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

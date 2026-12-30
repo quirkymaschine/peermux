@@ -10,6 +10,7 @@
   let state = { sessions: [], aliases: [], hosts: [], prefix: [2], hints: true };
   let term, fit, ws;
   let view = null; // what the client says is on screen: session and tabs
+  let renewing = false; // trading the sign-in for a new one, about to reload
   let pending = null; // a command to say once attached
   let sticky = { ctrl: false, alt: false };
   let watching = null; // the timer of the programs' view
@@ -31,33 +32,100 @@
     $("notice").hidden = !text;
   }
 
-  // Who this browser is to the server, since signing in. Kept for this
-  // origin alone (the port is part of that) and sent by the page itself:
-  // a cookie would go to every port of this host.
+  // Who this browser is to the server, since signing in: an id, when it
+  // runs out, and from when it can be renewed. Kept for this origin alone
+  // (the port is part of that) and sent by the page itself: a cookie would
+  // go to every port of this host.
   const KEY = "peermux-session";
-  const who = () => localStorage.getItem(KEY) || "";
+  function signed() {
+    try {
+      const s = JSON.parse(localStorage.getItem(KEY) || "null");
+      return s && typeof s.session === "string" ? s : null;
+    } catch (_) {
+      return null;
+    }
+  }
+  const who = () => (signed() || {}).session || "";
 
   async function api(method, path, body) {
     const headers = body ? { "content-type": "application/json" } : {};
-    if (who()) headers.authorization = `Bearer ${who()}`;
+    const sent = who();
+    if (sent) headers.authorization = `Bearer ${sent}`;
     const r = await fetch(path, { method, credentials: "omit", headers, body: body ? JSON.stringify(body) : undefined });
     const data = await r.json().catch(() => ({}));
+    // Another tab has put a newer sign-in there meanwhile: with that, then.
+    if (r.status === 401 && sent && who() && who() !== sent) return api(method, path, body);
     if (r.status === 401) localStorage.removeItem(KEY);
     if (!r.ok) throw Object.assign(new Error(data.error || r.statusText), { status: r.status });
     return data;
   }
 
-  // The secret of the link: used once, then gone from the address bar.
-  async function signIn() {
-    const m = location.hash.match(/token=([0-9a-fA-F]{64})/);
-    if (!m) return;
-    history.replaceState(null, "", location.pathname + location.search);
-    try {
-      localStorage.setItem(KEY, (await api("POST", "/api/login", { token: m[1] })).session);
-    } catch (e) {
-      // An old link, in a browser that is still signed in: carry on.
-      if (!who()) throw e;
+  const time = (unix) => new Date(unix * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+
+  // The form a browser signs in with.
+  function signInForm(note) {
+    if (ws) {
+      ws.onclose = null;
+      ws.close();
+      ws = null;
     }
+    view = null;
+    show("login");
+    $("top").hidden = true;
+    drawFoot();
+    notice(note || "");
+    const box = el("input", { type: "password", placeholder: S.passphrase, autocomplete: "off", autocapitalize: "off", spellcheck: false });
+    box.setAttribute("autocorrect", "off");
+    const seen = el("input", { type: "checkbox", on: { change: () => { box.type = seen.checked ? "text" : "password"; } } });
+    const form = el(
+      "form",
+      {
+        on: {
+          submit: async (e) => {
+            e.preventDefault();
+            try {
+              localStorage.setItem(KEY, JSON.stringify(await api("POST", "/api/login", { passphrase: box.value })));
+            } catch (err) {
+              box.select();
+              return notice(err.message);
+            }
+            boot();
+          },
+        },
+      },
+      box,
+      el("label", null, seen, S.show),
+      el("button", { type: "submit", class: "main", textContent: S.sign_in }),
+    );
+    $("login").replaceChildren(el("section", null, el("h1", { textContent: "peermux" }), el("p", { textContent: S.sign_in_what }), form));
+    box.focus();
+  }
+
+  // The line at the bottom, in the last stretch of a sign-in: until when,
+  // and the way to stay.
+  function drawFoot() {
+    const s = signed();
+    const due = !!s && !!s.renew_from && Date.now() / 1000 >= s.renew_from && $("login").hidden;
+    $("foot").hidden = !due;
+    if (!due) return;
+    const stay = el("a", { textContent: S.stay, on: { click: renew } });
+    $("foot").replaceChildren(`${S.until} ${time(s.expires)} — `, stay);
+  }
+
+  // Trade the sign-in for a new one and load the page again, into the
+  // session that is on screen.
+  async function renew() {
+    // The old sign-in ends with the trade, and the terminal on it is told
+    // so: that goodbye is expected here and must not sign the page out.
+    const session = view && view.session ? `?session=${encodeURIComponent(view.session)}` : "";
+    renewing = true;
+    try {
+      localStorage.setItem(KEY, JSON.stringify(await api("POST", "/api/renew")));
+    } catch (e) {
+      renewing = false;
+      return e.status === 401 ? signInForm(S.ran_out) : notice(e.message);
+    }
+    location.replace(location.pathname + session);
   }
 
   async function refresh() {
@@ -161,16 +229,18 @@
     if (how && how.fresh) q.set("new", "1");
     if (small.matches) q.set("hints", "0");
     const scheme = location.protocol === "https:" ? "wss" : "ws";
+    const used = who();
     const mine = (ws = new WebSocket(`${scheme}://${location.host}/ws?${q}`));
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => mine.send(JSON.stringify({ type: "auth", session: who() }));
+    ws.onopen = () => mine.send(JSON.stringify({ type: "auth", session: used }));
     let said = "";
+    let out = false;
     ws.onmessage = (e) => {
       if (typeof e.data !== "string") return term.write(new Uint8Array(e.data));
       const m = JSON.parse(e.data);
       if (m.type === "copy") copy(m.text);
       else if (m.type === "bye") {
-        if (m.signed_out) localStorage.removeItem(KEY);
+        if (m.signed_out) out = true;
         said = m.text;
       }
       else if (m.type === "view") {
@@ -184,11 +254,22 @@
       }
     };
     ws.onclose = async () => {
-      if (ws !== mine) return;
+      if (ws !== mine || renewing) return;
+      const session = view && view.session ? `?session=${encodeURIComponent(view.session)}` : "";
       ws = null;
       view = null;
+      if (out) {
+        // Another tab of this browser may have traded the sign-in for a new
+        // one, and be about to put it where this one finds it: carry on
+        // with that.
+        if (who() === used) await new Promise((r) => setTimeout(r, 1500));
+        if (who() && who() !== used) return location.replace(location.pathname + session);
+        if (ws) return;
+        localStorage.removeItem(KEY);
+        return signInForm(S.ran_out);
+      }
       await home();
-      // The client's last words: detached, the session ended, not signed in.
+      // The client's last words: detached, or the session ended.
       notice(said);
     };
     notice("");
@@ -251,7 +332,7 @@
   // ---- the start page ----------------------------------------------------
 
   function show(which) {
-    for (const id of ["start", "watch", "term"]) $(id).hidden = id !== which;
+    for (const id of ["login", "start", "watch", "term"]) $(id).hidden = id !== which;
     if (which !== "watch" && watching) {
       clearInterval(watching);
       watching = null;
@@ -327,9 +408,10 @@
     try {
       await refresh();
     } catch (e) {
-      return notice(e.message);
+      return e.status === 401 ? signInForm(S.ran_out) : notice(e.message);
     }
     show("start");
+    drawFoot();
     drawTop();
     const own = state.sessions.filter((s) => !s.outside);
     const target = el("input", { placeholder: S.target_hint, spellcheck: false, autocapitalize: "off", autocomplete: "off" });
@@ -423,10 +505,12 @@
 
   async function boot() {
     try {
-      await signIn();
+      // The page's words first: the sign-in form needs them too.
+      S = await api("GET", "/api/strings");
+      if (!who()) return signInForm();
       await refresh();
     } catch (e) {
-      return notice(e.message);
+      return e.status === 401 ? signInForm() : notice(e.message);
     }
     notice("");
     if (started) return home();
@@ -456,8 +540,9 @@
     else await home();
   }
 
-  // The link opened in a tab that already shows the page changes only the
-  // fragment: nothing is loaded again, so sign in from here.
-  window.addEventListener("hashchange", () => { if (/token=/.test(location.hash)) boot(); });
+  // Signed in from another tab of this browser while this one asks for the
+  // passphrase: this one is signed in too.
+  window.addEventListener("storage", (e) => { if (e.key === KEY && e.newValue && !$("login").hidden) location.reload(); });
+  setInterval(drawFoot, 20000);
   boot();
 })();

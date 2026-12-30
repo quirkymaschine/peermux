@@ -558,6 +558,16 @@ impl Server {
                 self.send(id, S2C::Controlled(res.map_err(|e| e.to_string())));
                 self.sync();
             }
+            C2S::Notice { proto, text } => {
+                let res = check_proto(proto).map(|_| {
+                    let text: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
+                    for c in self.clients.values().filter(|c| c.attached) {
+                        let _ = c.tx.send(S2C::Message(text.clone()));
+                    }
+                    ControlOut::Done
+                });
+                self.send(id, S2C::Controlled(res.map_err(|e| e.to_string())));
+            }
             C2S::List { .. } => {
                 let lines = self
                     .sessions

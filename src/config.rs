@@ -85,11 +85,16 @@ pub struct Web {
     /// A font for the terminal in the page, before the browser's own
     /// monospace fonts: one installed where the browser runs.
     pub font: String,
+    /// How many words a passphrase has.
+    pub passphrase_words: usize,
+    /// After this many hours a passphrase is replaced and a browser's
+    /// sign-in runs out; 0 for never.
+    pub passphrase_hours: u64,
 }
 
 impl Default for Web {
     fn default() -> Self {
-        Web { listen: "127.0.0.1:7717".into(), hosts: Vec::new(), font: String::new() }
+        Web { listen: "127.0.0.1:7717".into(), hosts: Vec::new(), font: String::new(), passphrase_words: 8, passphrase_hours: 24 }
     }
 }
 

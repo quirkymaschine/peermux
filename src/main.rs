@@ -20,6 +20,7 @@ mod term;
 mod ui;
 mod util;
 mod web;
+mod wordlist;
 mod words;
 
 use clap::{Parser, Subcommand};
@@ -168,15 +169,25 @@ enum Cmd {
     /// clients.
     Mcp,
     /// Serve peermux to a browser: the same sessions, tabs and keys. It
-    /// prints the link to open; whoever has the link has your shells.
+    /// prints its address and the passphrase to sign in with; whoever has
+    /// the passphrase has your shells.
     Web {
         /// The address and port to listen on, instead of `[web] listen`
         /// (127.0.0.1:7717).
         #[arg(long, value_name = "ADDR:PORT")]
         listen: Option<String>,
-        /// Make a new secret: links printed before stop working.
-        #[arg(long)]
-        new_token: bool,
+        /// Print the passphrase a browser can sign in with now, and exit.
+        #[arg(long, conflicts_with_all = ["listen", "new_passphrase", "sessions", "sign_out"])]
+        passphrase: bool,
+        /// Make a new passphrase now, end every browser's sign-in, and exit.
+        #[arg(long, conflicts_with_all = ["listen", "sessions", "sign_out"])]
+        new_passphrase: bool,
+        /// List the browsers signed in to the running `peermux web`, and exit.
+        #[arg(long, conflicts_with_all = ["listen", "sign_out"])]
+        sessions: bool,
+        /// End a browser's sign-in, by its number in `--sessions`, or `all`.
+        #[arg(long, value_name = "N|all", conflicts_with = "listen")]
+        sign_out: Option<String>,
     },
     /// Stop the server and everything in it.
     KillServer,
@@ -254,7 +265,11 @@ async fn main() {
             Some(AliasCmd::Mv { old, new }) => alias::Cli::Rename { old, new },
         }),
         Cmd::Mcp => mcp::serve(&cli.name).await,
-        Cmd::Web { listen, new_token } => web::serve(&cli.name, listen, new_token).await,
+        Cmd::Web { passphrase: true, .. } => web::admin(&cli.name, web::Admin::Show).await,
+        Cmd::Web { new_passphrase: true, .. } => web::admin(&cli.name, web::Admin::Renew).await,
+        Cmd::Web { sessions: true, .. } => web::admin(&cli.name, web::Admin::Sessions).await,
+        Cmd::Web { sign_out: Some(which), .. } => web::admin(&cli.name, web::Admin::SignOut(which)).await,
+        Cmd::Web { listen, .. } => web::serve(&cli.name, listen).await,
         Cmd::KillServer => client::kill_server(&cli.name).await,
         Cmd::Install { target, binary } => install::install(&target, binary).await,
         Cmd::Server => server::run(&cli.name).await,

@@ -52,6 +52,11 @@ pub async fn open_for_auth(name: &str, route: &crate::route::Route) -> Result<Op
     }
 }
 
+/// Put a line on the bar of whoever is attached, if a server is running.
+pub async fn notice(name: &str, text: String) -> Result<()> {
+    ask(name, false, C2S::Notice { proto: PROTO_VERSION, text }).await.map(|_| ())
+}
+
 /// The state of a pane, whoever it belongs to; None when it is gone.
 pub async fn pane_state(name: &str, pane: PaneId) -> Result<Option<String>> {
     Ok(tree(name).await?.into_iter().flat_map(|s| s.windows).flat_map(|w| w.panes).find(|p| p.id == pane).map(|p| p.state))

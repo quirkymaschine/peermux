@@ -1087,14 +1087,12 @@ fn http(addr: &str, method: &str, path: &str, headers: &[(&str, &str)], body: &s
     (status, head.to_ascii_lowercase(), body.to_string())
 }
 
-#[test]
-fn web_ui() {
-    use std::io::{BufRead, BufReader};
-    use tungstenite::client::IntoClientRequest;
-    let env = Env::new(QUIET);
-    env.touch("known.alpha");
-    let mut child = std::process::Command::new(BIN)
-        .args(["web", "--listen", "127.0.0.1:0"])
+/// `peermux web` on a free port, and the lines it prints. `life` is how
+/// long a passphrase and a sign-in last, in seconds, instead of a day.
+fn web_start(env: &Env, life: Option<&str>) -> (std::process::Child, Arc<Mutex<Vec<String>>>) {
+    use std::io::BufRead;
+    let mut cmd = std::process::Command::new(BIN);
+    cmd.args(["web", "--listen", "127.0.0.1:0"])
         .env_clear()
         .env("PATH", "/usr/bin:/bin")
         .env("HOME", env.dir.join("home"))
@@ -1104,47 +1102,165 @@ fn web_ui() {
         .env("FAKE_SSH_DIR", env.dir.join("ssh"))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
-    let link = line.trim().strip_prefix("peermux web: http://").unwrap_or_else(|| panic!("{line:?}"));
-    let (addr, token) = link.split_once("/#token=").unwrap();
+        .stderr(std::process::Stdio::null());
+    if let Some(life) = life {
+        cmd.env("PEERMUX_WEB_LIFE_SECS", life);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let (sink, out) = (lines.clone(), child.stdout.take().unwrap());
+    std::thread::spawn(move || {
+        for line in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+            sink.lock().unwrap().push(line);
+        }
+    });
+    (child, lines)
+}
+
+/// Wait for something among the lines `peermux web` printed.
+fn web_line<T>(lines: &Arc<Mutex<Vec<String>>>, find: impl Fn(&[String]) -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(found) = find(&lines.lock().unwrap()) {
+            return found;
+        }
+        assert!(Instant::now() < end, "not printed; lines: {:?}", lines.lock().unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn web_addr(lines: &Arc<Mutex<Vec<String>>>) -> String {
+    web_line(lines, |l| l.iter().find_map(|l| l.strip_prefix("peermux web: http://")).map(|a| a.trim_end_matches('/').to_string()))
+}
+
+/// The `n`th passphrase it printed.
+fn web_passphrase(lines: &Arc<Mutex<Vec<String>>>, n: usize) -> String {
+    web_line(lines, |l| l.iter().filter_map(|l| l.strip_prefix("passphrase: ")).nth(n - 1).map(|p| p.split("   ").next().unwrap().to_string()))
+}
+
+#[test]
+fn web_sign_in_runs_out() {
+    use tungstenite::client::IntoClientRequest;
+    let env = Env::new(QUIET);
+    // Six seconds instead of a day; renewable in the last three.
+    let (mut child, lines) = web_start(&env, Some("6"));
+    let addr = web_addr(&lines);
+    let addr = addr.as_str();
     let origin = format!("http://{addr}");
-    // The secret is kept for the user alone.
+    let ours = |bearer: &str| vec![("Host", addr.to_string()), ("Origin", origin.clone()), ("Authorization", bearer.to_string())];
+    let ask = |method: &str, path: &str, bearer: &str, body: &str| {
+        let headers = ours(bearer);
+        let headers: Vec<(&str, &str)> = headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        http(addr, method, path, &headers, body)
+    };
+    let parsed = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}")) };
+    let first = web_passphrase(&lines, 1);
+    let (status, _, body) = ask("POST", "/api/login", "", &format!(r#"{{"passphrase":"{first}"}}"#));
+    assert_eq!(status, 200, "{body}");
+    let start = Instant::now();
+    let signed = parsed(&body);
+    assert_eq!(signed["expires"].as_u64().unwrap() - signed["renew_from"].as_u64().unwrap(), 3);
+    let old = format!("Bearer {}", signed["session"].as_str().unwrap());
+    // A terminal on that sign-in.
+    let mut req = format!("ws://{addr}/ws").into_client_request().unwrap();
+    req.headers_mut().insert("Origin", origin.parse().unwrap());
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut ws = tungstenite::client(req, stream).unwrap().0;
+    ws.send(tungstenite::Message::text(format!(r#"{{"type":"auth","session":"{}"}}"#, signed["session"].as_str().unwrap()))).unwrap();
+    // Too early to renew.
+    assert_eq!(ask("POST", "/api/renew", &old, "").0, 409);
+    // In its last stretch: a new sign-in for the old one, without a passphrase.
+    std::thread::sleep(Duration::from_millis(3600).saturating_sub(start.elapsed()));
+    let (status, _, body) = ask("POST", "/api/renew", &old, "");
+    assert_eq!(status, 200, "{body}");
+    let new = format!("Bearer {}", parsed(&body)["session"].as_str().unwrap());
+    assert!(new != old);
+    assert_eq!((ask("GET", "/api/state", &old, "").0, ask("GET", "/api/state", &new, "").0), (401, 200));
+    assert_eq!(ask("POST", "/api/renew", &old, "").0, 401);
+    // What ran on the old one is told and closed.
+    let end = Instant::now() + Duration::from_secs(5);
+    let said = loop {
+        assert!(Instant::now() < end, "the terminal stayed");
+        match ws.read() {
+            Ok(tungstenite::Message::Text(t)) if t.contains("bye") => break t.to_string(),
+            Ok(_) | Err(tungstenite::Error::Io(_)) => {}
+            Err(e) => panic!("{e}"),
+        }
+    };
+    assert!(said.contains("signed_out") && said.contains("sign-in has ended"), "{said}");
+    // Not renewed, the new one runs out too.
+    std::thread::sleep(Duration::from_millis(6500));
+    assert_eq!(ask("GET", "/api/state", &new, "").0, 401);
+    // And the passphrase: used once, then replaced when its time was up.
+    let (second, third) = (web_passphrase(&lines, 2), web_passphrase(&lines, 3));
+    assert!(first != second && second != third, "{:?}", lines.lock().unwrap());
+    assert_eq!(ask("POST", "/api/login", "", &format!(r#"{{"passphrase":"{second}"}}"#)).0, 403);
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = run_plain(&env, &["kill-server"]);
+}
+
+#[test]
+fn web_ui() {
+    use tungstenite::client::IntoClientRequest;
+    let env = Env::new(QUIET);
+    env.touch("known.alpha");
+    let (mut child, lines) = web_start(&env, None);
+    let addr = web_addr(&lines);
+    let addr = addr.as_str();
+    let origin = format!("http://{addr}");
+    // The passphrase: eight words, kept for the user alone.
+    let first = web_passphrase(&lines, 1);
+    assert_eq!(first.split(' ').count(), 8, "{first}");
     use std::os::unix::fs::PermissionsExt;
-    let kept = env.dir.join("state/web-token");
-    assert_eq!(std::fs::read_to_string(&kept).unwrap(), token);
+    let kept = env.dir.join("state/web-passphrase-default");
+    assert!(std::fs::read_to_string(&kept).unwrap().contains(&first));
     assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
+    let (code, out, _) = run_plain(&env, &["web", "--passphrase"]);
+    assert!(code == 0 && out.contains(&first), "{out}");
 
     // The page is there for anyone who asks under the right name...
     let (status, head, body) = http(addr, "GET", "/", &[("Host", addr)], "");
     assert!(status == 200 && body.contains("/app.js") && head.contains("content-security-policy: default-src 'self'"), "{status} {head}");
     assert_eq!(http(addr, "GET", "/vendor/xterm.js", &[("Host", addr)], "").0, 200);
+    let (status, _, body) = http(addr, "GET", "/api/strings", &[("Host", addr)], "");
+    assert!(status == 200 && body.contains("Sign in"), "{status} {body}");
     // ...and nothing under another: a name someone pointed at this address.
     assert_eq!(http(addr, "GET", "/", &[("Host", "evil.example")], "").0, 403);
     assert_eq!(http(addr, "GET", "/", &[], "").0, 403);
     // Nothing else without signing in.
     let (status, _, body) = http(addr, "GET", "/api/state", &[("Host", addr)], "");
-    assert!(status == 401 && body.contains("open the link"), "{status} {body}");
+    assert!(status == 401 && body.contains("sign in with the passphrase"), "{status} {body}");
     assert_eq!(http(addr, "GET", "/api/pane/0", &[("Host", addr)], "").0, 401);
 
-    // Signing in: the secret, from the page itself.
-    let good = format!(r#"{{"token":"{token}"}}"#);
-    let wrong = format!(r#"{{"token":"{}"}}"#, "0".repeat(64));
+    // Signing in: the passphrase, from the page itself; however it is typed.
+    let pass = |words: &str| format!(r#"{{"passphrase":"{words}"}}"#);
+    let good = pass(&first.to_uppercase().replace(' ', "-"));
+    let wrong = pass("correct horse battery staple");
     assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &wrong).0, 403);
     assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", "http://evil.example")], &good).0, 403);
     assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr)], &good).0, 403);
     let (status, head, body) = http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &good);
     // No cookie: a browser would send one to every port of this host.
     assert!(status == 200 && !head.contains("set-cookie"), "{head}");
+    // It worked once: it is used up, and the next one is printed.
+    assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &good).0, 403);
+    let second = web_passphrase(&lines, 2);
+    assert!(second != first && lines.lock().unwrap().iter().any(|l| l.contains("a browser at 127.0.0.1 signed in")));
     let parsed = |text: &str| -> serde_json::Value { serde_json::from_str(text).unwrap_or_else(|e| panic!("{e}: {text}")) };
     let id = parsed(&body)["session"].as_str().unwrap().to_string();
+    // A day, and renewable in its last hour: not now.
+    let (expires, renew_from) = (parsed(&body)["expires"].as_u64().unwrap(), parsed(&body)["renew_from"].as_u64().unwrap());
+    assert_eq!(expires - renew_from, 3600, "{body}");
     let bearer = format!("Bearer {id}");
     let signed = [("Host", addr), ("Authorization", bearer.as_str())];
     let signed_ours = [("Host", addr), ("Authorization", bearer.as_str()), ("Origin", origin.as_str())];
     assert_eq!(http(addr, "GET", "/api/state", &[("Host", addr), ("Authorization", &format!("Bearer {}", "0".repeat(64)))], "").0, 401);
     assert_eq!(http(addr, "GET", "/api/state", &[("Host", addr), ("Cookie", &format!("peermux-session={id}"))], "").0, 401);
+
+    let (status, _, body) = http(addr, "POST", "/api/renew", &[("Host", addr), ("Authorization", &bearer), ("Origin", &origin)], "");
+    assert!(status == 409 && body.contains("can be renewed from"), "{status} {body}");
 
     // Signed in. No server yet: no sessions.
     let (status, _, body) = http(addr, "GET", "/api/state", &signed, "");
@@ -1194,7 +1310,7 @@ fn web_ui() {
                 Err(e) => panic!("{e}"),
             }
         };
-        assert!(said.contains("open the link") && said.contains("signed_out"), "{said}");
+        assert!(said.contains("sign in with the passphrase") && said.contains("signed_out"), "{said}");
     }
     assert!(!env.dir.join("rt/default.sock").exists());
     let mut ws = dial();
@@ -1260,15 +1376,50 @@ fn web_ui() {
     assert_eq!(http(addr, "GET", "/api/pane/x", &signed, "").0, 400);
     assert_eq!(http(addr, "GET", "/nothing", &signed, "").0, 404);
 
-    // Detaching says goodbye and closes the connection.
-    ws.send(tungstenite::Message::binary(format!("{PREFIX}d").into_bytes())).unwrap();
-    until(&mut ws, &mut screen, &mut views, &|_, views| views.last().is_some_and(|v| v["type"] == "bye"));
+    // Another browser signs in, with the next passphrase: said on the
+    // terminal of whoever is attached.
+    let mut c = env.attach();
+    c.wait_for(" 0 ·0 sh ▸1 sh ");
+    let (status, _, body) =
+        http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin), ("User-Agent", "Other Browser/1")], &pass(&second));
+    assert_eq!(status, 200, "{body}");
+    let other = format!("Bearer {}", parsed(&body)["session"].as_str().unwrap());
+    c.wait_for("a browser at 127.0.0.1 signed in to peermux web");
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    // Who is signed in, without what signing in gave them; and ending one.
+    let (code, out, _) = run_plain(&env, &["web", "--sessions"]);
+    assert!(code == 0 && out.lines().count() == 2 && out.contains("2  127.0.0.1") && out.contains("Other Browser/1"), "{out:?}");
+    assert!(!out.contains(&id) && !out.contains('\x1b'), "{out:?}");
+    let (code, out, _) = run_plain(&env, &["web", "--sign-out", "2"]);
+    assert!(code == 0 && out.contains("1 sign-in ended"), "{out}");
+    assert_eq!(http(addr, "GET", "/api/state", &[("Host", addr), ("Authorization", &other)], "").0, 401);
+    assert_eq!(http(addr, "GET", "/api/state", &signed, "").0, 200);
+    assert_ne!(run_plain(&env, &["web", "--sign-out", "x"]).0, 0);
 
-    // Too many wrong secrets: no more tries for a while, not even a right one.
-    for _ in 0..9 {
-        assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &wrong).0, 403);
-    }
-    assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &good).0, 429);
+    // A new passphrase on request ends every sign-in, open terminals too.
+    let third = web_passphrase(&lines, 3);
+    let (code, out, _) = run_plain(&env, &["web", "--new-passphrase"]);
+    assert!(code == 0 && out.contains("1 sign-in ended"), "{out}");
+    let fourth = out.lines().find_map(|l| l.strip_prefix("passphrase: ")).unwrap().split("   ").next().unwrap().to_string();
+    until(&mut ws, &mut screen, &mut views, &|_, views| views.last().is_some_and(|v| v["type"] == "bye" && v["signed_out"] == true));
+    assert_eq!(http(addr, "GET", "/api/state", &signed, "").0, 401);
+    assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &pass(&third)).0, 403);
+    assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &pass(&fourth)).0, 200);
+    let (code, out, _) = run_plain(&env, &["web", "--sessions"]);
+    assert!(code == 0 && out.contains("3  127.0.0.1"), "{out}");
+
+    // Too many wrong passphrases from one address: no more tries from there
+    // for a while, not even a right one.
+    let fifth = run_plain(&env, &["web", "--passphrase"]).1;
+    let fifth = fifth.lines().find_map(|l| l.strip_prefix("passphrase: ")).unwrap().split("   ").next().unwrap().to_string();
+    let tries: Vec<u16> = (0..4).map(|_| http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &wrong).0).collect();
+    assert_eq!(tries.last(), Some(&429), "{tries:?}");
+    assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &pass(&fifth)).0, 429);
+
+    // A second one for the same server is refused.
+    let (code, _, err) = run_plain(&env, &["web", "--listen", "127.0.0.1:0"]);
+    assert!(code != 0 && err.contains("already running"), "{err}");
 
     let _ = child.kill();
     let _ = child.wait();

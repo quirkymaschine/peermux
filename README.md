@@ -261,10 +261,11 @@ and prefix keys, drawn by the same client as in a terminal.
 
 ```
 $ peermux web
-peermux web: http://127.0.0.1:7717/#token=…
+peermux web: http://127.0.0.1:7717/
+passphrase: eight words from a list …   (works once; good until 2026-12-31 14:05)
 ```
 
-Open the link. Around the terminal the page has:
+Open the address and type the passphrase. Around the terminal the page has:
 
 - **Tabs** on top to click, `+` for a new one, and a menu of sessions.
 - **A start page** (click `peermux`): sessions to attach to, a field to open
@@ -282,13 +283,39 @@ attaching to a session that is also open in a terminal shrinks it there.
 Browsers keep a few keys for themselves (Ctrl-W, Ctrl-T, Ctrl-N); the prefix
 `C-b` and what follows it are not among them.
 
-**Who can use it.** Whoever has the link has your shells, on this machine
-and every host you can reach from it. The secret in the link is kept in
-peermux's state directory so the link stays good across restarts;
-`peermux web --new-token` makes a new one. The page trades the secret for a
-session id that the browser keeps for that page alone, until `peermux web`
-is restarted. Requests under another host name, or from another site's
-page, are refused.
+**Who can use it.** Whoever has the passphrase has your shells, on this
+machine and every host you can reach from it.
+
+- The passphrase is made by peermux: eight words from the EFF large word
+  list (`passphrase_words` under `[web]`, 4 to 12). Capitals, spaces and
+  dashes do not matter when typing it.
+- It **works once**. When a browser has signed in with it, `peermux web`
+  prints the next one; a second browser needs that one.
+- Unused, it is replaced after 24 hours (`passphrase_hours`; `0` for never),
+  and the new one is printed. `peermux web --passphrase` prints the one that
+  is good now; `peermux web --new-passphrase` makes a new one at once and
+  signs every browser out.
+- A browser stays signed in for the same 24 hours, from the address it
+  signed in from only. In the last hour the page shows `signed in until
+  14:05 — stay signed in` at the bottom: that renews the sign-in without the
+  passphrase and loads the page again in the same session. Not renewed, the
+  sign-in ends: the page asks for a passphrase again, and the tabs carry on
+  in peermux as they do when you detach.
+- Each sign-in is printed by `peermux web` and shown on the bar of your
+  attached terminals. `peermux web --sessions` lists the browsers signed in
+  (address, browser, since, until); `peermux web --sign-out N` (or `all`)
+  ends one, and its open terminals close.
+- Wrong passphrases are counted: five a minute from one address, thirty a
+  minute from everywhere, then none until the minute is over.
+- Requests under another host name, or from another site's page, are
+  refused.
+
+The passphrase is kept in peermux's state directory (`web-passphrase-NAME`,
+one for each server name, readable by you alone) so that it can be shown
+again. `peermux web` also prints each new one: if you run it as a service,
+its output is as secret as that file. Behind a proxy on this
+machine every browser comes from the proxy's address, so there "from one
+address" means from anywhere.
 
 **From another machine.** It listens on this machine only. To use it from a
 phone or another computer on your tailnet, the safe way is to leave it there
@@ -302,12 +329,15 @@ hosts = ["laptop.your-tailnet.ts.net"]
 
 It can also listen on another address itself (`peermux web --listen
 100.64.0.7:7717`, or `listen` under `[web]`), but that connection is plain
-HTTP: anyone who can read the traffic gets the link and with it your shells.
+HTTP: anyone who can read the traffic gets what the browser sends, and with
+it your shells.
 A tailnet encrypts between its machines; a plain local network does not.
 
 `font` under `[web]` names a font for the terminal in the page, for prompts
 that need one with extra symbols; it has to be installed where the browser
-runs. xterm.js (MIT) is bundled; nothing is loaded from the internet.
+runs. xterm.js (MIT) is bundled; nothing is loaded from the internet. The
+passphrase words are the [EFF large word list](https://www.eff.org/dice)
+(Electronic Frontier Foundation, CC BY 3.0 US).
 
 ## Persistence
 

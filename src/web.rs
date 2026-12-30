@@ -6,9 +6,11 @@
 //! terminal would be. The browser only ever gets the frames that client
 //! draws, never what a pane's program wrote as it wrote it.
 //!
-//! Who may use it: whoever has the link `peermux web` prints. The page
-//! trades the secret in it for a session id, which it keeps for its own
-//! origin and sends itself with each request. Not a cookie: a browser
+//! Who may use it: whoever has the passphrase `peermux web` prints: words
+//! from a list, good for one sign-in and for a day at most. The page
+//! trades it for a session id, which it keeps for its own origin and sends
+//! itself with each request, which counts only from the address that
+//! signed in, and which runs out unless the page renews it. Not a cookie: a browser
 //! sends cookies to every port of a host, and so to whatever else listens
 //! there. Every request must also name this server as its host (against
 //! DNS rebinding) and, if it changes anything or opens a terminal, come
@@ -28,10 +30,12 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::collections::VecDeque;
 use std::io::{Read, Write};
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
@@ -60,21 +64,174 @@ const MESSAGE_MAX: usize = 1 << 20;
 const QUEUE_MAX: usize = 2048;
 /// Browsers signed in at once; the oldest goes first.
 const SESSIONS_MAX: usize = 32;
-/// Wrong secrets allowed within `FAILS_WINDOW`.
-const FAILS_MAX: usize = 10;
+/// Wrong passphrases allowed within `FAILS_WINDOW`: from one address, and
+/// from everywhere together.
+const FAILS_EACH: usize = 5;
+const FAILS_MAX: usize = 30;
 const FAILS_WINDOW: Duration = Duration::from_secs(60);
 const FAIL_DELAY: Duration = Duration::from_millis(400);
 /// How long a new WebSocket has to say who it is.
 const SIGN_IN_WAIT: Duration = Duration::from_secs(10);
+/// A sign-in can be renewed this long before it runs out, at the earliest.
+const RENEW_WINDOW: u64 = 3600;
+/// The fewest and the most words a passphrase may have.
+const WORDS_MIN: usize = 4;
+const WORDS_MAX: usize = 12;
+
+/// A browser that signed in.
+struct Signed {
+    /// What `--sessions` calls it.
+    n: u64,
+    id: String,
+    /// Where it signed in from: the id counts only from there.
+    addr: IpAddr,
+    /// The browser, as it names itself.
+    agent: String,
+    since: u64,
+    /// When it runs out, in seconds since 1970; None for never.
+    until: Option<u64>,
+    /// Dropped with the sign-in: its terminals end then.
+    alive: tokio::sync::watch::Sender<()>,
+}
 
 struct State {
     /// The peermux server's name (`-L`).
     server: String,
-    token: String,
     /// The names this server answers to, lower case, without a port.
     names: Vec<String>,
-    sessions: Mutex<VecDeque<String>>,
-    fails: Mutex<VecDeque<Instant>>,
+    /// How many words a passphrase has.
+    words: usize,
+    /// How long a passphrase and a sign-in last, in seconds; None for ever.
+    life: Option<u64>,
+    sessions: Mutex<Vec<Signed>>,
+    next: Mutex<u64>,
+    fails: Mutex<VecDeque<(Instant, IpAddr)>>,
+    /// The passphrase last printed, so each is printed once.
+    shown: Mutex<String>,
+    /// One sign-in at a time: a passphrase works once.
+    signing: Mutex<()>,
+}
+
+fn now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// A time as the user's clock shows it.
+fn clock(unix: u64) -> String {
+    let t = unix as libc::time_t;
+    // SAFETY: localtime_r fills the struct it is given and keeps nothing.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&t, &mut tm);
+        tm
+    };
+    format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+/// How long a passphrase and a sign-in last. (The variable is for tests,
+/// which cannot wait hours.)
+fn life(cfg: &Config) -> Option<u64> {
+    let secs = std::env::var("PEERMUX_WEB_LIFE_SECS").ok().and_then(|s| s.parse().ok()).unwrap_or(cfg.web.passphrase_hours.saturating_mul(3600));
+    (secs > 0).then_some(secs)
+}
+
+/// From when a sign-in that runs out at `until` can be renewed.
+fn renew_from(until: u64, life: u64) -> u64 {
+    until.saturating_sub(RENEW_WINDOW.min(life / 2))
+}
+
+/// The passphrase a browser signs in with, and when it was made.
+struct Pass {
+    words: String,
+    made: u64,
+}
+
+impl Pass {
+    fn until(&self, life: Option<u64>) -> Option<u64> {
+        life.map(|l| self.made.saturating_add(l))
+    }
+}
+
+/// Where a server's passphrase is kept: each server name has its own, as
+/// each has its own `peermux web`.
+fn pass_path(server: &str) -> Result<PathBuf> {
+    socket_path(server)?;
+    Ok(crate::config::state_dir()?.join(format!("web-passphrase-{server}")))
+}
+
+/// Words from the list, each as likely as any other.
+fn generate(count: usize) -> Result<String> {
+    if !(WORDS_MIN..=WORDS_MAX).contains(&count) {
+        fail!("web.bad_words", count = count, min = WORDS_MIN, max = WORDS_MAX);
+    }
+    let list = &crate::wordlist::WORDS;
+    let mut random = std::fs::File::open("/dev/urandom").context("/dev/urandom")?;
+    let mut words = Vec::new();
+    while words.len() < count {
+        let mut two = [0u8; 2];
+        random.read_exact(&mut two).context("/dev/urandom")?;
+        // 13 bits; those past the end of the list are thrown away, not
+        // folded back, which would favour some words.
+        if let Some(word) = list.get((u16::from_le_bytes(two) & 0x1fff) as usize) {
+            words.push(*word);
+        }
+    }
+    Ok(words.join(" "))
+}
+
+/// What counts of a passphrase: its letters. Spaces, dashes and capitals
+/// are how it happened to be typed.
+fn letters(typed: &str) -> String {
+    typed.chars().filter(|c| c.is_ascii_alphabetic()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+fn read_pass(server: &str) -> Option<Pass> {
+    let text = std::fs::read_to_string(pass_path(server).ok()?).ok()?;
+    let (made, words) = text.split_once('\n')?;
+    let words = words.trim();
+    (!letters(words).is_empty()).then_some(Pass { words: words.to_string(), made: made.trim().parse().ok()? })
+}
+
+/// Make a new passphrase and keep it, for the user alone to read.
+fn new_pass(server: &str, count: usize) -> Result<Pass> {
+    let pass = Pass { words: generate(count)?, made: now() };
+    let path = pass_path(server)?;
+    // A name of this process's own: another may be writing one too.
+    let fresh = path.with_extension(format!("{}.new", std::process::id()));
+    let _ = std::fs::remove_file(&fresh);
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&fresh)
+        .with_context(|| msg!("io.creating", path = fresh.display()))?;
+    f.write_all(format!("{}\n{}\n", pass.made, pass.words).as_bytes())?;
+    drop(f);
+    std::fs::rename(&fresh, &path).with_context(|| msg!("io.creating", path = path.display()))?;
+    // The secret of the links of earlier versions: not used any more.
+    let _ = std::fs::remove_file(path.with_file_name("web-token"));
+    Ok(pass)
+}
+
+/// The passphrase that is good now: the kept one, or a new one if there is
+/// none or its time is up.
+fn current_pass(server: &str, count: usize, life: Option<u64>) -> Result<Pass> {
+    match read_pass(server) {
+        Some(pass) if pass.until(life).is_none_or(|until| now() < until) => {
+            // Only ours to read, whatever it was before.
+            let _ = std::fs::set_permissions(pass_path(server)?, std::fs::Permissions::from_mode(0o600));
+            Ok(pass)
+        }
+        _ => new_pass(server, count),
+    }
+}
+
+/// The line that tells the user the passphrase.
+fn pass_line(pass: &Pass, life: Option<u64>) -> String {
+    match pass.until(life) {
+        Some(until) => msg!("web.passphrase", words = &pass.words, until = clock(until)),
+        None => msg!("web.passphrase_kept", words = &pass.words),
+    }
 }
 
 /// A request turned down: the status and why.
@@ -109,29 +266,6 @@ fn random_hex() -> Result<String> {
 
 fn is_secret(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
-}
-
-/// The secret of the link: kept, so the link stays good across restarts.
-fn token(renew: bool) -> Result<String> {
-    let path = crate::config::state_dir()?.join("web-token");
-    if !renew
-        && let Ok(have) = std::fs::read_to_string(&path)
-        && is_secret(have.trim())
-    {
-        // Only ours to read, whatever it was before.
-        let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
-        return Ok(have.trim().to_string());
-    }
-    let new = random_hex()?;
-    let _ = std::fs::remove_file(&path);
-    let mut f = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&path)
-        .with_context(|| msg!("io.creating", path = path.display()))?;
-    f.write_all(new.as_bytes())?;
-    Ok(new)
 }
 
 /// Equal, in time that does not tell where they differ.
@@ -200,43 +334,152 @@ fn query_value(query: &str, name: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
+/// What a signed-in browser is told about its sign-in.
+fn signed_json(id: &str, until: Option<u64>, life: Option<u64>) -> Value {
+    json!({ "session": id, "expires": until, "renew_from": until.zip(life).map(|(u, l)| renew_from(u, l)) })
+}
+
+fn inner(e: anyhow::Error) -> Refuse {
+    Refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
 impl State {
-    /// This is the id of a browser that signed in.
-    fn knows(&self, id: &str) -> bool {
-        is_secret(id) && self.sessions.lock().unwrap().iter().any(|s| same(s, id))
+    /// The sign-in this id is, if it is one, has not run out, and is used
+    /// from the address it was made from: its end, and what ends with it.
+    fn knows(&self, id: &str, from: IpAddr) -> Option<(Option<u64>, tokio::sync::watch::Receiver<()>)> {
+        if !is_secret(id) {
+            return None;
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        let now = now();
+        sessions.retain(|s| s.until.is_none_or(|until| now < until));
+        // Every one is compared, so that the time taken says nothing.
+        let found = sessions.iter().fold(None, |found, s| if same(&s.id, id) && s.addr == from { Some(s) } else { found });
+        found.map(|s| (s.until, s.alive.subscribe()))
     }
 
-    fn signed_in<B>(&self, req: &Request<B>) -> bool {
-        header_str(req, header::AUTHORIZATION).and_then(|a| a.strip_prefix("Bearer ")).is_some_and(|id| self.knows(id))
+    fn bearer<'a, B>(&self, req: &'a Request<B>) -> Option<&'a str> {
+        header_str(req, header::AUTHORIZATION).and_then(|a| a.strip_prefix("Bearer "))
     }
 
-    /// One more wrong secret may be tried now.
-    fn may_try(&self, now: Instant) -> bool {
+    fn signed_in<B>(&self, req: &Request<B>, from: IpAddr) -> bool {
+        self.bearer(req).is_some_and(|id| self.knows(id, from).is_some())
+    }
+
+    /// One more passphrase may be tried from there now: if so it is
+    /// counted as a wrong one at once, before anything of it is read, so
+    /// that tries made together are not all let through.
+    fn may_try(&self, now: Instant, from: IpAddr) -> bool {
         let mut fails = self.fails.lock().unwrap();
-        while fails.front().is_some_and(|t| now.duration_since(*t) >= FAILS_WINDOW) {
+        while fails.front().is_some_and(|(t, _)| now.duration_since(*t) >= FAILS_WINDOW) {
             fails.pop_front();
         }
-        fails.len() < FAILS_MAX
+        let may = fails.len() < FAILS_MAX && fails.iter().filter(|(_, a)| *a == from).count() < FAILS_EACH;
+        if may {
+            fails.push_back((now, from));
+        }
+        may
     }
 
-    async fn login(&self, req: Request<Incoming>) -> Reply {
-        if !self.may_try(Instant::now()) {
+    /// That try was the right one after all.
+    fn was_right(&self, at: Instant, from: IpAddr) {
+        let mut fails = self.fails.lock().unwrap();
+        if let Some(i) = fails.iter().position(|f| *f == (at, from)) {
+            fails.remove(i);
+        }
+    }
+
+    /// Print the passphrase, if it is not the one printed last.
+    fn show(&self, pass: &Pass) {
+        let mut shown = self.shown.lock().unwrap();
+        if *shown != pass.words {
+            *shown = pass.words.clone();
+            println!("{}", pass_line(pass, self.life));
+        }
+    }
+
+    /// A new sign-in from there, in place of `old` if that is given.
+    fn sign_in(&self, from: IpAddr, agent: String, old: Option<&str>) -> Result<(String, Option<u64>)> {
+        let id = random_hex()?;
+        let until = self.life.map(|l| now().saturating_add(l));
+        let mut sessions = self.sessions.lock().unwrap();
+        let kept = old.and_then(|old| sessions.iter().position(|s| same(&s.id, old))).map(|i| sessions.remove(i));
+        while sessions.len() >= SESSIONS_MAX {
+            sessions.remove(0);
+        }
+        let n = match &kept {
+            Some(s) => s.n,
+            None => {
+                let mut next = self.next.lock().unwrap();
+                *next += 1;
+                *next
+            }
+        };
+        let since = kept.as_ref().map_or_else(now, |s| s.since);
+        sessions.push(Signed { n, id: id.clone(), addr: from, agent, since, until, alive: tokio::sync::watch::channel(()).0 });
+        Ok((id, until))
+    }
+
+    async fn login(&self, req: Request<Incoming>, from: IpAddr) -> Reply {
+        let at = Instant::now();
+        if !self.may_try(at, from) {
             return refuse(StatusCode::TOO_MANY_REQUESTS, msg!("web.too_many"));
         }
-        let given = body_json(req).await?;
-        if !same(given["token"].as_str().unwrap_or(""), &self.token) {
-            self.fails.lock().unwrap().push_back(Instant::now());
+        let agent = agent_name(&req);
+        let given = letters(body_json(req).await?["passphrase"].as_str().unwrap_or(""));
+        let signed = {
+            let _one = self.signing.lock().unwrap();
+            let pass = current_pass(&self.server, self.words, self.life).map_err(inner)?;
+            if same(&given, &letters(&pass.words)) {
+                // Used: the next browser needs the next one.
+                self.show(&new_pass(&self.server, self.words).map_err(inner)?);
+                Some(self.sign_in(from, agent, None).map_err(inner)?)
+            } else {
+                // Its time may have been up: then this is a new one to show.
+                self.show(&pass);
+                None
+            }
+        };
+        let Some((id, until)) = signed else {
             tokio::time::sleep(FAIL_DELAY).await;
-            return refuse(StatusCode::FORBIDDEN, msg!("web.bad_token"));
-        }
-        let id = random_hex().map_err(|e| Refuse(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-        let mut sessions = self.sessions.lock().unwrap();
-        while sessions.len() >= SESSIONS_MAX {
-            sessions.pop_front();
-        }
-        sessions.push_back(id.clone());
-        Ok(json_reply(StatusCode::OK, &json!({ "session": id })))
+            return refuse(StatusCode::FORBIDDEN, msg!("web.bad_passphrase"));
+        };
+        self.was_right(at, from);
+        // Said where the user will see it: here, and on their terminals.
+        let notice = msg!("web.signed_in", addr = from.to_string());
+        println!("{notice}");
+        let server = self.server.clone();
+        tokio::spawn(async move {
+            let _ = crate::control::notice(&server, notice).await;
+        });
+        Ok(json_reply(StatusCode::OK, &signed_json(&id, until, self.life)))
     }
+
+    /// Trade a sign-in that is about to run out for a new one.
+    fn renew<B>(&self, req: &Request<B>, from: IpAddr) -> Reply {
+        let id = self.bearer(req).unwrap_or("");
+        let Some((until, _)) = self.knows(id, from) else { return refuse(StatusCode::UNAUTHORIZED, msg!("web.needs_login")) };
+        let (Some(until), Some(life)) = (until, self.life) else { return refuse(StatusCode::CONFLICT, msg!("web.renew_never")) };
+        let open = renew_from(until, life);
+        if now() < open {
+            return refuse(StatusCode::CONFLICT, msg!("web.renew_early", time = clock(open)));
+        }
+        let (new, until) = self.sign_in(from, agent_name(req), Some(id)).map_err(inner)?;
+        Ok(json_reply(StatusCode::OK, &signed_json(&new, until, self.life)))
+    }
+
+    /// End sign-ins: one by its number, or all. How many ended.
+    fn sign_out(&self, which: Option<u64>) -> usize {
+        let mut sessions = self.sessions.lock().unwrap();
+        let before = sessions.len();
+        sessions.retain(|s| which.is_some_and(|n| s.n != n));
+        before - sessions.len()
+    }
+}
+
+/// The browser as it names itself, made safe to print.
+fn agent_name<B>(req: &Request<B>) -> String {
+    header_str(req, header::USER_AGENT).unwrap_or("").chars().filter(|c| !c.is_control()).take(80).collect()
 }
 
 async fn body_json(req: Request<Incoming>) -> Result<Value, Refuse> {
@@ -250,6 +493,13 @@ fn strings() -> Value {
         "aliases": msg!("web.ui.aliases"),
         "attach": msg!("web.ui.attach"),
         "attached": msg!("web.ui.attached"),
+        "passphrase": msg!("web.ui.passphrase"),
+        "ran_out": msg!("web.ui.ran_out"),
+        "show": msg!("web.ui.show"),
+        "sign_in": msg!("web.ui.sign_in"),
+        "sign_in_what": msg!("web.ui.sign_in_what"),
+        "stay": msg!("web.ui.stay"),
+        "until": msg!("web.ui.until"),
         "bad_target": msg!("web.ui.bad_target"),
         "close": msg!("web.ui.close"),
         "delete": msg!("web.ui.delete"),
@@ -323,7 +573,7 @@ fn alias(ask: &Value) -> Reply {
 }
 
 /// The requests of the page, after the checks every one of them gets.
-async fn route(st: &Arc<State>, req: Request<Incoming>) -> Reply {
+async fn route(st: &Arc<State>, from: IpAddr, req: Request<Incoming>) -> Reply {
     let host = header_str(&req, header::HOST).unwrap_or("").to_string();
     if !st.names.contains(&host_name(&host)) {
         return refuse(StatusCode::FORBIDDEN, msg!("web.refused_host"));
@@ -334,24 +584,29 @@ async fn route(st: &Arc<State>, req: Request<Incoming>) -> Reply {
     {
         return Ok(reply(StatusCode::OK, kind, *body));
     }
+    // The page's words, for the sign-in form too.
+    if method == Method::GET && path == "/api/strings" {
+        return Ok(json_reply(StatusCode::OK, &strings()));
+    }
     let ours = origin_ok(header_str(&req, header::ORIGIN), &host);
     if (method != Method::GET || path == "/ws") && !ours {
         return refuse(StatusCode::FORBIDDEN, msg!("web.refused_origin"));
     }
     if method == Method::POST && path == "/api/login" {
-        return st.login(req).await;
+        return st.login(req, from).await;
     }
     // A browser cannot put a header on a WebSocket: there the id is the
     // first thing said on it, before anything else is done.
     if method == Method::GET && path == "/ws" {
-        return upgrade(st, req);
+        return upgrade(st, from, req);
     }
-    if !st.signed_in(&req) {
+    if !st.signed_in(&req, from) {
         return refuse(StatusCode::UNAUTHORIZED, msg!("web.needs_login"));
     }
     let pane = path.strip_prefix("/api/pane/").map(crate::control::parse_pane);
     match (method, path.as_str(), pane) {
         (Method::GET, "/api/state", _) => state(st).await,
+        (Method::POST, "/api/renew", _) => st.renew(&req, from),
         (Method::POST, "/api/alias", _) => alias(&body_json(req).await?),
         // Through the same door as any outside program: the server decides
         // which panes may be read and closed this way.
@@ -367,8 +622,8 @@ async fn route(st: &Arc<State>, req: Request<Incoming>) -> Reply {
     }
 }
 
-async fn handle(st: Arc<State>, req: Request<Incoming>) -> Response<Full<Bytes>> {
-    let mut r = match route(&st, req).await {
+async fn handle(st: Arc<State>, from: IpAddr, req: Request<Incoming>) -> Response<Full<Bytes>> {
+    let mut r = match route(&st, from, req).await {
         Ok(r) => r,
         Err(Refuse(code, why)) => json_reply(code, &json!({ "error": why })),
     };
@@ -386,7 +641,7 @@ async fn handle(st: Arc<State>, req: Request<Incoming>) -> Response<Full<Bytes>>
 }
 
 /// Answer a WebSocket handshake and run a terminal on the connection.
-fn upgrade(st: &Arc<State>, req: Request<Incoming>) -> Reply {
+fn upgrade(st: &Arc<State>, from: IpAddr, req: Request<Incoming>) -> Reply {
     let lower = |name: HeaderName| header_str(&req, name).unwrap_or("").to_ascii_lowercase();
     let key = req.headers().get(header::SEC_WEBSOCKET_KEY).cloned();
     let (Some(key), true) = (key, lower(header::UPGRADE) == "websocket" && lower(header::SEC_WEBSOCKET_VERSION) == "13") else {
@@ -400,7 +655,7 @@ fn upgrade(st: &Arc<State>, req: Request<Incoming>) -> Reply {
         limits.max_message_size = Some(MESSAGE_MAX);
         limits.max_frame_size = Some(MESSAGE_MAX);
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(limits)).await;
-        terminal(&st, ws, &query).await;
+        terminal(&st, from, ws, &query).await;
     });
     let mut r = Response::new(Full::new(Bytes::new()));
     *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
@@ -432,7 +687,7 @@ fn said(text: &str) -> Option<In> {
 }
 
 /// One terminal: the client, with the WebSocket as its keys and screen.
-async fn terminal<S>(st: &State, ws: WebSocketStream<S>, query: &str)
+async fn terminal<S>(st: &State, from: IpAddr, ws: WebSocketStream<S>, query: &str)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
 {
@@ -449,17 +704,33 @@ where
     // First the id of a signed-in browser, and soon; nothing before that.
     let first = tokio::time::timeout(SIGN_IN_WAIT, from_page.next()).await;
     let known = match first {
-        Ok(Some(Ok(Message::Text(t)))) => {
-            serde_json::from_str::<Value>(t.as_str()).is_ok_and(|v| v["type"] == "auth" && st.knows(v["session"].as_str().unwrap_or("")))
-        }
-        _ => false,
+        Ok(Some(Ok(Message::Text(t)))) => serde_json::from_str::<Value>(t.as_str())
+            .ok()
+            .filter(|v| v["type"] == "auth")
+            .and_then(|v| st.knows(v["session"].as_str().unwrap_or(""), from)),
+        _ => None,
     };
-    if !known {
-        let _ = out_tx.try_send(Message::text(json!({ "type": "bye", "text": msg!("web.needs_login"), "signed_out": true }).to_string()));
+    let signed_out = |text: String| Message::text(json!({ "type": "bye", "text": text, "signed_out": true }).to_string());
+    let Some((until, mut alive)) = known else {
+        let _ = out_tx.try_send(signed_out(msg!("web.needs_login")));
         drop(out_tx);
         let _ = writer.await;
         return;
-    }
+    };
+    // The terminal ends with the sign-in: when its time is up, or when it
+    // is ended or traded for a new one.
+    let over = async {
+        let time_up = async {
+            match until {
+                Some(until) => tokio::time::sleep(Duration::from_secs(until.saturating_sub(now()))).await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            _ = time_up => {}
+            _ = async { while alive.changed().await.is_ok() {} } => {}
+        }
+    };
     let (in_tx, in_rx) = mpsc::unbounded_channel::<In>();
     tokio::spawn(async move {
         while let Some(Ok(m)) = from_page.next().await {
@@ -500,47 +771,220 @@ where
         let opts = Opts { kitty: false, welcome: false, hints, summary: true, rows, cols, session };
         client::drive(&cfg, stream, in_rx, &mut sink, opts).await
     };
-    let bye = run.await.unwrap_or_else(|e| e.to_string());
-    let _ = out_tx.try_send(Message::text(json!({ "type": "bye", "text": bye }).to_string()));
+    let last = tokio::select! {
+        bye = run => Message::text(json!({ "type": "bye", "text": bye.unwrap_or_else(|e| e.to_string()) }).to_string()),
+        _ = over => signed_out(msg!("web.signed_out")),
+    };
+    let _ = out_tx.try_send(last);
     drop(out_tx);
     let _ = writer.await;
 }
 
-/// `peermux web`
-pub async fn serve(server: &str, listen: Option<String>, new_token: bool) -> Result<()> {
+/// Where the running `peermux web` takes requests from `peermux web
+/// --sessions` and the like: a socket beside the server's, for the user
+/// alone.
+fn admin_path(server: &str) -> Result<PathBuf> {
+    Ok(socket_path(server)?.with_extension("web.sock"))
+}
+
+/// One request of those: a line of JSON in, a line out.
+fn admin_answer(st: &State, ask: &Value) -> Value {
+    match ask["op"].as_str() {
+        Some("sessions") => {
+            let sessions = st.sessions.lock().unwrap();
+            let now = now();
+            // Never the ids: they are what signing in gives.
+            let list: Vec<Value> = sessions
+                .iter()
+                .filter(|s| s.until.is_none_or(|until| now < until))
+                .map(|s| json!({ "n": s.n, "address": s.addr.to_string(), "browser": s.agent, "since": s.since, "until": s.until }))
+                .collect();
+            json!({ "sessions": list })
+        }
+        Some("sign_out") => json!({ "ended": st.sign_out(ask["n"].as_u64()) }),
+        Some("new_passphrase") => {
+            let _one = st.signing.lock().unwrap();
+            match new_pass(&st.server, st.words) {
+                Ok(pass) => {
+                    st.show(&pass);
+                    json!({ "ended": st.sign_out(None) })
+                }
+                Err(e) => json!({ "error": e.to_string() }),
+            }
+        }
+        _ => json!({ "error": msg!("web.bad_request") }),
+    }
+}
+
+async fn admin_serve(st: Arc<State>, listener: tokio::net::UnixListener) {
+    while let Ok((stream, _)) = listener.accept().await {
+        let st = st.clone();
+        tokio::spawn(async move {
+            let (rd, mut wr) = stream.into_split();
+            let mut line = String::new();
+            let read = tokio::io::BufReader::new(tokio::io::AsyncReadExt::take(rd, BODY_MAX as u64)).read_line(&mut line).await;
+            if read.is_ok() {
+                let answer = admin_answer(&st, &serde_json::from_str(&line).unwrap_or(Value::Null));
+                let _ = wr.write_all(format!("{answer}\n").as_bytes()).await;
+            }
+        });
+    }
+}
+
+/// Ask the running `peermux web`; None if there is none.
+async fn admin_ask(server: &str, ask: Value) -> Result<Option<Value>> {
+    let Ok(mut stream) = tokio::net::UnixStream::connect(admin_path(server)?).await else { return Ok(None) };
+    stream.write_all(format!("{ask}\n").as_bytes()).await?;
+    let mut line = String::new();
+    tokio::io::BufReader::new(&mut stream).read_line(&mut line).await?;
+    Ok(Some(serde_json::from_str(&line)?))
+}
+
+/// What `peermux web` does besides serving.
+pub enum Admin {
+    /// Print the passphrase.
+    Show,
+    /// Make a new one and end every sign-in.
+    Renew,
+    /// List who is signed in.
+    Sessions,
+    /// End a sign-in, or all.
+    SignOut(String),
+}
+
+pub async fn admin(server: &str, what: Admin) -> Result<()> {
     let cfg = Config::load()?;
-    socket_path(server)?;
+    let life = life(&cfg);
+    let ended = |answer: Option<Value>| answer.map_or(0, |a| a["ended"].as_u64().unwrap_or(0));
+    match what {
+        Admin::Show => println!("{}", pass_line(&current_pass(server, cfg.web.passphrase_words, life)?, life)),
+        Admin::Renew => {
+            // The running one makes it, between two sign-ins and not during
+            // one; with none running there is nobody to wait for.
+            let (pass, n) = match admin_ask(server, json!({ "op": "new_passphrase" })).await? {
+                Some(answer) => {
+                    if let Some(e) = answer["error"].as_str() {
+                        anyhow::bail!("{e}");
+                    }
+                    let Some(pass) = read_pass(server) else { fail!("web.bad_request") };
+                    (pass, ended(Some(answer)))
+                }
+                None => (new_pass(server, cfg.web.passphrase_words)?, 0),
+            };
+            println!("{}", pass_line(&pass, life));
+            println!("{}", msg!("web.signed_out_count", count = n));
+        }
+        Admin::Sessions => {
+            let Some(answer) = admin_ask(server, json!({ "op": "sessions" })).await? else { fail!("web.not_running") };
+            let list = answer["sessions"].as_array().cloned().unwrap_or_default();
+            if list.is_empty() {
+                println!("{}", msg!("web.nobody"));
+            }
+            for s in list {
+                let text = |k: &str| s[k].as_str().unwrap_or("").to_string();
+                let until = s["until"].as_u64().map_or_else(|| "-".to_string(), clock);
+                let since = clock(s["since"].as_u64().unwrap_or(0));
+                println!(
+                    "{}",
+                    msg!(
+                        "web.session_line",
+                        n = s["n"].as_u64().unwrap_or(0),
+                        addr = text("address"),
+                        since = since,
+                        until = until,
+                        browser = text("browser")
+                    )
+                );
+            }
+        }
+        Admin::SignOut(which) => {
+            let n = match which.as_str() {
+                "all" => None,
+                n => match n.parse::<u64>() {
+                    Ok(n) => Some(n),
+                    Err(_) => fail!("web.bad_sign_out", value = &which),
+                },
+            };
+            let Some(answer) = admin_ask(server, json!({ "op": "sign_out", "n": n })).await? else { fail!("web.not_running") };
+            println!("{}", msg!("web.signed_out_count", count = ended(Some(answer))));
+        }
+    }
+    Ok(())
+}
+
+/// `peermux web`
+pub async fn serve(server: &str, listen: Option<String>) -> Result<()> {
+    let cfg = Config::load()?;
     let want = listen.unwrap_or_else(|| cfg.web.listen.clone());
     let Ok(addr) = want.parse::<SocketAddr>() else { fail!("web.bad_listen", value = &want) };
-    let token = token(new_token)?;
+    let life = life(&cfg);
+    let pass = current_pass(server, cfg.web.passphrase_words, life)?;
+    // One per server name: the other would not hear of sign-outs.
+    let admin = admin_path(server)?;
+    if tokio::net::UnixStream::connect(&admin).await.is_ok() {
+        fail!("web.already", name = server);
+    }
+    let _ = std::fs::remove_file(&admin);
+    let admin_listener = tokio::net::UnixListener::bind(&admin).with_context(|| msg!("io.creating", path = admin.display()))?;
     let listener = tokio::net::TcpListener::bind(addr).await.with_context(|| msg!("web.cannot_listen", addr = addr.to_string()))?;
     let addr = listener.local_addr()?;
     let st = Arc::new(State {
         server: server.to_string(),
-        token,
         names: allowed_names(&addr, &cfg.web.hosts),
+        words: cfg.web.passphrase_words,
+        life,
         sessions: Mutex::default(),
+        next: Mutex::default(),
         fails: Mutex::default(),
+        shown: Mutex::default(),
+        signing: Mutex::default(),
     });
-    println!("{}", msg!("web.link", link = format!("http://{addr}/#token={}", st.token)));
+    println!("{}", msg!("web.link", link = format!("http://{addr}/")));
+    st.show(&pass);
     if !addr.ip().is_loopback() {
         eprintln!("{}", msg!("web.exposed", names = st.names.join(", ")));
     }
-    loop {
-        let Ok((stream, _)) = listener.accept().await else {
-            // Out of descriptors, most likely: let some connections end.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            continue;
-        };
-        let st = st.clone();
-        tokio::spawn(async move {
-            let service = hyper::service::service_fn(move |req| {
-                let st = st.clone();
-                async move { Ok::<_, std::convert::Infallible>(handle(st, req).await) }
+    tokio::spawn(admin_serve(st.clone(), admin_listener));
+    // A passphrase whose time is up is replaced, and one that another
+    // `peermux web --new-passphrase` made is noticed: both are shown.
+    let watch = st.clone();
+    tokio::spawn(async move {
+        let every = Duration::from_secs(watch.life.map_or(30, |l| (l / 4).clamp(1, 30)));
+        loop {
+            tokio::time::sleep(every).await;
+            let _one = watch.signing.lock().unwrap();
+            if let Ok(pass) = current_pass(&watch.server, watch.words, watch.life) {
+                watch.show(&pass);
+            }
+        }
+    });
+    let serve = async {
+        loop {
+            let Ok((stream, peer)) = listener.accept().await else {
+                // Out of descriptors, most likely: let some connections end.
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            };
+            let st = st.clone();
+            // One address in one form, however the listener sees it.
+            let from = peer.ip().to_canonical();
+            tokio::spawn(async move {
+                let service = hyper::service::service_fn(move |req| {
+                    let st = st.clone();
+                    async move { Ok::<_, std::convert::Infallible>(handle(st, from, req).await) }
+                });
+                let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades().await;
             });
-            let _ = hyper::server::conn::http1::Builder::new().serve_connection(TokioIo::new(stream), service).with_upgrades().await;
-        });
+        }
+    };
+    let mut ended = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        _ = serve => {}
+        _ = tokio::signal::ctrl_c() => {}
+        _ = ended.recv() => {}
     }
+    let _ = std::fs::remove_file(&admin);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -587,6 +1031,7 @@ mod tests {
         let a = random_hex().unwrap();
         assert!(is_secret(&a) && a != random_hex().unwrap());
         assert!(same(&a, &a.clone()) && !same(&a, &a[1..]) && !same(&a, &format!("{}0", &a[1..])));
+        assert_eq!(clock(now()).len(), 16);
         assert!(!is_secret("") && !is_secret(&"g".repeat(64)));
         assert_eq!(query_value("rows=30&session=my%20work&cols=100", "session").as_deref(), Some("my work"));
         assert_eq!(query_value("rows=30", "cols"), None);
@@ -603,18 +1048,84 @@ mod tests {
         }
     }
 
+    fn state(life: Option<u64>) -> State {
+        State {
+            server: "x".into(),
+            names: vec![],
+            words: 8,
+            life,
+            sessions: Mutex::default(),
+            next: Mutex::default(),
+            fails: Mutex::default(),
+            shown: Mutex::default(),
+            signing: Mutex::default(),
+        }
+    }
+
     #[test]
-    fn wrong_secrets_are_counted() {
-        let st = State { server: "x".into(), token: random_hex().unwrap(), names: vec![], sessions: Mutex::default(), fails: Mutex::default() };
-        let now = Instant::now();
-        assert!(st.may_try(now));
-        st.fails.lock().unwrap().extend(std::iter::repeat_n(now, FAILS_MAX));
-        assert!(!st.may_try(now + Duration::from_secs(1)));
-        // Only ids that were given out are known.
-        let id = random_hex().unwrap();
-        assert!(!st.knows(&id) && !st.knows(""));
-        st.sessions.lock().unwrap().push_back(id.clone());
-        assert!(st.knows(&id) && !st.knows(&random_hex().unwrap()));
-        assert!(st.may_try(now + FAILS_WINDOW));
+    fn wrong_passphrases_are_counted_by_address() {
+        let st = state(None);
+        let (a, b): (IpAddr, IpAddr) = ("100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap());
+        let t = Instant::now();
+        // Each try counts from when it is made; a right one is taken back.
+        assert!((0..FAILS_EACH).all(|_| st.may_try(t, a)) && !st.may_try(t, a));
+        st.was_right(t, a);
+        assert!(st.may_try(t, a));
+        // One address guessing does not keep another out...
+        assert!(!st.may_try(t + Duration::from_secs(1), a) && st.may_try(t + Duration::from_secs(1), b));
+        // ...until there are too many from everywhere.
+        for i in 0..FAILS_MAX {
+            st.fails.lock().unwrap().push_back((t + Duration::from_secs(1), format!("100.64.1.{i}").parse().unwrap()));
+        }
+        assert!(!st.may_try(t + Duration::from_secs(2), b));
+        // A minute on, all of it is forgotten.
+        assert!(st.may_try(t + Duration::from_secs(1) + FAILS_WINDOW, a) && st.fails.lock().unwrap().len() == 1);
+    }
+
+    #[test]
+    fn passphrases() {
+        let list = &crate::wordlist::WORDS;
+        let mut sorted = list.to_vec();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 7776);
+        assert!(list.iter().all(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'-')));
+        let p = generate(8).unwrap();
+        assert_eq!(p.split(' ').count(), 8);
+        assert!(p.split(' ').all(|w| list.contains(&w)) && p != generate(8).unwrap());
+        assert!(generate(3).is_err() && generate(13).is_err() && generate(4).is_ok() && generate(12).is_ok());
+        // However it is typed.
+        assert_eq!(letters("Yo-Yo  t-shirt\tABACUS\n"), "yoyotshirtabacus");
+        assert!(same(&letters("drop-down felt-tip"), &letters("DropDown-FeltTip")));
+        assert_eq!(letters("12 34 !"), "");
+    }
+
+    #[test]
+    fn sign_ins_run_out_and_belong_to_an_address() {
+        let (a, b): (IpAddr, IpAddr) = ("100.64.0.1".parse().unwrap(), "100.64.0.2".parse().unwrap());
+        let st = state(Some(7200));
+        assert!(st.knows(&random_hex().unwrap(), a).is_none() && st.knows("", a).is_none());
+        let (id, until) = st.sign_in(a, "browser".into(), None).unwrap();
+        assert!(until.is_some_and(|u| u > now() + 7000));
+        assert!(st.knows(&id, a).is_some());
+        // The id alone, from somewhere else, is nothing.
+        assert!(st.knows(&id, b).is_none());
+        // Renewing gives a new id and retires the old one, under the same number.
+        let (alive, n) = (st.knows(&id, a).unwrap().1, st.sessions.lock().unwrap()[0].n);
+        let (new, _) = st.sign_in(a, "browser".into(), Some(&id)).unwrap();
+        assert!(st.knows(&id, a).is_none() && st.knows(&new, a).is_some());
+        assert_eq!(st.sessions.lock().unwrap().iter().map(|s| s.n).collect::<Vec<_>>(), [n]);
+        assert!(alive.has_changed().is_err(), "what hung on the old sign-in was not told");
+        // Its time up, it is gone.
+        st.sessions.lock().unwrap()[0].until = Some(now() - 1);
+        assert!(st.knows(&new, a).is_none() && st.sessions.lock().unwrap().is_empty());
+        // Ending them: one, all.
+        let (one, _) = st.sign_in(a, String::new(), None).unwrap();
+        let (two, _) = st.sign_in(b, String::new(), None).unwrap();
+        let first = st.sessions.lock().unwrap()[0].n;
+        assert_eq!(st.sign_out(Some(first)), 1);
+        assert!(st.knows(&one, a).is_none() && st.knows(&two, b).is_some());
+        assert_eq!((st.sign_out(Some(999)), st.sign_out(None)), (0, 1));
+        // Renewal: in the last hour, or the last half of a short life.
+        assert_eq!((renew_from(100_000, 86_400), renew_from(100_000, 600)), (96_400, 99_700));
     }
 }
