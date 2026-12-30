@@ -6,7 +6,7 @@ use crate::keys::Scanner;
 use crate::proto::*;
 use crate::route::Route;
 use crate::server::socket_path;
-use crate::ui::{Effect, Mode, Ui, status_left};
+use crate::ui::{Confirming, Effect, Mode, Ui, status_left};
 use anyhow::{Context, Result, bail};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -302,6 +302,7 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
     std::io::stdout().write_all(if info.kitty { b"\x1b[?1049h\x1b[>u" } else { b"\x1b[?1049h" })?;
     let mut terminal = ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
     let (cols, rows) = crossterm::terminal::size()?;
+    let own_cols = cols;
     write_frame(&mut wr, &C2S::Hello { proto: PROTO_VERSION, rows: server_rows(cfg.hints, rows), cols, kitty: info.kitty, session }).await?;
 
     let (in_tx, mut in_rx) = mpsc::unbounded_channel::<Vec<u8>>();
@@ -330,6 +331,7 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
     let mut winch = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::window_change())?;
 
     let mut ui = Ui::new(&cfg);
+    ui.screen_cols = Some(own_cols);
     if welcome && cfg.welcome {
         ui.hosts = crate::config::ssh_hosts();
         ui.welcome();
@@ -368,6 +370,7 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
             }
             _ = winch.recv() => {
                 let (cols, rows) = crossterm::terminal::size()?;
+                ui.screen_cols = Some(cols);
                 effects.push(Effect::Send(C2S::Resize { rows: server_rows(cfg.hints, rows), cols }));
             }
             _ = tokio::time::sleep_until(repeat_until), if ui.mode == Mode::Repeat => ui.end_repeat(),
@@ -627,6 +630,11 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         Mode::Prompt { label, input, .. } => {
             let x = row(buf, 0, &[(&format!(" {label} "), chip), (" ", bar), (input, bright)]);
             cursor = Some(Position::new(x.min(w - 1), y));
+        }
+        // Never a question with its end cut off: what is asked is at
+        // the end. (A y to it is a no as well.)
+        Mode::Confirm { text, action: Confirming::Server(_) } if text.chars().count() + 5 > w as usize || !ui.fits(text) => {
+            row(buf, 0, &[(" ? ", warn), (" ", bar), (&msg!("ui.ask_too_long"), bright)]);
         }
         Mode::Confirm { text, .. } => {
             row(buf, 0, &[(" ? ", warn), (" ", bar), (text, bright)]);

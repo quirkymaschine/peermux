@@ -10,8 +10,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU16;
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
-const PASTE_START: &[u8] = b"\x1b[200~";
-const PASTE_END: &[u8] = b"\x1b[201~";
+use crate::keys::{PASTE_END, PASTE_START};
 
 #[derive(Debug, PartialEq)]
 pub enum Confirming {
@@ -110,6 +109,9 @@ pub struct Ui {
     defaults: BTreeMap<String, String>,
     /// Draw the hints bar.
     pub hints_on: bool,
+    /// How wide this client's own screen is, when that is known. The
+    /// view's width is the server's, and may be another client's.
+    pub screen_cols: Option<u16>,
     /// Hosts the welcome screen offers.
     pub hosts: Vec<String>,
     repeat: Vec<String>,
@@ -177,6 +179,7 @@ impl Ui {
             scrollback: cfg.scrollback,
             mode: Mode::Normal,
             in_paste: false,
+            screen_cols: None,
             view: View::default(),
             parsers: HashMap::new(),
             message: None,
@@ -535,9 +538,11 @@ impl Ui {
         }
     }
 
-    /// Does a question fit on the bar whole, after its mark?
-    fn fits(&self, text: &str) -> bool {
-        text.chars().count() + 5 <= self.view.cols as usize
+    /// Does a question fit on the bar whole, after its mark, on the
+    /// screen it is read on?
+    pub fn fits(&self, text: &str) -> bool {
+        let cols = self.screen_cols.map_or(self.view.cols, |own| own.min(self.view.cols));
+        text.chars().count() + 5 <= cols as usize
     }
 
     fn refuse_unread(&mut self, id: u64, out: &mut Vec<Effect>) {
@@ -987,6 +992,14 @@ mod tests {
         assert_eq!(feed(&mut ui, &[b"\x1b[200~y\x1b[201~"]), []);
         assert!(matches!(ui.mode, Mode::Confirm { .. }));
         assert_eq!(feed(&mut ui, &[b"n"]), [Effect::Send(C2S::Confirm { id: 7, yes: false })]);
+        // Text that leaves a sequence open does not swallow the end of the
+        // paste: keys after it are keys again.
+        for open in [&b"\x1bO"[..], b"\x1b", b"\xf0", b"\x1b\xf0", b"\x1b[1;"] {
+            let paste = [&b"\x1b[200~x"[..], open, b"\x1b[201~"].concat();
+            assert_eq!(feed(&mut ui, &[&paste[..], b"\x02d"]), [input(&[&b"x"[..], open].concat()), Effect::Detach], "{open:?}");
+        }
+        // The end marker may come in pieces.
+        assert_eq!(feed(&mut ui, &[b"\x1b[200~ab\x1b[20", b"1~", b"\x02d"]), [input(b"ab"), Effect::Detach]);
         // Nor reach a command after the prefix; into a prompt it is text.
         assert_eq!(feed(&mut ui, &[b"\x02", b"\x1b[200~d\x1b[201~", b"d"]), [Effect::Detach]);
         assert_eq!(
@@ -1039,6 +1052,20 @@ mod tests {
         assert_eq!(feed(&mut ui, &[b"\x02"]), [Effect::Send(C2S::Confirm { id: 9, yes: false })]);
         assert_eq!((&ui.mode, ui.message.as_deref()), (&Mode::Normal, Some("refused a request too long to show whole on this screen")));
         assert_eq!(feed(&mut ui, &[b"y"]), [input(b"y")]);
+        // What counts is this screen, not the width the server has from
+        // another client: 60 wide here, the question is 61 with its mark.
+        ui.screen_cols = Some(60);
+        let q = format!("a program on bastion asks to open {}", "h".repeat(7));
+        ui.on_server(S2C::Confirm { id: 10, text: q.clone() }, &mut out);
+        assert_eq!(feed(&mut ui, &[b"\x02"]), [Effect::Send(C2S::Confirm { id: 10, yes: false })]);
+        // It fits at 61; narrowed while it is open, a y is a no.
+        ui.screen_cols = Some(61);
+        ui.on_server(S2C::Confirm { id: 11, text: q }, &mut out);
+        assert_eq!(feed(&mut ui, &[b"\x02"]), []);
+        assert!(matches!(ui.mode, Mode::Confirm { .. }));
+        ui.screen_cols = Some(60);
+        assert_eq!(feed(&mut ui, &[b"y"]), [Effect::Send(C2S::Confirm { id: 11, yes: false })]);
+        ui.screen_cols = None;
         // With nothing waiting the prefix is the prefix again.
         assert_eq!(feed(&mut ui, &[b"\x02c"]), [cmd(Command::NewWindow { target: None, relative: false })]);
     }

@@ -7,7 +7,12 @@ use std::collections::BTreeMap;
 #[derive(Default)]
 pub struct Scanner {
     buf: Vec<u8>,
+    /// Between the paste markers: what comes is text, not keys.
+    in_paste: bool,
 }
+
+pub const PASTE_START: &[u8] = b"\x1b[200~";
+pub const PASTE_END: &[u8] = b"\x1b[201~";
 
 fn utf8_len(b: u8) -> usize {
     match b {
@@ -63,11 +68,38 @@ impl Scanner {
         if self.buf.is_empty() {
             return None;
         }
+        if self.in_paste {
+            return self.next_pasted(flush);
+        }
         match self.unit_len() {
-            Some(n) => Some(self.buf.drain(..n).collect()),
+            Some(n) => {
+                let unit: Vec<u8> = self.buf.drain(..n).collect();
+                self.in_paste = unit == PASTE_START;
+                Some(unit)
+            }
             None if flush => Some(std::mem::take(&mut self.buf)),
             None => None,
         }
+    }
+}
+
+impl Scanner {
+    /// Inside a paste nothing is cut as a key: the text comes whole, up to
+    /// the end marker, which is found wherever it is. Cutting by keys
+    /// could take the start of the marker for the end of a sequence the
+    /// text left open, and the paste would never end.
+    fn next_pasted(&mut self, flush: bool) -> Option<Vec<u8>> {
+        if self.buf.starts_with(PASTE_END) {
+            self.in_paste = false;
+            return Some(self.buf.drain(..PASTE_END.len()).collect());
+        }
+        let n = match self.buf.windows(PASTE_END.len()).position(|w| w == PASTE_END) {
+            Some(at) => at,
+            None if flush => self.buf.len(),
+            // Keep back an end that could be the marker's beginning.
+            None => (0..PASTE_END.len()).rev().find(|k| self.buf.ends_with(&PASTE_END[..*k])).map_or(self.buf.len(), |k| self.buf.len() - k),
+        };
+        (n > 0).then(|| self.buf.drain(..n).collect())
     }
 }
 
