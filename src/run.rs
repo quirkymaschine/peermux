@@ -3,6 +3,7 @@
 //! a question, and runs the command over them.
 
 use crate::config::Config;
+use crate::route::Route;
 use crate::ssh::{Ssh, ensure_masters, shell_quote};
 use anyhow::{Context, Result};
 use std::process::Stdio;
@@ -37,9 +38,38 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
 }
 
+/// Waiting for the user: which server to ask, and for how long.
+pub struct WaitAuth<'a> {
+    pub server: &'a str,
+    pub patience: Duration,
+}
+
+/// How long `--wait-auth` waits when no time limit was given.
+pub const AUTH_PATIENCE: Duration = Duration::from_secs(120);
+
+/// Have the user sign in to `route` in a tab of the peermux they are
+/// attached to, and wait until that tab is connected. Err says why not.
+async fn signed_in_by_user(route: &Route, hop: &Route, wait: &WaitAuth<'_>) -> Result<(), String> {
+    let opened =
+        crate::control::open_for_auth(wait.server, route).await.map_err(|e| msg!("run.no_one_to_ask", hop = hop.label(), reason = e.to_string()))?;
+    eprintln!("peermux: {}", msg!("run.waiting", target = route.label()));
+    let begun = std::time::Instant::now();
+    loop {
+        match crate::control::pane_state(wait.server, opened.pane).await {
+            Ok(Some(state)) if state == "ssh" || state == "agent" => return Ok(()),
+            Ok(Some(state)) if state != "dead" => {}
+            _ => return Err(msg!("run.not_signed_in", target = route.label())),
+        }
+        if begun.elapsed() >= wait.patience {
+            return Err(msg!("run.sign_in_timed_out", target = route.label(), seconds = wait.patience.as_secs()));
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
 /// The process that runs `words` on `target`, not yet started. Err holds
 /// what to tell the user when the target cannot be reached without them.
-pub async fn prepare(target: &str, words: &[String]) -> Result<Result<tokio::process::Command, String>> {
+pub async fn prepare(target: &str, words: &[String], wait: Option<WaitAuth<'_>>) -> Result<Result<tokio::process::Command, String>> {
     let route = crate::alias::resolve(target)?;
     let Some(first) = words.first() else { fail!("run.no_command") };
     if route.is_local() {
@@ -50,7 +80,16 @@ pub async fn prepare(target: &str, words: &[String]) -> Result<Result<tokio::pro
     let cfg = Config::load()?;
     let ssh = Ssh::new(&cfg, &crate::config::runtime_dir()?);
     if let Err(hop) = ensure_masters(&ssh, &route).await {
-        return Ok(Err(msg!("run.unreachable", hop = hop.label())));
+        let Some(wait) = wait else {
+            return Ok(Err(msg!("run.unreachable", hop = hop.label())));
+        };
+        if let Err(why) = signed_in_by_user(&route, &hop, &wait).await {
+            return Ok(Err(why));
+        }
+        // The tab made the shared connections; they are what is used now.
+        if let Err(hop) = ensure_masters(&ssh, &route).await {
+            return Ok(Err(msg!("run.unreachable", hop = hop.label())));
+        }
     }
     let argv = ssh.exec(&route, &remote_line(words));
     let mut cmd = tokio::process::Command::new(&argv[0]);
@@ -92,8 +131,14 @@ fn keep(mut from: impl AsyncRead + Unpin + Send + 'static) -> (tokio::task::Join
 }
 
 /// Run and keep what it printed.
-pub async fn captured(target: &str, words: &[String], stdin: Option<String>, timeout: Option<Duration>) -> Result<Outcome> {
-    let mut cmd = match prepare(target, words).await? {
+pub async fn captured(
+    target: &str,
+    words: &[String],
+    stdin: Option<String>,
+    timeout: Option<Duration>,
+    wait: Option<WaitAuth<'_>>,
+) -> Result<Outcome> {
+    let mut cmd = match prepare(target, words, wait).await? {
         Ok(cmd) => cmd,
         Err(why) => return Ok(Outcome { exit: EXIT_UNREACHABLE, stderr: why, ..Default::default() }),
     };
@@ -140,14 +185,15 @@ pub async fn captured(target: &str, words: &[String], stdin: Option<String>, tim
 }
 
 /// `peermux run`: returns the exit status for this process.
-pub async fn cli(target: &str, words: &[String], timeout: Option<u64>, json: bool) -> Result<i32> {
+pub async fn cli(server: &str, target: &str, words: &[String], timeout: Option<u64>, wait_auth: bool, json: bool) -> Result<i32> {
     let timeout = timeout.map(Duration::from_secs);
+    let wait = wait_auth.then(|| WaitAuth { server, patience: timeout.unwrap_or(AUTH_PATIENCE) });
     if json {
-        let outcome = captured(target, words, None, timeout).await?;
+        let outcome = captured(target, words, None, timeout, wait).await?;
         println!("{}", serde_json::to_string(&outcome)?);
         return Ok(outcome.exit);
     }
-    let mut cmd = match prepare(target, words).await? {
+    let mut cmd = match prepare(target, words, wait).await? {
         Ok(cmd) => cmd,
         Err(why) => {
             eprintln!("peermux: {why}");
@@ -207,17 +253,17 @@ mod tests {
     #[tokio::test]
     async fn local_commands_are_captured_with_their_status() {
         let words = |w: &[&str]| w.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        let out = captured("local", &words(&["sh", "-c", "echo out; echo err >&2; exit 3"]), None, None).await.unwrap();
+        let out = captured("local", &words(&["sh", "-c", "echo out; echo err >&2; exit 3"]), None, None, None).await.unwrap();
         assert_eq!(out, Outcome { exit: 3, stdout: "out\n".into(), stderr: "err\n".into(), timed_out: false, truncated: false });
-        let out = captured("local", &words(&["cat"]), Some("fed".into()), None).await.unwrap();
+        let out = captured("local", &words(&["cat"]), Some("fed".into()), None, None).await.unwrap();
         assert_eq!((out.exit, out.stdout.as_str()), (0, "fed"));
-        let out = captured("local", &words(&["sh", "-c", "echo early; sleep 30"]), None, Some(Duration::from_millis(300))).await.unwrap();
+        let out = captured("local", &words(&["sh", "-c", "echo early; sleep 30"]), None, Some(Duration::from_millis(300)), None).await.unwrap();
         assert_eq!((out.exit, out.timed_out, out.stdout.as_str()), (EXIT_TIMEOUT, true, "early\n"));
         // More than is kept: the command still ends, and it is said.
-        let out = captured("local", &words(&["sh", "-c", "head -c 1200000 /dev/zero | tr '\\0' x"]), None, None).await.unwrap();
+        let out = captured("local", &words(&["sh", "-c", "head -c 1200000 /dev/zero | tr '\\0' x"]), None, None, None).await.unwrap();
         assert_eq!((out.exit, out.stdout.len(), out.truncated), (0, CAPTURE_MAX, true));
-        assert!(captured("local", &[], None, None).await.is_err());
-        assert!(captured("local", &words(&["/nonexistent/program"]), None, None).await.is_err());
-        assert!(captured("a;b", &words(&["true"]), None, None).await.is_err());
+        assert!(captured("local", &[], None, None, None).await.is_err());
+        assert!(captured("local", &words(&["/nonexistent/program"]), None, None, None).await.is_err());
+        assert!(captured("a;b", &words(&["true"]), None, None, None).await.is_err());
     }
 }

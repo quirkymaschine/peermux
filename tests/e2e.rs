@@ -136,6 +136,19 @@ impl Env {
         format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
     }
 
+    /// A file the stand-in writes a moment after the pane says it is
+    /// connected.
+    fn read_when_written(&self, name: &str) -> String {
+        let end = Instant::now() + Duration::from_secs(5);
+        loop {
+            match std::fs::read_to_string(self.dir.join(name)) {
+                Ok(text) if !text.trim().is_empty() => return text,
+                _ if Instant::now() > end => panic!("{name} was not written"),
+                _ => std::thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    }
+
     fn ssh_log(&self) -> String {
         std::fs::read_to_string(self.dir.join("ssh/log")).unwrap_or_default()
     }
@@ -448,7 +461,7 @@ fn plain_ssh_pane_reconnects_by_itself() {
     // The connection goes: the pane says so and keeps trying.
     env.touch("down");
     std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
-    let pid = std::fs::read_to_string(env.dir.join("ssh/shell.plain.pid")).unwrap();
+    let pid = env.read_when_written("ssh/shell.plain.pid");
     std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
     c.wait_for("plain ● reconnecting");
     c.wait_for("connection lost; reconnecting");
@@ -480,7 +493,7 @@ fn plain_ssh_pane_waits_for_enter_when_told_to() {
     c.send("secret\r");
     c.wait_for("plain ● ssh");
     std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
-    let pid = std::fs::read_to_string(env.dir.join("ssh/shell.plain.pid")).unwrap();
+    let pid = env.read_when_written("ssh/shell.plain.pid");
     std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
     c.wait_for("plain ● dead");
     c.wait_for("connection lost — press Enter to reconnect");
@@ -899,6 +912,58 @@ fn a_tab_from_outside_starts_the_server() {
         assert!(Instant::now() < end, "the server stayed");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+#[test]
+fn run_waits_for_the_user_to_sign_in() {
+    let env = Env::new("");
+    // Nobody to ask: no server, and then a server nobody is attached to.
+    let (code, _, err) = run_plain(&env, &["run", "--wait-auth", "beta", "true"]);
+    assert!(code == 255 && err.contains("could not connect to beta without asking you anything, and could not ask: no peermux server"), "{err}");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+
+    // The command waits; the host shows up as a tab in front of the user,
+    // with the reason on the bar.
+    let waiting = {
+        let dir = env.dir.clone();
+        std::thread::spawn(move || {
+            let mut cmd = std::process::Command::new(BIN);
+            cmd.args(["run", "--wait-auth", "alpha>beta", "--", "sh", "-c", "echo on-$FAKE_HOST"])
+                .env_clear()
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", dir.join("home"))
+                .env("PEERMUX_RUNTIME_DIR", dir.join("rt"))
+                .env("PEERMUX_CONFIG", dir.join("config.toml"))
+                .env("PEERMUX_STATE_DIR", dir.join("state"))
+                .env("FAKE_SSH_DIR", dir.join("ssh"))
+                .stdin(std::process::Stdio::null());
+            let out = cmd.output().unwrap();
+            (out.status.code(), String::from_utf8_lossy(&out.stdout).into_owned(), String::from_utf8_lossy(&out.stderr).into_owned())
+        })
+    };
+    c.wait_for("alpha password:");
+    c.wait_for("a program is waiting for you to sign in to alpha›beta: this tab");
+    c.send("secret\r");
+    c.wait_for("beta password:");
+    c.send("secret\r");
+    let (code, out, err) = waiting.join().unwrap();
+    assert_eq!((code, out.as_str()), (Some(0), "on-beta\n"), "{err}");
+    assert!(err.contains("waiting for you to sign in to alpha›beta in peermux"), "{err}");
+    // The tab is the user's, not the program's.
+    let t: serde_json::Value = serde_json::from_str(&run_plain(&env, &["ls", "--json"]).1).unwrap();
+    let pane = &t["sessions"][0]["windows"][1]["panes"][0];
+    assert_eq!((pane["label"].as_str(), pane["outside"].as_bool()), (Some("alpha›beta"), Some(false)));
+
+    // Nobody signs in: it gives up when its time is over. A tab that is
+    // closed instead ends the wait at once.
+    let begun = Instant::now();
+    let (code, _, err) = run_plain(&env, &["run", "--wait-auth", "--timeout", "1", "gamma", "true"]);
+    assert!(code == 255 && err.contains("nobody signed in to gamma within 1 second"), "{err}");
+    assert!(begun.elapsed() < Duration::from_secs(10));
+    c.wait_for("gamma password:");
+    c.send("wrong\r");
+    c.wait_for("could not connect");
 }
 
 #[test]

@@ -133,6 +133,11 @@ enum Cmd {
         /// Give up after this many seconds.
         #[arg(long, value_name = "SECONDS")]
         timeout: Option<u64>,
+        /// When a host wants a password or another answer: open it as a
+        /// tab in the running peermux, wait for you to sign in there, then
+        /// run the command.
+        #[arg(long)]
+        wait_auth: bool,
         /// Print one JSON object with the exit status and what was printed.
         #[arg(long)]
         json: bool,
@@ -218,7 +223,7 @@ async fn main() {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
         },
-        Cmd::Run { target, command, timeout, json } => match run::cli(&target, &command, timeout, json).await {
+        Cmd::Run { target, command, timeout, wait_auth, json } => match run::cli(&cli.name, &target, &command, timeout, wait_auth, json).await {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
         },

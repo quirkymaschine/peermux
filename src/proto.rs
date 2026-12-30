@@ -124,6 +124,12 @@ pub enum C2S {
         target: String,
         session: Option<String>,
     },
+    /// One-shot: open a route as a tab in front of the user, who has to
+    /// sign in to it for a program that is waiting. Answered with `Opened`.
+    Auth {
+        proto: u32,
+        target: String,
+    },
     /// One-shot: act on a pane from outside.
     Control {
         proto: u32,

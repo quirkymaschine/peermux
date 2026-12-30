@@ -43,6 +43,20 @@ pub async fn open_detached(name: &str, target: &str, session: Option<String>) ->
     }
 }
 
+/// Ask the server to put a route in front of the user to sign in to.
+pub async fn open_for_auth(name: &str, route: &crate::route::Route) -> Result<Opened> {
+    match ask(name, false, C2S::Auth { proto: PROTO_VERSION, target: route.0.join(">") }).await? {
+        S2C::Opened(Ok(opened)) => Ok(opened),
+        S2C::Opened(Err(e)) => anyhow::bail!("{e}"),
+        _ => fail!("client.unexpected_answer"),
+    }
+}
+
+/// The state of a pane, whoever it belongs to; None when it is gone.
+pub async fn pane_state(name: &str, pane: PaneId) -> Result<Option<String>> {
+    Ok(tree(name).await?.into_iter().flat_map(|s| s.windows).flat_map(|w| w.panes).find(|p| p.id == pane).map(|p| p.state))
+}
+
 async fn control(name: &str, pane: PaneId, op: ControlOp) -> Result<ControlOut> {
     match ask(name, false, C2S::Control { proto: PROTO_VERSION, pane, op }).await? {
         S2C::Controlled(Ok(out)) => Ok(out),

@@ -541,6 +541,11 @@ impl Server {
                 self.send(id, S2C::Opened(res.map_err(|e| e.to_string())));
                 self.sync();
             }
+            C2S::Auth { proto, target } => {
+                let res = check_proto(proto).and_then(|_| self.open_for_auth(&target));
+                self.send(id, S2C::Opened(res.map_err(|e| e.to_string())));
+                self.sync();
+            }
             C2S::Control { proto, pane, op } => {
                 let res = check_proto(proto).and_then(|_| self.control(pane, op));
                 // The answer first: if that was the last pane, the server
@@ -659,6 +664,29 @@ impl Server {
             p.outside = true;
         }
         Ok(Opened { pane, session: name, window, target: route.label() })
+    }
+
+    /// A program cannot reach a route without a password or another answer
+    /// only a person can give: open it as a tab in front of them, in their
+    /// own session, and say why. The pane is theirs, not the program's.
+    fn open_for_auth(&mut self, target: &str) -> Result<Opened> {
+        let route = Route::parse(target)?;
+        if route.is_local() {
+            fail!("alias.local");
+        }
+        let Some(sid) = self.clients.iter().filter(|(_, c)| c.attached).min_by_key(|(id, _)| **id).map(|(_, c)| c.session) else {
+            fail!("server.auth_nobody");
+        };
+        let Some(i) = self.sessions.iter().position(|s| s.id == sid) else { fail!("server.auth_nobody") };
+        self.cur = i;
+        self.add_window(route.clone());
+        let s = &self.sessions[i];
+        let (pane, window, session) = (s.windows[s.active].focus, s.windows[s.active].index, s.name.clone());
+        let notice = msg!("server.auth_notice", target = route.label());
+        for c in self.clients.values().filter(|c| c.attached && c.session == sid) {
+            let _ = c.tx.send(S2C::Message(notice.clone()));
+        }
+        Ok(Opened { pane, session, window, target: route.label() })
     }
 
     fn control(&mut self, pane: PaneId, op: ControlOp) -> Result<ControlOut> {
