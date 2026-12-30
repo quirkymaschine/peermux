@@ -442,8 +442,9 @@ fn real_ssh() {
     let mut c = env.attach();
     c.wait_for("[peermux] 0:");
     c.send(&format!("{PREFIX}S{host}\r"));
-    c.wait("ssh state", |t| {
-        t.lines().last().unwrap_or("").trim_end().ends_with(" ssh")
+    c.wait("a connected pane", |t| {
+        let l = t.lines().last().unwrap_or("").trim_end().to_string();
+        l.ends_with(" ssh") || l.ends_with(" agent")
     });
     c.send("echo one-$((1+1))-$SSH_CONNECTION\r");
     c.wait("a remote shell", |t| remote(t, "one"));
