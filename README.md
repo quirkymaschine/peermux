@@ -19,6 +19,27 @@ peermux ls
 peermux kill-server
 ```
 
+## Install
+
+```
+curl -fsSL https://peermux.app/install.sh | sh
+```
+
+For macOS and Linux, arm64 and x86-64; on Windows, inside WSL. The same
+command upgrades. It downloads the binary for this machine from the latest
+[release](https://github.com/quirkymaschine/peermux/releases), checks it
+against the release's `SHA256SUMS` and puts it in `~/.local/bin`
+(`PEERMUX_INSTALL_DIR` for another place). It also keeps the binaries for
+the other platforms in `~/.local/share/peermux/dist`, so that
+`peermux install <host>` works for a host with another system or processor;
+`PEERMUX_NO_AGENTS=1` skips that. `PEERMUX_VERSION=v0.2.0` installs that
+release instead of the latest.
+
+Or take a binary from the releases page yourself. They are not signed or
+notarised: one downloaded with a browser on macOS needs
+`xattr -d com.apple.quarantine <file>` before it runs. Or build it:
+`cargo build --release`. More at <https://peermux.app>.
+
 ## Keys
 
 The defaults are tmux's. Prefix `C-b`, then:
