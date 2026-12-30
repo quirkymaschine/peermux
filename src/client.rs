@@ -452,6 +452,18 @@ fn put(buf: &mut Buffer, x: u16, y: u16, text: &str, style: Style) {
     }
 }
 
+/// Empty the rows above the bar for a screen that covers the panes. The
+/// cells are reset, not written over with spaces: a space in the default
+/// style keeps the colours of what was drawn there before.
+fn blank(buf: &mut Buffer, w: u16, rows: u16) {
+    let area = buf.area;
+    for y in 0..rows.min(area.height) {
+        for x in 0..w.min(area.width) {
+            buf[(x, y)].reset();
+        }
+    }
+}
+
 /// Draw the whole screen; returns where the cursor belongs, if visible.
 pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     let (w, h) = (area.width, area.height);
@@ -571,9 +583,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     }
 
     if let Mode::Tree { items, sel } = &ui.mode {
-        for y in 0..body {
-            put(buf, 0, y, &" ".repeat(w as usize), Style::default());
-        }
+        blank(buf, w, body);
         // Keep the selection on screen.
         let first = sel.saturating_sub(body.saturating_sub(1) as usize);
         for (row, (i, item)) in items.iter().enumerate().skip(first).take(body as usize).enumerate() {
@@ -584,9 +594,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     }
 
     if let Mode::Keys { scroll } = &ui.mode {
-        for y in 0..body {
-            put(buf, 0, y, &" ".repeat(w as usize), Style::default());
-        }
+        blank(buf, w, body);
         let list = ui.key_list();
         let (_, colw, rows, keys) = ui.key_layout(w);
         let page = body.saturating_sub(1) as usize;
@@ -727,9 +735,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
 fn welcome(ui: &Ui, input: &str, sel: usize, w: u16, body: u16, buf: &mut Buffer) -> Option<Position> {
     let plain = Style::default();
     let dim = Style::default().fg(Color::Indexed(245));
-    for y in 0..body {
-        put(buf, 0, y, &" ".repeat(w as usize), plain);
-    }
+    blank(buf, w, body);
     if w < 20 || body < 6 {
         return None;
     }
@@ -833,11 +839,22 @@ mod tests {
         assert!(all.iter().any(|l| l.contains("Local shells and SSH hosts")), "{all:#?}");
         assert!(all.iter().any(|l| l.contains("ssh") && l.contains("alpha") && l.contains("from your ssh config")), "{all:#?}");
         assert!(!all.iter().any(|l| l.contains("left")), "{all:#?}");
+        // Nothing of the panes shows through, their colours included
+        // ("right" was red), on any screen that covers them.
+        let covered = |buf: &Buffer| !buf.content().iter().any(|c| c.fg == Color::Indexed(1));
+        assert!(covered(&buf));
         let at = cursor.unwrap();
         assert!(all[at.y as usize].contains("Open") && all[at.y as usize].contains("type a host, user@host"), "{all:#?}");
+        for mode in [Mode::Keys { scroll: 0 }, Mode::Tree { items: vec![], sel: 0 }] {
+            ui.mode = mode;
+            let mut buf = Buffer::empty(area);
+            draw(&ui, area, &mut buf);
+            assert!(covered(&buf) && buf[(0, 0)].symbol() != "l", "{:?}", ui.mode);
+        }
         ui.mode = Mode::Normal;
         let mut buf = Buffer::empty(area);
         draw(&ui, area, &mut buf);
+        assert_eq!(buf[(6, 0)].fg, Color::Indexed(1));
         let last = (0..60).map(|x| buf[(x, 15)].symbol().to_string()).collect::<String>();
         assert!(last.starts_with(" C-b  c new tab  S ssh host  F ssh from here  % \" split"), "{last}");
         // Smaller than the view: must not panic.
