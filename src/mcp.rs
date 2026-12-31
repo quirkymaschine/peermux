@@ -164,6 +164,17 @@ fn tools() -> Value {
             "description": "Close a pane that `open` returned, ending what runs in it.",
             "inputSchema": { "type": "object", "properties": { "pane": pane }, "required": ["pane"] },
             "annotations": { "readOnlyHint": false, "destructiveHint": true, "openWorldHint": false }
+        },
+        {
+            "name": "rename",
+            "title": "Name a tab",
+            "description": "Give the tab of a pane that `open` returned a name, shown in the user's tab bar. An empty name takes it away: the tab is then called after its program again.",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "pane": pane, "name": { "type": "string", "description": "The name, at most 64 characters; empty to take it away." } },
+                "required": ["pane", "name"]
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false, "idempotentHint": true, "openWorldHint": false }
         }
     ])
 }
@@ -274,6 +285,10 @@ async fn call(server: &str, tool: &str, args: &Value) -> Result<String> {
         "close" => {
             control::kill(server, pane_arg(args)?).await?;
             "closed".into()
+        }
+        "rename" => {
+            control::rename(server, pane_arg(args)?, text_arg(args, "name")?).await?;
+            "named".into()
         }
         _ => unreachable!("checked by the caller"),
     })
@@ -434,7 +449,7 @@ mod tests {
         let a = ask(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#).await.unwrap();
         let tools = a["result"]["tools"].as_array().unwrap();
         let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-        assert_eq!(names, ["run", "copy", "targets", "list", "open", "send_keys", "capture", "wait", "close"]);
+        assert_eq!(names, ["run", "copy", "targets", "list", "open", "send_keys", "capture", "wait", "close", "rename"]);
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "{t}");
             assert!(t["description"].as_str().is_some_and(|d| !d.is_empty()) && t["annotations"].is_object(), "{t}");

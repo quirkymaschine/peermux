@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
-use unicode_width::UnicodeWidthStr;
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 use vt100::MouseProtocolMode;
 
 pub async fn connect(path: &Path, start: Option<&str>) -> Result<UnixStream> {
@@ -1074,14 +1074,24 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
         mode => {
             let (left, spans) = status_left(&ui.view);
-            let lw = left.chars().count() as u16;
+            let lw = left.width() as u16;
             put(buf, 0, y, &left, bar);
+            // What of it is in these columns.
+            let cut = |a: u16, b: u16| {
+                let mut x = 0u16;
+                let within = |c: &char| {
+                    let at = x;
+                    x += c.width().unwrap_or(0) as u16;
+                    at >= a && at < b
+                };
+                left.chars().filter(within).collect::<String>()
+            };
             if let Some((first, _, _)) = spans.first() {
-                put(buf, 0, y, &left.chars().take(*first as usize).collect::<String>(), chip);
+                put(buf, 0, y, &cut(0, *first), chip);
             }
             for ((a, b, _), win) in spans.iter().zip(&ui.view.windows) {
                 if win.active {
-                    let tab: String = left.chars().skip(*a as usize).take((b - a) as usize).collect();
+                    let tab = cut(*a, *b);
                     put(buf, *a, y, &tab, Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD));
                 }
             }

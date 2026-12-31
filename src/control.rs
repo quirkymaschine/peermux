@@ -175,6 +175,20 @@ pub async fn cli_kill(name: &str, pane: &str) -> Result<()> {
     kill(name, parse_pane(pane)?).await
 }
 
+/// Name the tab a pane is in; an empty name is the tab's own again.
+pub async fn rename(name: &str, pane: PaneId, to: String) -> Result<()> {
+    control(name, pane, ControlOp::Rename(to)).await.map(|_| ())
+}
+
+/// `peermux rename-tab`: the pane given, or the one this runs in.
+pub async fn cli_rename(name: &str, pane: Option<String>, to: String) -> Result<()> {
+    let pane = match pane.or_else(|| std::env::var("PEERMUX_PANE").ok()) {
+        Some(p) => parse_pane(&p).or_else(|e| p.parse::<PaneId>().map_err(|_| e))?,
+        None => fail!("control.which_pane"),
+    };
+    rename(name, pane, to).await
+}
+
 /// `peermux wait-for`: returns the exit status for this process.
 pub async fn cli_wait(name: &str, pane: &str, text: Option<String>, quiet: Option<u64>, state: Option<String>, timeout: u64) -> Result<i32> {
     let until = Until::from(text, quiet, state)?;

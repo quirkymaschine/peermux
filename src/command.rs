@@ -112,6 +112,19 @@ pub enum Command {
         from: String,
         to: Option<String>,
     },
+    /// Name the tab with this index, the active one or not, in this
+    /// session or the one named. An empty name is the tab's own again: its
+    /// program's title, or what runs in it.
+    RenameWindowAt {
+        session: Option<String>,
+        index: usize,
+        name: String,
+    },
+    /// Name a session, the current one or not.
+    RenameSessionAt {
+        session: String,
+        name: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -245,6 +258,15 @@ pub fn parse(words: &[String]) -> Result<Command> {
             _ => fail!("command.usage.resize_pane"),
         },
         "rename-window" | "renamew" => match args.as_slice() {
+            ["-t", t, n] => {
+                let (session, index) = match t.rsplit_once(':') {
+                    Some(("", i)) => (None, i),
+                    Some((s, i)) => (Some(s.to_string()), i),
+                    None => (None, *t),
+                };
+                let index = index.parse().map_err(|_| err!("command.bad_index", value = *t))?;
+                Ok(Command::RenameWindowAt { session, index, name: n.to_string() })
+            }
             [n] => Ok(Command::RenameWindow(n.to_string())),
             _ => fail!("command.usage.rename_window"),
         },
@@ -273,6 +295,7 @@ pub fn parse(words: &[String]) -> Result<Command> {
             _ => fail!("command.usage.switch_client"),
         },
         "rename-session" | "rename" => match args.as_slice() {
+            ["-t", s, n] => Ok(Command::RenameSessionAt { session: s.to_string(), name: n.to_string() }),
             [n] => Ok(Command::RenameSession(n.to_string())),
             _ => fail!("command.usage.rename_session"),
         },
@@ -420,6 +443,14 @@ mod tests {
         assert!(parse_str("set prefix Up").is_err() && parse_str("set prefix C-a C-b").is_err());
         assert_eq!(parse_str("kill-window").unwrap(), Command::KillWindow);
         assert_eq!(parse_str("kill-window -t 2").unwrap(), Command::KillWindowAt(2));
+        // A tab or a session that is not the current one, by where it is.
+        let at = |session: Option<&str>, index, name: &str| Command::RenameWindowAt { session: session.map(String::from), index, name: name.into() };
+        assert_eq!(parse_str("rename-window -t 2 'my tab'").unwrap(), at(None, 2, "my tab"));
+        assert_eq!(parse_str("renamew -t :0 ''").unwrap(), at(None, 0, ""));
+        assert_eq!(parse_str("rename-window -t work:3 \"it's\"").unwrap(), at(Some("work"), 3, "it's"));
+        assert!(parse_str("rename-window -t x name").is_err() && parse_str("rename-window -t 1").is_err());
+        assert_eq!(parse_str("rename-session -t work play").unwrap(), Command::RenameSessionAt { session: "work".into(), name: "play".into() });
+        assert!(parse_str("rename-session -t work").is_err());
         assert_eq!(parse_str("killw -t :0").unwrap(), Command::KillWindowAt(0));
         assert!(parse_str("kill-window -t x").is_err() && parse_str("kill-window 2").is_err());
         assert_eq!(parse_str("web").unwrap(), Command::Web(None));

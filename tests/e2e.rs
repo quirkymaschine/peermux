@@ -1138,7 +1138,7 @@ fn mcp_server_over_pipes() {
         serde_json::json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
     );
     assert_eq!((a["result"]["protocolVersion"].as_str(), a["result"]["serverInfo"]["name"].as_str()), (Some("2025-11-25"), Some("peermux")));
-    assert_eq!(ask("tools/list", serde_json::json!({}))["result"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(ask("tools/list", serde_json::json!({}))["result"]["tools"].as_array().unwrap().len(), 10);
     let mut tool = |name: &str, args: serde_json::Value| -> (bool, String) {
         let a = ask("tools/call", serde_json::json!({ "name": name, "arguments": args }));
         (a["result"]["isError"].as_bool().unwrap(), a["result"]["content"][0]["text"].as_str().unwrap().to_string())
@@ -1950,7 +1950,8 @@ fn sessions() {
     c.wait_for("second-2");
     c.send(&format!("{PREFIX}$"));
     c.wait_for("Rename session:");
-    c.send("play\r");
+    // It starts as the name there is.
+    c.send("\x15play\r");
     c.wait_for(" play ▸0 sh ");
 
     // Another client can sit in the other session; `ls` shows who is where.
@@ -1979,6 +1980,52 @@ fn sessions() {
 }
 
 #[test]
+fn tabs_are_named_by_the_user_or_by_their_program() {
+    let env = Env::new("[control]\nall_panes = true\n");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // A program that gives its terminal a title: the tab is called that.
+    c.send("printf '\\033]2;my title\\007'\r");
+    c.wait_for(" 0 ▸0 my title ");
+
+    // From the list of sessions and tabs, a tab that is not the current
+    // one; the name is text, whatever is in it.
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("·0 my title ▸1 sh ");
+    c.send(&format!("{PREFIX}w"));
+    c.wait_for("    0: my title");
+    c.send("kr");
+    c.wait_for("Rename tab (empty to reset):");
+    c.send("\x15it's \"one\"\r");
+    c.wait_for("·0 it's \"one\" ▸1 sh ");
+
+    // A name that was given stays, whatever the program says next.
+    c.send(&format!("{PREFIX}p"));
+    c.wait_for("▸0 it's \"one\" ");
+    c.send("printf '\\033]2;later\\007'; echo said-$((1+1))\r");
+    c.wait_for("said-2");
+    assert!(c.text().contains("▸0 it's \"one\" "), "{}", c.text());
+    // Without a name the tab is its program's again.
+    c.send(&format!("{PREFIX},"));
+    c.wait_for("Rename tab (empty to reset):");
+    c.send("\x15\r");
+    c.wait_for("▸0 later ");
+
+    // From outside, by a pane of the tab.
+    let t: serde_json::Value = serde_json::from_str(&run_plain(&env, &["ls", "--json"]).1).unwrap();
+    let pane = format!("%{}", t["sessions"][0]["windows"][0]["panes"][0]["id"]);
+    let (code, _, err) = run_plain(&env, &["rename-tab", "-t", &pane, "from outside"]);
+    assert_eq!(code, 0, "{err}");
+    c.wait_for("▸0 from outside ");
+    let t: serde_json::Value = serde_json::from_str(&run_plain(&env, &["ls", "--json"]).1).unwrap();
+    assert_eq!(t["sessions"][0]["windows"][0]["name"].as_str(), Some("from outside"));
+    let (code, _, err) = run_plain(&env, &["rename-tab", "-t", &pane, &"x".repeat(65)]);
+    assert!(code != 0 && err.contains("at most 64"), "{err}");
+    assert_eq!(run_plain(&env, &["rename-tab", "-t", &pane, "--reset"]).0, 0);
+    c.wait_for("▸0 later ");
+}
+
+#[test]
 fn a_new_server_picks_up_panes_held_by_agents() {
     let env = Env::new("");
     env.touch("agent.omega");
@@ -1995,7 +2042,8 @@ fn a_new_server_picks_up_panes_held_by_agents() {
     c.send("echo lower-$((1+1))\r");
     c.wait_for("lower-2");
     c.send(&format!("{PREFIX},"));
-    c.send("remote\r");
+    c.wait_for("Rename tab");
+    c.send("\x15remote\r");
     c.wait_for("▸1 remote ");
 
     // The server dies without a chance to tidy up.

@@ -10,6 +10,7 @@ use crate::web::Standing;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
+use unicode_width::UnicodeWidthStr;
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::keys::{PASTE_END, PASTE_START};
@@ -46,6 +47,16 @@ pub struct TreeItem {
     pub session: String,
     pub window: Option<usize>,
     pub text: String,
+    /// What it is called: the session's name, or the tab's.
+    pub name: String,
+}
+
+/// What a prompt is naming, and what it is called now. `at` is which one,
+/// where that is not the current tab or session.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Renaming {
+    Tab { at: Option<(String, usize)>, was: String },
+    Session { at: Option<String>, was: String },
 }
 
 #[derive(Debug, PartialEq)]
@@ -58,6 +69,10 @@ pub enum Mode {
         label: String,
         input: String,
         template: Option<String>,
+        /// The text is a new name for this, not a command: it starts as
+        /// the name there is, Enter on that changes nothing, and for a tab
+        /// no name at all is its own name again.
+        rename: Option<Renaming>,
     },
     Confirm {
         text: String,
@@ -331,6 +346,8 @@ pub struct Ui {
     press: Option<Press>,
     /// The last click: where, when, and how many in a row it made.
     last_click: Option<(u16, u16, Instant, u8)>,
+    /// The tab last pressed on the bar, and when: twice is to name it.
+    tab_click: Option<(usize, Instant)>,
     /// What was last copied here, for the middle button.
     last_copy: Option<String>,
     /// A pane the wheel was turned over while another had the focus.
@@ -381,9 +398,11 @@ pub fn status_left(view: &View) -> (String, Vec<(u16, u16, usize)>) {
             (_, true) => '·',
             _ => ' ',
         };
-        let start = left.chars().count() as u16;
+        // In columns, as they are on screen: a name may be wider than its
+        // characters are many.
+        let start = left.width() as u16;
         left.push_str(&format!("{mark}{} {} ", win.index, win.name));
-        spans.push((start, left.chars().count() as u16, win.index));
+        spans.push((start, left.width() as u16, win.index));
     }
     (left, spans)
 }
@@ -414,6 +433,7 @@ impl Ui {
             mouse_on: cfg.mouse,
             press: None,
             last_click: None,
+            tab_click: None,
             last_copy: None,
             pending_wheel: None,
             server_level: 0,
@@ -580,6 +600,7 @@ impl Ui {
             Level::Sessions => vec![
                 row("move", &[("↑", up), ("↓", down)], "", msg!("hint.move"), true),
                 row("switch", &[("Enter", b"\r")], "", msg!("hint.switch"), true),
+                row("rename", &[("r", b"r")], "", msg!("hint.rename"), true),
                 row("close", &[("q", b"q")], "", msg!("hint.close"), true),
                 all(true),
             ],
@@ -983,11 +1004,11 @@ impl Ui {
                     }
                     // A prompt goes on; a prefix that is a character is
                     // typed by pressing it twice.
-                    Mode::Prompt { label, mut input, template } => {
+                    Mode::Prompt { label, mut input, template, rename } => {
                         if let Some(k) = key.as_deref().filter(|k| self.is_prefix(unit) && k.chars().count() == 1) {
                             input.push_str(k);
                         }
-                        self.mode = Mode::Prompt { label, input, template };
+                        self.mode = Mode::Prompt { label, input, template, rename };
                     }
                     // Any key but `y` is a no, and so is this one.
                     under => {
@@ -1020,7 +1041,24 @@ impl Ui {
                 Some(key) if self.repeat.contains(&key) && self.bindings.contains_key(&key) => self.bound(&key, out),
                 _ => self.on_unit(unit, out),
             },
-            Mode::Prompt { label, mut input, template } => match key_name(unit).as_deref() {
+            Mode::Prompt { label, mut input, template, rename } => match key_name(unit).as_deref() {
+                // A name goes as it is typed, whatever is in it: it is
+                // never read as a command.
+                Some("Enter") if rename.is_some() => {
+                    let name = input.trim().to_string();
+                    let cmd = match rename.unwrap() {
+                        Renaming::Tab { was, .. } | Renaming::Session { was, .. } if was == name => None,
+                        Renaming::Tab { at: None, .. } => Some(Command::RenameWindow(name)),
+                        Renaming::Tab { at: Some((session, index)), .. } => Some(Command::RenameWindowAt { session: Some(session), index, name }),
+                        // A session is always called something.
+                        Renaming::Session { .. } if name.is_empty() => None,
+                        Renaming::Session { at: None, .. } => Some(Command::RenameSession(name)),
+                        Renaming::Session { at: Some(session), .. } => Some(Command::RenameSessionAt { session, name }),
+                    };
+                    if let Some(cmd) = cmd {
+                        self.exec(cmd, out);
+                    }
+                }
                 Some("Enter") => {
                     if !input.is_empty() {
                         let cmd = match template {
@@ -1041,7 +1079,7 @@ impl Ui {
                         Some(k) if k.chars().count() == 1 => input.push_str(k),
                         _ => {}
                     }
-                    self.mode = Mode::Prompt { label, input, template };
+                    self.mode = Mode::Prompt { label, input, template, rename };
                 }
             },
             Mode::Confirm { action, text } => {
@@ -1207,6 +1245,18 @@ impl Ui {
                     }
                 }
                 Some("q") | Some("Escape") | Some("C-c") => {}
+                // Another name for the one chosen, a tab or a session.
+                Some("r") => match items.get(sel) {
+                    Some(it) => match it.window {
+                        Some(index) => self.rename_tab(it.session.clone(), index, it.name.clone()),
+                        None => {
+                            let rename = Renaming::Session { at: Some(it.session.clone()), was: it.name.clone() };
+                            self.mode =
+                                Mode::Prompt { label: msg!("prompt.rename_session"), input: it.name.clone(), template: None, rename: Some(rename) };
+                        }
+                    },
+                    None => self.mode = Mode::Tree { items, sel },
+                },
                 key => {
                     match key {
                         Some("Up") | Some("k") => sel = sel.saturating_sub(1),
@@ -1217,6 +1267,12 @@ impl Ui {
                 }
             },
         }
+    }
+
+    /// Ask for another name for a tab, the current one or not.
+    fn rename_tab(&mut self, session: String, index: usize, was: String) {
+        let rename = Renaming::Tab { at: Some((session, index)), was: was.clone() };
+        self.mode = Mode::Prompt { label: msg!("prompt.rename_window"), input: was, template: None, rename: Some(rename) };
     }
 
     /// Run the binding for `key`, if any; a repeatable one leaves the door
@@ -1311,7 +1367,21 @@ impl Ui {
                 }
             }
             Command::CommandPrompt { prompt, initial, template } => {
-                self.mode = Mode::Prompt { label: prompt.unwrap_or_else(|| ":".into()), input: initial.unwrap_or_default(), template }
+                // A prompt for a name starts with the name there is.
+                let rename = match template.as_deref().map(|t| command::parse_str(&t.replace("%%", "x"))) {
+                    Some(Ok(Command::RenameWindow(_))) => {
+                        let was = self.view.windows.iter().find(|w| w.active).map(|w| w.name.clone()).unwrap_or_default();
+                        Some(Renaming::Tab { at: None, was })
+                    }
+                    Some(Ok(Command::RenameSession(_))) => Some(Renaming::Session { at: None, was: self.view.session.clone() }),
+                    _ => None,
+                };
+                let input = match (&rename, initial) {
+                    (_, Some(typed)) => typed,
+                    (Some(Renaming::Tab { was, .. } | Renaming::Session { was, .. }), None) => was.clone(),
+                    (None, None) => String::new(),
+                };
+                self.mode = Mode::Prompt { label: prompt.unwrap_or_else(|| ":".into()), input, template, rename }
             }
             Command::ConfirmBefore { prompt, command } => {
                 let text = prompt.unwrap_or_else(|| msg!("ui.confirm", command = command.join(" ")));
@@ -1325,6 +1395,7 @@ impl Ui {
                     label: msg!("prompt.alias"),
                     input: crate::alias::suggest(),
                     template: Some(if force { "save-alias -f '%%'" } else { "save-alias '%%'" }.into()),
+                    rename: None,
                 }
             }
             Command::ChooseTree => {
@@ -1338,12 +1409,18 @@ impl Ui {
                         session: s.name.clone(),
                         window: None,
                         text: msg!("tree.session", name = &s.name, count = s.windows.len()),
+                        name: s.name.clone(),
                     });
                     for (index, name) in &s.windows {
                         if s.name == self.view.session && self.view.windows.iter().any(|w| w.active && w.index == *index) {
                             sel = items.len();
                         }
-                        items.push(TreeItem { session: s.name.clone(), window: Some(*index), text: format!("    {index}: {name}") });
+                        items.push(TreeItem {
+                            session: s.name.clone(),
+                            window: Some(*index),
+                            text: format!("    {index}: {name}"),
+                            name: name.clone(),
+                        });
                     }
                 }
                 self.mode = Mode::Tree { items, sel };
@@ -1389,6 +1466,9 @@ impl Ui {
             })),
             // A server from before it knew the request would hang up on it.
             Command::KillWindowAt(_) if self.server_level < LEVEL_KILL_AT => self.message = Some(msg!("ui.old_server")),
+            Command::RenameWindowAt { .. } | Command::RenameSessionAt { .. } if self.server_level < LEVEL_RENAME_AT => {
+                self.message = Some(msg!("ui.old_server"))
+            }
             c if self.web_running.is_some() && self.ends_server(&c) => {
                 self.mode = Mode::Leave { addr: self.web_running.clone().unwrap_or_default(), command: c };
             }
@@ -1695,7 +1775,20 @@ impl Ui {
         if y.checked_add(1) == Some(self.view.rows) {
             let tabs = status_left(&self.view).1;
             if let Some((_, _, index)) = tabs.iter().find(|(a, b, _)| x >= *a && x < *b) {
-                out.push(Effect::Send(C2S::Command(Command::SelectWindow(*index))));
+                let now = Instant::now();
+                let twice = self.tab_click.take().is_some_and(|(i, at)| i == *index && now.duration_since(at) < DOUBLE_CLICK);
+                let (index, name) = (*index, self.view.windows.iter().find(|w| w.index == *index).map(|w| w.name.clone()));
+                match name {
+                    // The first press went there; the second names it.
+                    Some(was) if twice => {
+                        self.leave_copy();
+                        self.rename_tab(self.view.session.clone(), index, was);
+                    }
+                    _ => {
+                        self.tab_click = Some((index, now));
+                        out.push(Effect::Send(C2S::Command(Command::SelectWindow(index))));
+                    }
+                }
             } else if tabs.first().is_none_or(|t| x < t.0) {
                 // The session's name: the sessions and their tabs.
                 self.leave_copy();
@@ -2305,6 +2398,11 @@ mod tests {
         // A click in the other pane focuses it; on a window name, selects it.
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M\x1b[<0;5;3m"]), [cmd(Command::SelectPane(PaneSel::Id(2)))]);
         assert_eq!(status_left(&ui.view).0, " 0 ·0 sh ▸1 db ");
+        // Where a tab is, in columns: a name with wide characters in it
+        // takes more of them than it has characters.
+        let mut wide = ui.view.clone();
+        wide.windows[0].name = "日本".into();
+        assert_eq!(status_left(&wide).1, [(3, 11, 0), (11, 17, 1)]);
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;6;11M"]), [cmd(Command::SelectWindow(0))]);
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;11;11M"]), [cmd(Command::SelectWindow(1))]);
         // The session name opens the list of sessions and tabs.
@@ -2780,7 +2878,7 @@ mod tests {
     fn saving_an_alias_offers_a_name() {
         let mut ui = ui();
         feed(&mut ui, &[b"\x02A"]);
-        let Mode::Prompt { label, input, template } = &ui.mode else { panic!("{:?}", ui.mode) };
+        let Mode::Prompt { label, input, template, .. } = &ui.mode else { panic!("{:?}", ui.mode) };
         assert_eq!((label.as_str(), template.as_deref()), ("Alias name:", Some("save-alias '%%'")));
         let offered = input.clone();
         assert!(offered.split('-').count() == 4 && crate::alias::valid_name(&offered), "{offered}");
@@ -3098,5 +3196,62 @@ mod tests {
         assert_eq!(feed(&mut ui, &[b"jj\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "work".into(), window: Some(0) }))]);
         assert_eq!(feed(&mut ui, &[b"\x02skkkkkk\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "0".into(), window: None }))]);
         assert_eq!(feed(&mut ui, &[b"\x02sq"]), []);
+    }
+
+    #[test]
+    fn tabs_and_sessions_are_named_where_they_are_seen() {
+        let mut ui = ui();
+        let tab = |session: &str, index, name: &str| cmd(Command::RenameWindowAt { session: Some(session.into()), index, name: name.into() });
+        // The key for it starts with the name there is; Enter on that
+        // changes nothing.
+        feed(&mut ui, &[b"\x02,"]);
+        let Mode::Prompt { label, input, .. } = &ui.mode else { panic!("{:?}", ui.mode) };
+        assert_eq!((label.as_str(), input.as_str()), ("Rename tab (empty to reset):", "db"));
+        assert_eq!(feed(&mut ui, &[b"\r"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        // A name is a name whatever is in it: quotes, spaces, a command.
+        assert_eq!(
+            feed(&mut ui, &[b"\x02,", b"\x15it's \"my\" tab; kill-server\r"]),
+            [cmd(Command::RenameWindow("it's \"my\" tab; kill-server".into()))]
+        );
+        // None at all: the tab is called after its program again.
+        assert_eq!(feed(&mut ui, &[b"\x02,", b"\x15\r"]), [cmd(Command::RenameWindow(String::new()))]);
+        // A session is always called something.
+        assert_eq!(feed(&mut ui, &[b"\x02$", b"\x15\r"]), []);
+        assert_eq!(feed(&mut ui, &[b"\x02$", b"1\r"]), [cmd(Command::RenameSession("01".into()))]);
+
+        // In the list of sessions and tabs: the one chosen, current or not.
+        feed(&mut ui, &[b"\x02w"]);
+        assert!(ui.hints().items.iter().any(|h| h.keys() == "r" && h.what == "rename"));
+        feed(&mut ui, &[b"kr"]);
+        assert!(matches!(&ui.mode, Mode::Prompt { input, .. } if input == "sh"), "{:?}", ui.mode);
+        assert_eq!(feed(&mut ui, &[b"ell\r"]), [tab("0", 0, "shell")]);
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"jjr", b"\x15\r"]), [tab("work", 0, "")]);
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"jr", b"-2\r"]), [cmd(Command::RenameSessionAt { session: "work".into(), name: "work-2".into() })]);
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"r", b"\x03"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+
+        // On the bar: a second press on a tab soon after the first.
+        let press: &[u8] = b"\x1b[<0;6;11M\x1b[<0;6;11m";
+        assert_eq!(feed(&mut ui, &[press]), [cmd(Command::SelectWindow(0))]);
+        assert_eq!(feed(&mut ui, &[press]), []);
+        assert!(
+            matches!(&ui.mode, Mode::Prompt { input, rename: Some(Renaming::Tab { at: Some((s, 0)), .. }), .. } if input == "sh" && s == "0"),
+            "{:?}",
+            ui.mode
+        );
+        assert_eq!(feed(&mut ui, &[b"!\r"]), [tab("0", 0, "sh!")]);
+        // Not after a while, and not on another tab.
+        assert_eq!(feed(&mut ui, &[press]), [cmd(Command::SelectWindow(0))]);
+        ui.tab_click = ui.tab_click.map(|(i, at)| (i, at - Duration::from_secs(1)));
+        assert_eq!(feed(&mut ui, &[press]), [cmd(Command::SelectWindow(0))]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;11;11M\x1b[<0;11;11m"]), [cmd(Command::SelectWindow(1))]);
+        assert_eq!(ui.mode, Mode::Normal);
+
+        // A server from before it knew these is not sent them.
+        ui.on_server(S2C::Hello { proto: LEVEL_RENAME_AT - 1 }, &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"kr", b"x\r"]), []);
+        assert_eq!(ui.message.take().as_deref(), Some("the running peermux server is older than this client: restart it to do that"));
+        assert_eq!(feed(&mut ui, &[b"\x02,", b"x\r"]), [cmd(Command::RenameWindow("dbx".into()))]);
     }
 }

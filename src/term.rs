@@ -82,6 +82,22 @@ struct Cb {
     kitty: Kitty,
     /// The user's terminal speaks the kitty protocol, so say so when asked.
     kitty_ok: bool,
+    /// The title the pane's program last gave its terminal, and whether
+    /// it gave one since the last `feed`.
+    title: String,
+    title_news: bool,
+}
+
+/// How long a title a program gives its terminal may be.
+pub const MAX_TITLE: usize = 40;
+
+/// A title as a program sent it, made fit to show: it is text from
+/// whatever runs in the pane, on this machine or another, so nothing in it
+/// may move a cursor, and it is short.
+pub fn clean_title(raw: &[u8]) -> String {
+    let text = String::from_utf8_lossy(raw);
+    let kept: String = text.chars().filter(|c| !c.is_control() && *c != '\u{fffd}').collect();
+    kept.trim().chars().take(MAX_TITLE).collect::<String>().trim_end().to_string()
 }
 
 impl vt100::Callbacks for Cb {
@@ -109,6 +125,14 @@ impl vt100::Callbacks for Cb {
         }
     }
 
+    /// OSC 0 and OSC 2: what a tab without a name of its own is called.
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        // Said every time, the same as before or not: whoever keeps it
+        // may have dropped it since (the pane's program was started again).
+        self.title = clean_title(title);
+        self.title_news = true;
+    }
+
     fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
         let Some((first, rest)) = params.split_first() else {
             return;
@@ -133,6 +157,9 @@ pub struct TermOut {
     pub requests: Vec<Vec<String>>,
     /// The receiver's copy of this pane may be stale; send a fresh snapshot.
     pub resync: bool,
+    /// The program gave its terminal a title: this one, cleaned. Empty
+    /// when it took its title away.
+    pub title: Option<String>,
 }
 
 pub struct Term {
@@ -158,6 +185,7 @@ impl Term {
             replies: std::mem::take(&mut cb.replies),
             requests: std::mem::take(&mut cb.requests),
             resync: left_alt && self.resync_on_alt_exit,
+            title: std::mem::take(&mut cb.title_news).then(|| cb.title.clone()),
         };
         if out.resync {
             self.resync_on_alt_exit = false;
@@ -290,6 +318,24 @@ mod tests {
         t.feed(b"a\r\n\r\nb\r\n");
         assert_eq!(t.text(5), "a\n\nb");
         assert_eq!(Term::new(3, 10, 0).text(5), "");
+    }
+
+    #[test]
+    fn a_title_is_kept_clean_and_short() {
+        let mut t = Term::new(5, 20, 0);
+        // OSC 2 and OSC 0, ended either way.
+        assert_eq!(t.feed(b"\x1b]2;my title\x07").title.as_deref(), Some("my title"));
+        assert_eq!(t.feed(b"\x1b]0;  other \x1b\\").title.as_deref(), Some("other"));
+        // The icon's name is not a title, and plain text gives none.
+        assert_eq!(t.feed(b"\x1b]1;icon\x07text").title, None);
+        // The same again is said again: the one before may be forgotten.
+        assert_eq!(t.feed(b"\x1b]2;other\x07").title.as_deref(), Some("other"));
+        // Nothing in it moves a cursor, and it is not long.
+        assert_eq!(clean_title(b"a\x1b[2Jb\rc\x9b\xffd"), "a[2Jbcd");
+        let long = t.feed(format!("\x1b]2;{}\x07", "\u{e9}".repeat(100)).as_bytes()).title.unwrap();
+        assert_eq!(long.chars().count(), MAX_TITLE);
+        // Taken away again.
+        assert_eq!(t.feed(b"\x1b]2;\x07").title.as_deref(), Some(""));
     }
 
     #[test]

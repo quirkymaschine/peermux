@@ -126,6 +126,23 @@ enum Cmd {
         #[arg(short = 't', value_name = "PANE")]
         pane: String,
     },
+    /// Name the tab a pane is in.
+    ///
+    /// For a pane opened with `open --detached` (any pane, with
+    /// `all_panes` under `[control]`). With --reset the tab is called after
+    /// its program again.
+    RenameTab {
+        /// The pane id, such as %12. Without it, the pane this runs in.
+        #[arg(short = 't', value_name = "PANE")]
+        pane: Option<String>,
+        /// Take the name away: the tab is called after its program's
+        /// title, or what runs in it.
+        #[arg(long, conflicts_with = "to")]
+        reset: bool,
+        /// The tab's new name.
+        #[arg(value_name = "NAME", required_unless_present = "reset")]
+        to: Option<String>,
+    },
     /// Wait until a pane shows text, goes quiet or changes state.
     ///
     /// For a pane opened with `open --detached`. Give exactly one of
@@ -330,6 +347,7 @@ async fn main() {
         Cmd::SendKeys { pane, literal, keys } => control::cli_keys(&cli.name, &pane, &keys, literal).await,
         Cmd::CapturePane { pane, history, json, .. } => control::cli_capture(&cli.name, &pane, history, json).await,
         Cmd::KillPane { pane } => control::cli_kill(&cli.name, &pane).await,
+        Cmd::RenameTab { pane, reset, to } => control::cli_rename(&cli.name, pane, if reset { String::new() } else { to.unwrap_or_default() }).await,
         Cmd::WaitFor { pane, text, quiet, state, timeout } => match control::cli_wait(&cli.name, &pane, text, quiet, state, timeout).await {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),

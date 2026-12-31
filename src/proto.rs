@@ -10,11 +10,13 @@ pub const PROTO_VERSION: u32 = 2;
 /// What a server says of itself in its `Hello`. A client sends the requests
 /// added since `PROTO_VERSION` (`InputTo`, `MoveDivider`) only to a server
 /// that says at least this: an older one would hang up on them.
-pub const SERVER_LEVEL: u32 = 4;
+pub const SERVER_LEVEL: u32 = 5;
 /// From this level a server knows `InputTo` and `MoveDivider`.
 pub const LEVEL_MOUSE: u32 = 3;
 /// From this one, `Command::KillWindowAt`.
 pub const LEVEL_KILL_AT: u32 = 4;
+/// From this one, `Command::RenameWindowAt` and `Command::RenameSessionAt`.
+pub const LEVEL_RENAME_AT: u32 = 5;
 const MAX_FRAME: usize = 64 << 20;
 
 pub type PaneId = u64;
@@ -175,6 +177,9 @@ pub enum ControlOp {
         history: u32,
     },
     Kill,
+    /// Name the tab the pane is in; an empty name is the tab's own again.
+    /// (Last, as new ones are: an older server does not know it.)
+    Rename(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

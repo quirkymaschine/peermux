@@ -23,14 +23,45 @@ enum Event {
     ClientNew(ClientId, mpsc::UnboundedSender<S2C>),
     ClientMsg(ClientId, C2S),
     ClientGone(ClientId),
-    PaneOutput { id: PaneId, seq: u64, data: Vec<u8> },
-    PaneExit { id: PaneId, seq: u64, code: Option<u32> },
-    MasterChecked { id: PaneId, seq: u64, ok: bool },
-    Probed { id: PaneId, seq: u64, agent: bool },
-    AgentUp { route: Route, epoch: u64 },
-    AgentMsg { route: Route, epoch: u64, evt: PaneEvt },
-    AgentDown { route: Route, epoch: u64 },
-    RetryResult { route: Route, ok: bool },
+    PaneOutput {
+        id: PaneId,
+        seq: u64,
+        data: Vec<u8>,
+    },
+    PaneExit {
+        id: PaneId,
+        seq: u64,
+        code: Option<u32>,
+    },
+    MasterChecked {
+        id: PaneId,
+        seq: u64,
+        ok: bool,
+    },
+    Probed {
+        id: PaneId,
+        seq: u64,
+        agent: bool,
+    },
+    AgentUp {
+        route: Route,
+        epoch: u64,
+    },
+    AgentMsg {
+        route: Route,
+        epoch: u64,
+        evt: PaneEvt,
+    },
+    AgentDown {
+        route: Route,
+        epoch: u64,
+    },
+    RetryResult {
+        route: Route,
+        ok: bool,
+    },
+    /// Titles changed a while ago: time to show them.
+    Titles,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -68,6 +99,9 @@ struct Pane {
     outside: bool,
     /// How much it has printed.
     out_bytes: u64,
+    /// The title its program gave its terminal, if any: what its tab is
+    /// called while the user has not named it.
+    title: Option<String>,
 }
 
 struct Window {
@@ -186,7 +220,27 @@ struct Server {
     next_id: u64,
     started: bool,
     quit: bool,
+    /// When a program's title last changed what the clients see, and
+    /// whether a later change is waiting to be shown: a program that
+    /// animates its title is followed a few times a second, not more.
+    titles_at: Option<Instant>,
+    titles_due: bool,
 }
+
+/// How often at most the clients are told of a title that changed.
+const TITLE_EVERY: Duration = Duration::from_millis(300);
+
+/// A name for a tab as someone gave it, checked: `None` is no name, so
+/// that the tab is called after its program again.
+fn tab_name(name: &str) -> Result<Option<String>> {
+    let name = name.trim();
+    if name.chars().any(char::is_control) || name.chars().count() > MAX_TAB_NAME {
+        fail!("server.bad_tab_name", limit = MAX_TAB_NAME);
+    }
+    Ok((!name.is_empty()).then(|| name.to_string()))
+}
+
+const MAX_TAB_NAME: usize = 64;
 
 pub fn socket_path(name: &str) -> Result<PathBuf> {
     if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
@@ -242,6 +296,8 @@ pub async fn run(name: &str) -> Result<()> {
         next_id: 0,
         started: false,
         quit: false,
+        titles_at: None,
+        titles_due: false,
     };
     s.restore();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -351,6 +407,11 @@ impl Server {
             }
             Event::ClientMsg(id, msg) => self.client_msg(id, msg),
             Event::PaneOutput { id, seq, data } => self.pane_output(id, seq, &data),
+            Event::Titles => {
+                self.titles_due = false;
+                self.titles_at = Some(Instant::now());
+                self.sync();
+            }
             Event::PaneExit { id, seq, code } => self.pane_exit(id, seq, code),
             Event::MasterChecked { id, seq, ok } => {
                 if !self.current(id, seq, Stage::Starting) {
@@ -758,6 +819,13 @@ impl Server {
                 }));
             }
             ControlOp::Kill => self.close_pane(pane),
+            ControlOp::Rename(name) => {
+                let name = tab_name(&name)?;
+                let Some(w) = self.sessions.iter_mut().flat_map(|s| s.windows.iter_mut()).find(|w| w.root.contains(pane)) else {
+                    fail!("control.no_pane", pane = pane)
+                };
+                w.name = name;
+            }
         }
         Ok(ControlOut::Done)
     }
@@ -949,6 +1017,10 @@ impl Server {
         if let Some(n) = &w.name {
             return n.clone();
         }
+        // What its program calls itself, if it says.
+        if let Some(title) = self.panes.get(&w.focus).and_then(|p| p.title.clone()) {
+            return title;
+        }
         match self.panes.get(&w.focus) {
             Some(p) if !p.route.is_local() => p.route.label(),
             _ => shell_name(),
@@ -1019,6 +1091,7 @@ impl Server {
                 hop: 0,
                 outside: false,
                 out_bytes: 0,
+                title: None,
             },
         );
         id
@@ -1161,6 +1234,8 @@ impl Server {
                 p.pty = Some(pty);
                 p.stage = stage;
                 p.started = Instant::now();
+                // What ran here before named itself; this has not yet.
+                p.title = None;
             }
             Err(e) => self.die(id, &format!("{e:#}")),
         }
@@ -1286,6 +1361,9 @@ impl Server {
             pty.write(&out.replies);
         }
         self.to_viewers(id, S2C::Output { pane: id, data: data.to_vec() });
+        if let Some(title) = out.title {
+            self.pane_title(id, title);
+        }
         if out.resync
             && let Some(m) = self.snapshot_msg(id)
         {
@@ -1293,6 +1371,36 @@ impl Server {
         }
         for req in out.requests {
             self.request(id, req);
+        }
+    }
+
+    /// A pane's program gave its terminal a title, or took it away. The
+    /// clients hear of it where it changes what a tab is called, and then
+    /// not at once every time.
+    fn pane_title(&mut self, id: PaneId, title: String) {
+        let Some(p) = self.panes.get_mut(&id) else { return };
+        let title = (!title.is_empty()).then_some(title);
+        if p.title == title {
+            return;
+        }
+        p.title = title;
+        let shows = self.sessions.iter().flat_map(|s| &s.windows).any(|w| w.focus == id && w.name.is_none());
+        if !shows || self.titles_due {
+            return;
+        }
+        match self.titles_at.map(|at| at.elapsed()) {
+            Some(since) if since < TITLE_EVERY => {
+                self.titles_due = true;
+                let tx = self.tx.clone();
+                tokio::spawn(async move {
+                    tokio::time::sleep(TITLE_EVERY - since).await;
+                    let _ = tx.send(Event::Titles).await;
+                });
+            }
+            _ => {
+                self.titles_at = Some(Instant::now());
+                self.sync();
+            }
         }
     }
 
@@ -1371,6 +1479,9 @@ impl Server {
                 p.out_bytes += data.len() as u64;
                 let out = p.term.feed(&data);
                 self.to_viewers(id, S2C::Output { pane: id, data });
+                if let Some(title) = out.title {
+                    self.pane_title(id, title);
+                }
                 if out.resync
                     && let Some(m) = self.snapshot_msg(id)
                 {
@@ -1609,7 +1720,23 @@ impl Server {
                 let area = self.area();
                 self.win().root.resize(area, focus, dir, n);
             }
-            Command::RenameWindow(name) => self.win().name = (!name.is_empty()).then_some(name),
+            Command::RenameWindow(name) => self.win().name = tab_name(&name)?,
+            Command::RenameWindowAt { session, index, name } => {
+                let name = tab_name(&name)?;
+                let si = match &session {
+                    Some(s) => self.sessions.iter().position(|x| x.name == *s).ok_or_else(|| err!("server.no_session", name = s))?,
+                    None => self.cur,
+                };
+                let w = self.sessions[si].windows.iter_mut().find(|w| w.index == index).ok_or_else(|| err!("server.no_window", index = index))?;
+                w.name = name;
+            }
+            Command::RenameSessionAt { session, name } => {
+                let si = self.sessions.iter().position(|x| x.name == session).ok_or_else(|| err!("server.no_session", name = &session))?;
+                if name != session {
+                    self.check_session_name(&name)?;
+                    self.sessions[si].name = name;
+                }
+            }
             Command::SwapPane { up } => {
                 let w = self.win();
                 let order = w.root.panes();
