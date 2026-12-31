@@ -47,7 +47,8 @@ input, select { background: var(--bg); border: 1px solid var(--line); border-rad
 input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 #top { display: flex; align-items: center; gap: 0.3em; background: var(--bar); padding: 0.2em 0.4em; }
-#top button { white-space: nowrap; flex: none; }
+/* Room to hit: the labels are small, what takes the click is not. */
+#top button { white-space: nowrap; flex: none; padding: 0.5em 0.9em; min-height: 34px; }
 #tabs { flex: 0 1 auto; min-width: 0; }
 #home { color: var(--accent); font-weight: 600; }
 #tabs { display: flex; gap: 0.25em; overflow-x: auto; scrollbar-width: none; }
@@ -111,4 +112,6 @@ h2 { font-size: 0.8rem; letter-spacing: 0.06em; text-transform: uppercase; color
    is under 16px takes the focus: the terminal's hidden one included. */
 @media (pointer: coarse) {
   input, select, textarea, .xterm .xterm-helper-textarea { font-size: 16px !important; }
+  /* A finger is wider than a pointer. */
+  #top button, #top select { min-height: 44px; min-width: 44px; }
 }
