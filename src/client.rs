@@ -713,6 +713,13 @@ pub async fn drive(
                     xfer_up = x.up;
                     tokio::spawn(transfer(opts.server.clone(), x, xfer_tx.clone()));
                 }
+                // Written where the settings are read from; what is ticked
+                // holds for this client whether or not that works.
+                Effect::SaveHints { level, ids } => {
+                    if let Err(e) = crate::config::set_hint_keys(level, ids.as_deref()) {
+                        ui.message = Some(msg!("ui.hints_not_saved", reason = format!("{e:#}")));
+                    }
+                }
                 Effect::Web(did) => {
                     if let Some(server) = &opts.web {
                         ui.web_result(did, web_do(server, did).await);
@@ -966,31 +973,40 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
     }
 
-    if let Mode::Keys { scroll } = &ui.mode {
+    if let Mode::Keys { level, scroll, sel, .. } = &ui.mode {
         blank(buf, w, body);
-        let list = ui.key_list();
-        let (_, colw, rows, keys) = ui.key_layout(w);
+        let list = ui.rows(*level);
+        let (_, colw, rows, keys) = ui.key_layout(*level, w);
         let page = body.saturating_sub(1) as usize;
         let scroll = (*scroll).min(rows.saturating_sub(page));
-        put(buf, 0, 0, &format!(" {} ", msg!("keys.title", prefix = &ui.prefix_name)), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+        put(buf, 0, 0, &format!(" {} ", ui.keys_title(*level)), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
         if rows > page {
             let range = format!(" {} ", msg!("keys.range", first = scroll + 1, last = (scroll + page).min(rows), total = rows));
             put(buf, w.saturating_sub(range.width() as u16), 0, &range, Style::default().fg(Color::Indexed(245)));
         }
-        for (i, (k, v, command)) in list.iter().enumerate() {
+        for (i, entry) in list.iter().enumerate() {
             let (col, row) = (i / rows.max(1), i % rows.max(1));
             if row < scroll || row >= scroll + page {
                 continue;
             }
             let (x, y) = ((col * colw) as u16, (row - scroll) as u16 + 1);
-            // A click on an entry is its key after the prefix.
-            if let Some(key) = ui.bindings.keys().nth(i) {
-                ui.zone(x, x + colw as u16, y, Act::Bound(key.clone()));
-            }
-            put(buf, x + 1, y, &format!("{k:>keys$}"), Style::default().add_modifier(Modifier::BOLD));
-            put(buf, x + keys as u16 + 3, y, v, Style::default());
+            // The one the keys act on.
+            let (plain, dim) = if i == *sel {
+                let lit = Style::default().fg(Color::Black).bg(ACCENT);
+                put(buf, x, y, &" ".repeat(colw.saturating_sub(1)), lit);
+                (lit, lit)
+            } else {
+                (Style::default(), Style::default().fg(Color::Indexed(245)))
+            };
+            // A click on the tick is the tick; on the rest, the key.
+            ui.zone(x, x + 4, y, Act::Tick(i));
+            ui.zone(x + 4, x + colw as u16, y, Act::Pick(i));
+            put(buf, x, y, if entry.on { "[x]" } else { "[ ]" }, plain);
+            let k = entry.keys();
+            put(buf, x + 5, y, &format!("{k:>keys$}"), plain.add_modifier(Modifier::BOLD));
+            put(buf, x + keys as u16 + 7, y, &entry.what, plain);
             // The command behind the words, for those who know tmux.
-            put(buf, x + (keys + 5 + v.width()) as u16, y, command, Style::default().fg(Color::Indexed(245)));
+            put(buf, x + (keys + 9 + entry.what.width()) as u16, y, &entry.command, dim);
         }
     }
 
@@ -1067,7 +1083,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             // What peermux is doing with the keys, then the focused pane's
             // host and how it is held.
             let note = match (mode, ui.focused_screen()) {
-                (Mode::Prefix, _) => Some((format!(" {} ", ui.prefix_name), chip)),
+                (Mode::Prefix | Mode::Over(_), _) => Some((format!(" {} ", ui.prefix_name), chip)),
                 (Mode::Repeat, _) => Some((format!(" {}… ", ui.prefix_name), chip)),
                 (Mode::Copy(_), Some(s)) => Some((format!(" {} ", msg!("bar.copy", offset = s.scrollback(), total = s.scrollback_len())), warn)),
                 _ if ui.transfer.is_some() => Some((format!(" {} ", ui.transfer.as_deref().unwrap_or("")), warn)),
@@ -1109,7 +1125,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         let on_row = |x0: u16, x1: u16, act: &Act| ui.zone(x0, x1.min(w), y, act.clone());
         if let Some(lead) = &list.lead {
             // Lit while peermux waits for the key after the prefix.
-            let style = if ui.mode == Mode::Prefix {
+            let style = if matches!(ui.mode, Mode::Prefix | Mode::Over(_)) {
                 Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
             } else {
                 Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD)
@@ -1119,11 +1135,19 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             x = text.width() as u16;
             on_row(0, x, &Act::Prefix);
         }
-        for hint in &list.items {
+        let width = |hint: &crate::ui::Hint| (hint.keys().width() + hint.what.width() + 3) as u16;
+        // Room is kept for the way to all keys, which comes last.
+        let kept = list.items.last().filter(|_| list.pinned).map(width).unwrap_or(0);
+        let mut full = false;
+        for (i, hint) in list.items.iter().enumerate() {
             let (keys, what) = (hint.keys(), &hint.what);
-            let need = (keys.width() + what.width() + 3) as u16;
-            if x + need > w {
-                break;
+            let need = width(hint);
+            let last = i + 1 == list.items.len();
+            if x + need > if last { w } else { w.saturating_sub(kept) } {
+                full = true;
+            }
+            if full && !(last && list.pinned && x + need <= w) {
+                continue;
             }
             put(buf, x + 1, y, &keys, key);
             put(buf, x + 2 + keys.width() as u16, y, what, label);
@@ -1313,7 +1337,19 @@ mod tests {
         // In a mode of its own the hints are that mode's keys.
         keys(&mut ui, b"\x02[");
         assert!(matches!(ui.mode, Mode::Copy(_)));
-        assert_eq!(click(&mut ui, area, Some(11), "leave"), []);
+        assert_eq!(click(&mut ui, area, Some(11), "Enter copy"), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        // The list of that mode's keys: the tick of an entry, and the entry.
+        keys(&mut ui, b"\x02[?");
+        assert_eq!(
+            click(&mut ui, area, None, "[ ]"),
+            [Effect::SaveHints {
+                level: "copy",
+                ids: Some(["move", "page", "word", "line_ends", "top_bottom", "select", "copy", "quit", "all_keys"].map(String::from).to_vec()),
+            }]
+        );
+        assert!(matches!(ui.mode, Mode::Keys { level: crate::ui::Level::Copy, sel: 1, .. }), "{:?}", ui.mode);
+        assert_eq!(click(&mut ui, area, None, "leave"), []);
         assert_eq!(ui.mode, Mode::Normal);
 
         // The list of sessions and tabs: a row is chosen and switched to.
@@ -1410,7 +1446,8 @@ mod tests {
         let line = |y: u16| (0..60).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>();
         let all: Vec<String> = (0..16).map(line).collect();
         assert!(all[14].starts_with(" 0 ▸0 zsh "), "{all:#?}");
-        assert!(all[15].starts_with(" ↑↓ move  Enter open  a-z type a host  Esc close"), "{all:#?}");
+        // Where not every hint fits, the way to all keys still does.
+        assert!(all[15].starts_with(" ↑↓ move  Enter open  a-z type a host  C-b ? all keys"), "{all:#?}");
         assert!(all.iter().any(|l| l.contains("Local shells and SSH hosts")), "{all:#?}");
         assert!(all.iter().any(|l| l.contains("ssh") && l.contains("alpha") && l.contains("from your SSH config")), "{all:#?}");
         assert!(!all.iter().any(|l| l.contains("left")), "{all:#?}");
@@ -1420,7 +1457,9 @@ mod tests {
         assert!(covered(&buf));
         let at = cursor.unwrap();
         assert!(all[at.y as usize].contains("Open") && all[at.y as usize].contains("host, user@host"), "{all:#?}");
-        for mode in [Mode::Keys { scroll: 0 }, Mode::Tree { items: vec![], sel: 0 }] {
+        for mode in
+            [Mode::Keys { level: crate::ui::Level::Prefix, scroll: 0, sel: 0, back: Box::new(Mode::Normal) }, Mode::Tree { items: vec![], sel: 0 }]
+        {
             ui.mode = mode;
             let mut buf = Buffer::empty(area);
             draw(&ui, area, &mut buf);
@@ -1431,7 +1470,7 @@ mod tests {
         draw(&ui, area, &mut buf);
         assert_eq!(buf[(6, 0)].fg, Color::Indexed(1));
         let last = (0..60).map(|x| buf[(x, 15)].symbol().to_string()).collect::<String>();
-        assert!(last.starts_with(" C-b  c new tab  S ssh host  F ssh via this host"), "{last}");
+        assert!(last.starts_with(" C-b  c new tab  S ssh host  ? all keys "), "{last}");
         // Smaller than the view: must not panic.
         let area = Rect::new(0, 0, 3, 2);
         draw(&ui, area, &mut Buffer::empty(area));

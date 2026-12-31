@@ -64,10 +64,17 @@ pub enum Mode {
         action: Confirming,
     },
     Copy(CopyState),
-    /// The list of keys, `scroll` rows down.
+    /// The keys of a level: `sel` is the one chosen, the list is `scroll`
+    /// rows down, and `back` is what closing it returns to.
     Keys {
+        level: Level,
         scroll: usize,
+        sel: usize,
+        back: Box<Mode>,
     },
+    /// The prefix was pressed over this: the key that lists the keys lists
+    /// the ones of what is under it.
+    Over(Box<Mode>),
     Tree {
         items: Vec<TreeItem>,
         sel: usize,
@@ -86,6 +93,77 @@ pub enum Mode {
         addr: String,
         command: Command,
     },
+}
+
+/// A place where the keys have meanings of their own, and the hints bar
+/// keys of its own to show.
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord, Clone, Copy)]
+pub enum Level {
+    /// After the prefix.
+    Prefix,
+    Copy,
+    /// The list of sessions and tabs.
+    Sessions,
+    Web,
+    Leave,
+    /// The list of keys itself.
+    Keys,
+    Welcome,
+    Prompt,
+    Confirm,
+}
+
+impl Level {
+    pub const ALL: [Level; 9] =
+        [Level::Prefix, Level::Copy, Level::Sessions, Level::Web, Level::Leave, Level::Keys, Level::Welcome, Level::Prompt, Level::Confirm];
+
+    /// As `[hint_keys]` in the config names it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Level::Prefix => "prefix",
+            Level::Copy => "copy",
+            Level::Sessions => "sessions",
+            Level::Web => "web",
+            Level::Leave => "leave",
+            Level::Keys => "keys",
+            Level::Welcome => "welcome",
+            Level::Prompt => "prompt",
+            Level::Confirm => "confirm",
+        }
+    }
+
+    pub fn named(name: &str) -> Option<Level> {
+        Level::ALL.into_iter().find(|l| l.name() == name)
+    }
+}
+
+/// One line of a level's list of keys: the keys as shown, each with what
+/// a click on it does, what they do in words, and whether the hints bar
+/// shows it.
+pub struct Row {
+    /// As the config names it: for a key after the prefix the key, for
+    /// the others a word.
+    pub id: String,
+    pub parts: Vec<(String, Option<Act>)>,
+    pub sep: &'static str,
+    pub what: String,
+    /// The words on the bar, which are shorter after the prefix.
+    pub hint: String,
+    /// The command behind a key after the prefix.
+    pub command: String,
+    pub on: bool,
+    /// Without a word from the user.
+    pub default_on: bool,
+    /// Where on the bar: rows with the same first number are one hint.
+    place: (usize, usize),
+    /// Not on the bar for now, though ticked.
+    hidden: bool,
+}
+
+impl Row {
+    pub fn keys(&self) -> String {
+        self.parts.iter().map(|(shown, _)| shown.as_str()).collect::<Vec<_>>().join(self.sep)
+    }
 }
 
 /// What the client is to do about `peermux web`; it answers with
@@ -143,6 +221,8 @@ pub enum Act {
     Prefix,
     /// This entry of the list on screen, chosen.
     Pick(usize),
+    /// The tick of this entry of the list of keys.
+    Tick(usize),
 }
 
 /// A stretch of one row of the screen that a click acts on. They are
@@ -175,6 +255,9 @@ impl Hint {
 pub struct Hints {
     pub lead: Option<String>,
     pub items: Vec<Hint>,
+    /// The last one is the way to the list of all keys: it is shown also
+    /// where the bar is too narrow for all of them.
+    pub pinned: bool,
 }
 
 fn pretty(key: &str) -> String {
@@ -198,6 +281,12 @@ pub enum Effect {
     Copy(String),
     Web(WebDo),
     Transfer(Xfer),
+    /// The keys the hints bar shows on a level were chosen: to the config.
+    /// None is back to what it shows by itself.
+    SaveHints {
+        level: &'static str,
+        ids: Option<Vec<String>>,
+    },
 }
 
 /// A copy between this machine and a pane's host, asked for in the client.
@@ -222,6 +311,8 @@ pub struct Ui {
     defaults: BTreeMap<String, String>,
     /// Draw the hints bar.
     pub hints_on: bool,
+    /// The keys it shows, for the levels where the user chose them.
+    shown: BTreeMap<Level, Vec<String>>,
     /// How wide this client's own screen is, when that is known. The
     /// view's width is the server's, and may be another client's.
     pub screen_cols: Option<u16>,
@@ -311,6 +402,7 @@ impl Ui {
             user_keys: cfg.keys.clone(),
             defaults: crate::keys::default_bindings(),
             hints_on: cfg.hints,
+            shown: cfg.hint_keys.iter().filter_map(|(name, ids)| Some((Level::named(name)?, ids.clone()))).collect(),
             hosts: Vec::new(),
             aliases: Vec::new(),
             repeat: cfg.repeat.clone(),
@@ -337,129 +429,303 @@ impl Ui {
         }
     }
 
-    /// The key that now does what `default_key` does out of the box, as
-    /// the bar shows it, and what a click on it does.
-    fn part_for(&self, default_key: &str) -> Option<(String, Option<Act>)> {
+    /// The key that now does what `default_key` does out of the box.
+    fn key_for(&self, default_key: &str) -> Option<&str> {
         let cmd = self.defaults.get(default_key)?;
-        let key = match self.bindings.get(default_key) {
-            Some(now) if now == cmd => default_key,
-            _ => self.bindings.iter().find(|(_, v)| *v == cmd).map(|(k, _)| k.as_str())?,
-        };
-        Some((pretty(key), Some(Act::Bound(key.to_string()))))
+        match self.bindings.get_key_value(default_key) {
+            Some((key, now)) if now == cmd => Some(key.as_str()),
+            _ => self.bindings.iter().find(|(_, v)| *v == cmd).map(|(k, _)| k.as_str()),
+        }
     }
 
-    /// Several default keys as one hint: all that are still bound.
-    fn hint_for(&self, default_keys: &[&str], sep: &'static str, what: String) -> Option<Hint> {
-        let parts: Vec<_> = default_keys.iter().filter_map(|k| self.part_for(k)).collect();
-        (!parts.is_empty()).then_some(Hint { parts, sep, what })
+    /// The key after the prefix that lists the keys, as it is shown.
+    fn list_key(&self) -> Option<String> {
+        self.bindings.iter().find(|(_, v)| matches!(command::parse_str(v), Ok(Command::ListKeys))).map(|(k, _)| pretty(k))
     }
 
-    pub fn hints(&self) -> Hints {
-        // Keys of a mode of its own: a click is the key itself. One with
-        // nothing to send is only shown.
-        let fixed = |parts: &[(&str, &[u8])], sep: &'static str, what: String| Hint {
-            parts: parts.iter().map(|(shown, bytes)| (shown.to_string(), (!bytes.is_empty()).then(|| Act::Key(bytes.to_vec())))).collect(),
-            sep,
-            what,
-        };
-        let arrows = "←↑↓→";
-        let (up, down): (&[u8], &[u8]) = (b"\x1b[A", b"\x1b[B");
-        match &self.mode {
-            Mode::Normal | Mode::Prefix => {
-                // Only a pane on another host has a route to save.
-                let remote = self.focused().is_some_and(|p| p.state != "local");
-                let list = [
-                    self.hint_for(&["c"], "", msg!("hint.new_tab")),
-                    self.hint_for(&["S"], "", msg!("hint.ssh")),
-                    self.hint_for(&["F"], "", msg!("hint.ssh_here")),
-                    self.hint_for(&["A"], "", msg!("hint.save_alias")).filter(|_| remote),
-                    self.hint_for(&["U", "D"], " ", msg!("hint.files")).filter(|_| remote),
-                    self.hint_for(&["%", "\""], " ", msg!("hint.split")),
-                    self.hint_for(&["Left", "Up", "Down", "Right"], "", msg!("hint.pane")),
-                    self.hint_for(&["n", "p"], " ", msg!("hint.next_prev")),
-                    self.hint_for(&["z"], "", msg!("hint.zoom")),
-                    self.hint_for(&["["], "", msg!("hint.copy_mode")),
-                    self.hint_for(&["w"], "", msg!("hint.sessions")),
-                    self.hint_for(&["d"], "", msg!("hint.detach")),
-                    self.hint_for(&["?"], "", msg!("hint.all_keys")),
-                ];
-                Hints { lead: Some(self.prefix_name.clone()), items: list.into_iter().flatten().collect() }
+    /// The level whose keys a mode has.
+    pub fn level_of(mode: &Mode) -> Level {
+        match mode {
+            Mode::Normal | Mode::Prefix | Mode::Repeat => Level::Prefix,
+            Mode::Prompt { .. } => Level::Prompt,
+            Mode::Confirm { .. } => Level::Confirm,
+            Mode::Copy(_) => Level::Copy,
+            Mode::Keys { .. } => Level::Keys,
+            Mode::Over(under) => Self::level_of(under),
+            Mode::Tree { .. } => Level::Sessions,
+            Mode::Welcome { .. } => Level::Welcome,
+            Mode::Web(_) => Level::Web,
+            Mode::Leave { .. } => Level::Leave,
+        }
+    }
+
+    /// Every key of a level, in the order its list shows them, each with
+    /// whether the hints bar shows it.
+    pub fn rows(&self, level: Level) -> Vec<Row> {
+        let chosen = self.shown.get(&level);
+        let ticked = |id: &str, default_on: bool| chosen.map_or(default_on, |ids| ids.iter().any(|i| i == id));
+        if level == Level::Prefix {
+            // Only a pane on another host has a route to save.
+            let remote = self.focused().is_some_and(|p| p.state != "local");
+            // What the bar says by itself: the keys that out of the box are
+            // these, some of them as one hint.
+            let hints: [(&[&str], &'static str, String, bool); 13] = [
+                (&["c"], "", msg!("hint.new_tab"), false),
+                (&["S"], "", msg!("hint.ssh"), false),
+                (&["F"], "", msg!("hint.ssh_here"), false),
+                (&["A"], "", msg!("hint.save_alias"), !remote),
+                (&["U", "D"], " ", msg!("hint.files"), !remote),
+                (&["%", "\""], " ", msg!("hint.split"), false),
+                (&["Left", "Up", "Down", "Right"], "", msg!("hint.pane"), false),
+                (&["n", "p"], " ", msg!("hint.next_prev"), false),
+                (&["z"], "", msg!("hint.zoom"), false),
+                (&["["], "", msg!("hint.copy_mode"), false),
+                (&["w"], "", msg!("hint.sessions"), false),
+                (&["d"], "", msg!("hint.detach"), false),
+                (&["?"], "", msg!("hint.all_keys"), false),
+            ];
+            let mut placed: HashMap<&str, (usize, usize)> = HashMap::new();
+            for (g, (keys, ..)) in hints.iter().enumerate() {
+                for (i, default_key) in keys.iter().enumerate() {
+                    if let Some(key) = self.key_for(default_key) {
+                        placed.entry(key).or_insert((g, i));
+                    }
+                }
             }
-            Mode::Repeat => Hints {
-                lead: None,
-                items: [(format!("C-{arrows}"), msg!("hint.resize")), (format!("M-{arrows}"), msg!("hint.resize_more"))]
-                    .into_iter()
-                    .filter(|(k, _)| self.repeat.iter().any(|r| r.starts_with(&k[..2])))
-                    .map(|(k, what)| fixed(&[(&k, b"")], "", what))
-                    .collect(),
-            },
-            Mode::Prompt { .. } => Hints {
-                lead: None,
-                items: vec![
-                    fixed(&[("Enter", b"\r")], "", msg!("hint.run")),
-                    fixed(&[("Esc", b"\x1b")], "", msg!("hint.cancel")),
-                    fixed(&[("C-u", b"\x15")], "", msg!("hint.clear")),
-                ],
-            },
-            Mode::Confirm { .. } => Hints {
-                lead: None,
-                items: vec![fixed(&[("y", b"y")], "", msg!("hint.yes")), fixed(&[(&msg!("hint.other_key"), b"n")], "", msg!("hint.no"))],
-            },
-            Mode::Copy(_) => Hints {
-                lead: None,
-                items: vec![
-                    fixed(&[(&format!("{arrows} hjkl"), b"")], "", msg!("hint.move")),
-                    fixed(&[("w", b"w"), ("b", b"b")], " ", msg!("hint.word")),
-                    fixed(&[("0", b"0"), ("$", b"$")], " ", msg!("hint.line_ends")),
-                    fixed(&[("g", b"g"), ("G", b"G")], " ", msg!("hint.top_bottom")),
-                    fixed(&[("Space", b" ")], "", msg!("hint.select")),
-                    fixed(&[("Enter", b"\r")], "", msg!("hint.copy")),
-                    fixed(&[("q", b"q")], "", msg!("hint.quit")),
-                ],
-            },
-            Mode::Keys { .. } => Hints {
-                lead: None,
-                items: vec![
-                    fixed(&[("↑", up), ("↓", down), (" PgUp", b"\x1b[5~"), (" PgDn", b"\x1b[6~")], "", msg!("hint.scroll")),
-                    fixed(&[("q", b"q")], "", msg!("hint.close")),
-                ],
-            },
-            Mode::Tree { .. } => Hints {
-                lead: None,
-                items: vec![
-                    fixed(&[("↑", up), ("↓", down)], "", msg!("hint.move")),
-                    fixed(&[("Enter", b"\r")], "", msg!("hint.switch")),
-                    fixed(&[("q", b"q")], "", msg!("hint.close")),
-                ],
-            },
-            Mode::Web(_) => Hints {
-                lead: None,
-                items: vec![
-                    fixed(&[("s", b"s")], "", msg!("hint.web_start_stop")),
-                    fixed(&[("n", b"n")], "", msg!("hint.web_new")),
-                    fixed(&[("p", b"p")], "", msg!("hint.web_show")),
-                    fixed(&[("y", b"y")], "", msg!("hint.copy")),
-                    fixed(&[("q", b"q")], "", msg!("hint.close")),
-                ],
-            },
-            Mode::Leave { .. } => Hints {
-                lead: None,
-                items: vec![
-                    fixed(&[("x", b"x")], "", msg!("hint.leave_exit")),
-                    fixed(&[("d", b"d")], "", msg!("hint.detach")),
-                    fixed(&[("Esc", b"\x1b")], "", msg!("hint.cancel")),
-                ],
-            },
-            Mode::Welcome { .. } => Hints {
-                lead: None,
-                items: vec![
-                    fixed(&[("↑", up), ("↓", down)], "", msg!("hint.move")),
-                    fixed(&[("Enter", b"\r")], "", msg!("hint.open")),
-                    fixed(&[("a-z", b"")], "", msg!("hint.type_host")),
-                    fixed(&[("Esc", b"\x1b")], "", msg!("hint.close")),
-                    fixed(&[(&format!("{} ?", self.prefix_name), b"")], "", msg!("hint.all_keys")),
-                ],
-            },
+            let show = |cmd: &String| match command::parse_str(cmd) {
+                Ok(Command::CommandPrompt { template: Some(t), .. }) => t.replace("'%%'", "…").replace("%%", "…"),
+                // A command that is typed as far as its name.
+                Ok(Command::CommandPrompt { template: None, initial: Some(typed), .. }) => format!("{} …", typed.trim()),
+                Ok(Command::ConfirmBefore { command, .. }) => format!("{} ?", command.join(" ")),
+                Ok(Command::SaveAlias { name: None, .. }) => format!("{cmd} …"),
+                _ => cmd.clone(),
+            };
+            return self
+                .bindings
+                .iter()
+                .enumerate()
+                .map(|(i, (k, v))| {
+                    let command = show(v);
+                    let (what, command) = match describe(&command) {
+                        Some(words) => (words, command),
+                        None => (command, String::new()),
+                    };
+                    let at = placed.get(k.as_str()).copied();
+                    let (sep, hint, hidden) = match at {
+                        Some((g, _)) => (hints[g].1, hints[g].2.clone(), hints[g].3),
+                        None => ("", what.clone(), false),
+                    };
+                    Row {
+                        id: k.clone(),
+                        parts: vec![(pretty(k), Some(Act::Bound(k.clone())))],
+                        sep,
+                        what,
+                        hint,
+                        command,
+                        on: ticked(k, at.is_some()),
+                        default_on: at.is_some(),
+                        place: at.unwrap_or((hints.len() + i, 0)),
+                        hidden,
+                    }
+                })
+                .collect();
+        }
+        // Keys of a level of its own: a click is the key itself. One with
+        // nothing to send is only shown.
+        let arrows = "←↑↓→";
+        let (up, down): (&'static [u8], &'static [u8]) = (b"\x1b[A", b"\x1b[B");
+        // Where typing is text, the list of keys is behind the prefix.
+        let behind = self.list_key().map(|key| format!("{} {key}", self.prefix_name));
+        let all = |bare: bool| match (bare, &behind) {
+            (true, _) => Some(("all_keys", vec![("?".to_string(), &b"?"[..])], "", msg!("hint.all_keys"), true)),
+            (false, Some(keys)) => Some(("all_keys", vec![(keys.clone(), &b""[..])], "", msg!("hint.all_keys"), true)),
+            (false, None) => None,
+        };
+        let row = |id: &'static str, parts: &[(&str, &'static [u8])], sep: &'static str, what: String, on: bool| {
+            Some((id, parts.iter().map(|(shown, bytes)| (shown.to_string(), *bytes)).collect::<Vec<_>>(), sep, what, on))
+        };
+        let table = match level {
+            Level::Prefix => vec![],
+            Level::Copy => vec![
+                row("move", &[(&format!("{arrows} hjkl"), b"")], "", msg!("hint.move"), true),
+                row("page", &[("PgUp", b"\x1b[5~"), ("PgDn", b"\x1b[6~")], " ", msg!("hint.page"), false),
+                row("half_page", &[("C-u", b"\x15"), ("C-d", b"\x04")], " ", msg!("hint.half_page"), false),
+                row("word", &[("w", b"w"), ("b", b"b")], " ", msg!("hint.word"), true),
+                row("line_ends", &[("0", b"0"), ("$", b"$")], " ", msg!("hint.line_ends"), true),
+                row("first", &[("^", b"^")], "", msg!("hint.first_char"), false),
+                row("top_bottom", &[("g", b"g"), ("G", b"G")], " ", msg!("hint.top_bottom"), true),
+                row("select", &[("Space", b" ")], "", msg!("hint.select"), true),
+                row("unselect", &[("Esc", b"\x1b")], "", msg!("hint.unselect"), false),
+                row("copy", &[("Enter", b"\r")], "", msg!("hint.copy"), true),
+                row("quit", &[("q", b"q")], "", msg!("hint.quit"), true),
+                all(true),
+            ],
+            Level::Keys => vec![
+                row("move", &[("↑", up), ("↓", down), (" PgUp", b"\x1b[5~"), (" PgDn", b"\x1b[6~")], "", msg!("hint.move"), true),
+                row("tick", &[("Space", b" ")], "", msg!("hint.tick"), true),
+                row("do", &[("Enter", b"\r")], "", msg!("hint.do"), true),
+                row("close", &[("q", b"q")], "", msg!("hint.close"), true),
+            ],
+            Level::Sessions => vec![
+                row("move", &[("↑", up), ("↓", down)], "", msg!("hint.move"), true),
+                row("switch", &[("Enter", b"\r")], "", msg!("hint.switch"), true),
+                row("close", &[("q", b"q")], "", msg!("hint.close"), true),
+                all(true),
+            ],
+            Level::Web => vec![
+                row("start_stop", &[("s", b"s")], "", msg!("hint.web_start_stop"), true),
+                row("new", &[("n", b"n")], "", msg!("hint.web_new"), true),
+                row("show", &[("p", b"p")], "", msg!("hint.web_show"), true),
+                row("copy", &[("y", b"y")], "", msg!("hint.copy"), true),
+                row("look", &[("r", b"r")], "", msg!("hint.web_look"), false),
+                row("close", &[("q", b"q")], "", msg!("hint.close"), true),
+                all(true),
+            ],
+            Level::Leave => vec![
+                row("exit", &[("x", b"x")], "", msg!("hint.leave_exit"), true),
+                row("detach", &[("d", b"d")], "", msg!("hint.detach"), true),
+                row("cancel", &[("Esc", b"\x1b")], "", msg!("hint.cancel"), true),
+                all(true),
+            ],
+            Level::Welcome => vec![
+                row("move", &[("↑", up), ("↓", down)], "", msg!("hint.move"), true),
+                row("open", &[("Enter", b"\r")], "", msg!("hint.open"), true),
+                row("type", &[("a-z", b"")], "", msg!("hint.type_host"), true),
+                row("clear", &[("C-u", b"\x15")], "", msg!("hint.clear"), false),
+                row("close", &[("Esc", b"\x1b")], "", msg!("hint.close"), true),
+                all(false),
+            ],
+            Level::Prompt => vec![
+                row("run", &[("Enter", b"\r")], "", msg!("hint.run"), true),
+                row("cancel", &[("Esc", b"\x1b")], "", msg!("hint.cancel"), true),
+                row("clear", &[("C-u", b"\x15")], "", msg!("hint.clear"), true),
+                row("erase", &[("Backspace", b"\x7f")], "", msg!("hint.erase"), false),
+                all(false),
+            ],
+            Level::Confirm => vec![
+                row("yes", &[("y", b"y")], "", msg!("hint.yes"), true),
+                row("no", &[(&msg!("hint.other_key"), b"n")], "", msg!("hint.no"), true),
+                all(false),
+            ],
+        };
+        table
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(i, (id, parts, sep, what, default_on))| Row {
+                id: id.to_string(),
+                parts: parts.into_iter().map(|(shown, bytes)| (shown, (!bytes.is_empty()).then(|| Act::Key(bytes.to_vec())))).collect(),
+                sep,
+                hint: what.clone(),
+                what,
+                command: String::new(),
+                on: ticked(id, default_on),
+                default_on,
+                place: (i, 0),
+                hidden: false,
+            })
+            .collect()
+    }
+
+    /// What the hints bar shows: the ticked keys of the level the mode is.
+    pub fn hints(&self) -> Hints {
+        let arrows = "←↑↓→";
+        if self.mode == Mode::Repeat {
+            let mut items: Vec<Hint> = [(format!("C-{arrows}"), msg!("hint.resize")), (format!("M-{arrows}"), msg!("hint.resize_more"))]
+                .into_iter()
+                .filter(|(k, _)| self.repeat.iter().any(|r| r.starts_with(&k[..2])))
+                .map(|(k, what)| Hint { parts: vec![(k, None)], sep: "", what })
+                .collect();
+            if let Some(key) = self.list_key() {
+                items.push(Hint { parts: vec![(format!("{} {key}", self.prefix_name), Some(Act::Prefix))], sep: "", what: msg!("hint.all_keys") });
+            }
+            return Hints { lead: None, pinned: self.list_key().is_some(), items };
+        }
+        let level = Self::level_of(&self.mode);
+        let mut rows: Vec<Row> = self.rows(level).into_iter().filter(|r| r.on && !r.hidden).collect();
+        rows.sort_by_key(|r| r.place);
+        let mut items: Vec<(usize, Hint)> = Vec::new();
+        for r in rows {
+            match items.last_mut() {
+                Some((g, hint)) if *g == r.place.0 => hint.parts.extend(r.parts),
+                _ => items.push((r.place.0, Hint { parts: r.parts, sep: r.sep, what: r.hint })),
+            }
+        }
+        // The prefix leads where the next key is one after it.
+        let lead = matches!(self.mode, Mode::Normal | Mode::Prefix | Mode::Over(_)).then(|| self.prefix_name.clone());
+        // After the prefix a key is not what it says here: nothing to click.
+        if matches!(self.mode, Mode::Over(_)) {
+            items.iter_mut().flat_map(|(_, h)| h.parts.iter_mut()).for_each(|(_, act)| *act = None);
+        }
+        let pinned = items.last().is_some_and(|(_, h)| h.what == msg!("hint.all_keys"));
+        Hints { lead, pinned, items: items.into_iter().map(|(_, h)| h).collect() }
+    }
+
+    /// The heading of a level's list of keys.
+    pub fn keys_title(&self, level: Level) -> String {
+        match level {
+            Level::Prefix => msg!("keys.title", prefix = &self.prefix_name),
+            Level::Copy => msg!("keys.title.copy"),
+            Level::Sessions => msg!("keys.title.sessions"),
+            Level::Web => msg!("keys.title.web"),
+            Level::Leave => msg!("keys.title.leave"),
+            Level::Keys => msg!("keys.title.keys"),
+            Level::Welcome => msg!("keys.title.welcome"),
+            Level::Prompt => msg!("keys.title.prompt"),
+            Level::Confirm => msg!("keys.title.confirm"),
+        }
+    }
+
+    /// The list of a level's keys, over `back`. At a question it starts on
+    /// the answer that does nothing, so that Enter alone is never a yes.
+    fn open_keys(&mut self, level: Level, back: Mode) {
+        let safe = match level {
+            Level::Confirm => "no",
+            Level::Leave => "cancel",
+            _ => "",
+        };
+        let sel = self.rows(level).iter().position(|r| r.id == safe).unwrap_or(0);
+        self.mode = Mode::Keys { level, scroll: 0, sel, back: Box::new(back) };
+    }
+
+    /// In copy mode, or in a list of keys that was opened over it.
+    fn in_copy(&self) -> bool {
+        let mut mode = &self.mode;
+        while let Mode::Keys { back, .. } = mode {
+            mode = back;
+        }
+        matches!(mode, Mode::Copy(_))
+    }
+
+    /// Tick or untick an entry of a level's list: the bar follows, and the
+    /// config is to be told.
+    fn tick(&mut self, level: Level, i: usize, out: &mut Vec<Effect>) {
+        let mut rows = self.rows(level);
+        let Some(row) = rows.get_mut(i) else { return };
+        row.on = !row.on;
+        let ids: Vec<String> = rows.iter().filter(|r| r.on).map(|r| r.id.clone()).collect();
+        // As it is by itself, it is not said.
+        let ids = (!rows.iter().all(|r| r.on == r.default_on)).then_some(ids);
+        match &ids {
+            Some(ids) => self.shown.insert(level, ids.clone()),
+            None => self.shown.remove(&level),
+        };
+        out.push(Effect::SaveHints { level: level.name(), ids });
+    }
+
+    /// Do what an entry of a level's list is the key for, where the list
+    /// was opened from.
+    fn do_row(&mut self, level: Level, i: usize, back: Mode, out: &mut Vec<Effect>) {
+        match self.rows(level).get(i).and_then(|r| r.parts.iter().find_map(|(_, act)| act.clone())) {
+            Some(Act::Bound(key)) => {
+                self.mode = Mode::Normal;
+                self.bound(&key, out);
+            }
+            Some(Act::Key(bytes)) => {
+                self.mode = back;
+                self.on_unit(&bytes, out);
+            }
+            _ => self.mode = back,
         }
     }
 
@@ -493,50 +759,32 @@ impl Ui {
                 self.bound(&key, out);
             }
             Act::Pick(i) => {
-                if let Mode::Tree { sel, .. } | Mode::Welcome { sel, .. } = &mut self.mode {
+                if let Mode::Tree { sel, .. } | Mode::Welcome { sel, .. } | Mode::Keys { sel, .. } = &mut self.mode {
                     *sel = i;
                     self.on_unit(b"\r", out);
+                }
+            }
+            Act::Tick(i) => {
+                if let Mode::Keys { level, sel, .. } = &mut self.mode {
+                    *sel = i;
+                    let level = *level;
+                    self.tick(level, i, out);
                 }
             }
         }
         true
     }
 
-    /// The bindings as the key list shows them: the key, and what it does
-    /// with the asking left out (`…` is what a prompt will ask for, `?` a
-    /// confirmation).
-    ///
-    /// Each entry: the key, what it does in plain words, and the command
-    /// behind it. A binding the words do not cover has the command alone.
-    pub fn key_list(&self) -> Vec<(String, String, String)> {
-        let show = |cmd: &String| match command::parse_str(cmd) {
-            Ok(Command::CommandPrompt { template: Some(t), .. }) => t.replace("'%%'", "…").replace("%%", "…"),
-            // A command that is typed as far as its name.
-            Ok(Command::CommandPrompt { template: None, initial: Some(typed), .. }) => format!("{} …", typed.trim()),
-            Ok(Command::ConfirmBefore { command, .. }) => format!("{} ?", command.join(" ")),
-            Ok(Command::SaveAlias { name: None, .. }) => format!("{cmd} …"),
-            _ => cmd.clone(),
-        };
-        self.bindings
-            .iter()
-            .map(|(k, v)| {
-                let command = show(v);
-                match describe(&command) {
-                    Some(words) => (pretty(k), words, command),
-                    None => (pretty(k), command, String::new()),
-                }
-            })
-            .collect()
-    }
-
-    /// How the key list is laid out on a screen `w` wide: (columns, column
-    /// width, rows, width of the keys). Every entry fits whole; what does
-    /// not fit in height is reached by scrolling.
-    pub fn key_layout(&self, w: u16) -> (usize, usize, usize, usize) {
-        let list = self.key_list();
-        let keys = list.iter().map(|(k, _, _)| k.chars().count()).max().unwrap_or(1);
-        let widest = list.iter().map(|(_, v, c)| v.chars().count() + if c.is_empty() { 0 } else { c.chars().count() + 2 }).max().unwrap_or(1);
-        let colw = (keys + widest + 6).min((w as usize).max(1));
+    /// How a level's list of keys is laid out on a screen `w` wide:
+    /// (columns, column width, rows, width of the keys). Every entry fits
+    /// whole, after its tick; what does not fit in height is reached by
+    /// scrolling.
+    pub fn key_layout(&self, level: Level, w: u16) -> (usize, usize, usize, usize) {
+        let list = self.rows(level);
+        let keys = list.iter().map(|r| r.keys().chars().count()).max().unwrap_or(1);
+        let widest =
+            list.iter().map(|r| r.what.chars().count() + if r.command.is_empty() { 0 } else { r.command.chars().count() + 2 }).max().unwrap_or(1);
+        let colw = (keys + widest + 10).min((w as usize).max(1));
         let cols = ((w as usize) / colw).max(1);
         (cols, colw, list.len().div_ceil(cols), keys)
     }
@@ -635,6 +883,13 @@ impl Ui {
                 Mode::Prompt { input, .. } | Mode::Welcome { input, .. } if !marker => {
                     input.extend(String::from_utf8_lossy(unit).chars().filter(|c| !c.is_control()));
                 }
+                // The prefix was pressed over a field: what is pasted is
+                // still for the field.
+                Mode::Over(under) if !marker => {
+                    if let Mode::Prompt { input, .. } | Mode::Welcome { input, .. } = &mut **under {
+                        input.extend(String::from_utf8_lossy(unit).chars().filter(|c| !c.is_control()));
+                    }
+                }
                 _ => {}
             }
             return;
@@ -662,7 +917,52 @@ impl Ui {
             return;
         }
         self.message = None;
+        // The list of a level's keys: `?` where that is not text or an
+        // answer, and where it is, the prefix first.
+        let lists = match &self.mode {
+            Mode::Copy(_) | Mode::Tree { .. } | Mode::Leave { .. } => true,
+            Mode::Web(panel) => panel.ask.is_none(),
+            Mode::Keys { level, .. } => *level != Level::Keys,
+            _ => false,
+        };
+        if lists && key_name(unit).as_deref() == Some("?") {
+            let back = std::mem::replace(&mut self.mode, Mode::Normal);
+            return self.open_keys(Self::level_of(&back), back);
+        }
+        if matches!(self.mode, Mode::Welcome { .. } | Mode::Prompt { .. } | Mode::Confirm { .. }) && self.is_prefix(unit) {
+            let under = std::mem::replace(&mut self.mode, Mode::Normal);
+            self.mode = Mode::Over(Box::new(under));
+            return;
+        }
         match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::Over(under) => {
+                let key = key_name(unit);
+                let listing =
+                    key.as_deref().and_then(|k| self.bindings.get(k)).is_some_and(|c| matches!(command::parse_str(c), Ok(Command::ListKeys)));
+                match *under {
+                    under if listing => self.open_keys(Self::level_of(&under), under),
+                    // From the welcome screen the prefix is the prefix: the
+                    // screen closes for the command that follows.
+                    Mode::Welcome { .. } => {
+                        if let Some(key) = key {
+                            self.bound(&key, out);
+                        }
+                    }
+                    // A prompt goes on; a prefix that is a character is
+                    // typed by pressing it twice.
+                    Mode::Prompt { label, mut input, template } => {
+                        if let Some(k) = key.as_deref().filter(|k| self.is_prefix(unit) && k.chars().count() == 1) {
+                            input.push_str(k);
+                        }
+                        self.mode = Mode::Prompt { label, input, template };
+                    }
+                    // Any key but `y` is a no, and so is this one.
+                    under => {
+                        self.mode = under;
+                        self.on_unit(b"n", out);
+                    }
+                }
+            }
             Mode::Normal => {
                 if self.is_prefix(unit) {
                     // A question from the server waits here: what is being
@@ -725,28 +1025,40 @@ impl Ui {
                 }
             }
             Mode::Copy(state) => self.copy_key(state, key_name(unit).as_deref(), out),
-            Mode::Keys { mut scroll } => {
+            Mode::Keys { level, mut scroll, mut sel, back } => {
                 let page = self.key_page();
-                let max = self.key_layout(self.view.cols).2.saturating_sub(page);
+                let (count, per_col) = (self.rows(level).len(), self.key_layout(level, self.view.cols).2.max(1));
+                let last = count.saturating_sub(1);
                 match key_name(unit).as_deref() {
-                    Some("q") | Some("Escape") | Some("Enter") | Some("C-c") => {}
+                    Some("q") | Some("Escape") | Some("C-c") => self.mode = *back,
+                    Some("Enter") => self.do_row(level, sel, *back, out),
                     key => {
                         match key {
-                            Some("Up") | Some("k") => scroll = scroll.saturating_sub(1),
-                            Some("Down") | Some("j") => scroll += 1,
-                            Some("PPage") | Some("C-b") => scroll = scroll.saturating_sub(page),
-                            Some("NPage") | Some("C-f") | Some("Space") => scroll += page,
-                            Some("g") | Some("Home") => scroll = 0,
-                            Some("G") | Some("End") => scroll = max,
+                            Some("Up") | Some("k") => sel = sel.saturating_sub(1),
+                            Some("Down") | Some("j") => sel += 1,
+                            Some("Left") | Some("h") => sel = sel.checked_sub(per_col).unwrap_or(sel),
+                            Some("Right") | Some("l") if sel + per_col <= last => sel += per_col,
+                            // A page: the list and the one chosen both.
+                            Some("PPage") | Some("C-b") => (sel, scroll) = (sel.saturating_sub(page), scroll.saturating_sub(page)),
+                            Some("NPage") | Some("C-f") => (sel, scroll) = (sel + page, scroll + page),
+                            Some("g") | Some("Home") => sel = 0,
+                            Some("G") | Some("End") => sel = last,
+                            Some("Space") | Some("x") => self.tick(level, sel, out),
                             _ => {}
                         }
-                        self.mode = Mode::Keys { scroll: scroll.min(max) };
+                        // The one chosen stays on screen.
+                        sel = sel.min(last);
+                        scroll = scroll.min(per_col.saturating_sub(page));
+                        let row = sel % per_col;
+                        if row < scroll {
+                            scroll = row;
+                        } else if row >= scroll + page {
+                            scroll = row + 1 - page;
+                        }
+                        self.mode = Mode::Keys { level, scroll: scroll.min(per_col.saturating_sub(page)), sel, back };
                     }
                 }
             }
-            // The prefix works from the welcome screen as from a pane: it
-            // closes the screen and the next key is a command.
-            Mode::Welcome { .. } if self.is_prefix(unit) => self.mode = Mode::Prefix,
             Mode::Welcome { mut input, mut sel } => {
                 let items = self.welcome_items(&input);
                 sel = sel.min(items.len().saturating_sub(1));
@@ -936,7 +1248,7 @@ impl Ui {
                 let text = prompt.unwrap_or_else(|| msg!("ui.confirm", command = command.join(" ")));
                 self.mode = Mode::Confirm { text, action: Confirming::Local(command) };
             }
-            Command::ListKeys => self.mode = Mode::Keys { scroll: 0 },
+            Command::ListKeys => self.open_keys(Level::Prefix, Mode::Normal),
             // A name is offered, to keep or to change, before anything is
             // saved.
             Command::SaveAlias { name: None, force } => {
@@ -1506,7 +1818,7 @@ impl Ui {
                     }
                 }
                 let moved = v.focus != self.view.focus || v.session != self.view.session;
-                if moved && matches!(self.mode, Mode::Copy(_)) {
+                if moved && self.in_copy() {
                     self.set_scroll(0);
                     self.mode = Mode::Normal;
                 }
@@ -1527,7 +1839,7 @@ impl Ui {
             }
             S2C::Snapshot { pane, rows, cols, data } => {
                 self.parsers.insert(pane, mirror(rows, cols, self.scrollback, &data));
-                if pane == self.view.focus && matches!(self.mode, Mode::Copy(_)) {
+                if pane == self.view.focus && self.in_copy() {
                     self.mode = Mode::Normal;
                 }
             }
@@ -2253,7 +2565,7 @@ mod tests {
         assert_eq!(at(&ui), start);
         feed(&mut ui, &[b"q\x02?"]);
         assert_eq!(feed(&mut ui, &[b"\x1b[<65;5;3M"]), []);
-        assert!(matches!(ui.mode, Mode::Keys { scroll: 3 }), "{:?}", ui.mode);
+        assert!(matches!(ui.mode, Mode::Keys { sel: 3, .. }), "{:?}", ui.mode);
         // A press there that is on nothing does nothing.
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M\x1b[<0;5;3m"]), []);
         assert!(matches!(ui.mode, Mode::Keys { .. }));
@@ -2328,9 +2640,14 @@ mod tests {
         // field, it closes the screen for the command that follows.
         let mut ui = ui();
         ui.welcome();
-        feed(&mut ui, &[b"\x02?"]);
-        assert_eq!(ui.mode, Mode::Keys { scroll: 0 });
-        ui.welcome();
+        feed(&mut ui, &[b"\x02"]);
+        assert!(matches!(&ui.mode, Mode::Over(under) if matches!(**under, Mode::Welcome { .. })), "{:?}", ui.mode);
+        // The key that lists the keys lists the ones of this screen, and
+        // closing that list is back on it.
+        feed(&mut ui, &[b"?"]);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Welcome, .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"q"]);
+        assert!(matches!(ui.mode, Mode::Welcome { .. }), "{:?}", ui.mode);
         assert_eq!(feed(&mut ui, &[b"\x02c"]), [cmd(Command::NewWindow { target: None, relative: false })]);
         assert_eq!(ui.mode, Mode::Normal);
         let mut ui = ui_with("");
@@ -2377,13 +2694,13 @@ mod tests {
         assert!(keys(&ui).starts_with("c new tab | S ssh host | F ssh via this host | % \" split | "), "{}", keys(&ui));
         ui.view.focus = 1;
         feed(&mut ui, &[b"\x02["]);
-        assert_eq!(keys(&ui), "←↑↓→ hjkl move | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave");
+        assert_eq!(keys(&ui), "←↑↓→ hjkl move | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave | ? all keys");
         feed(&mut ui, &[b"q\x02:"]);
-        assert_eq!(keys(&ui), "Enter run | Esc cancel | C-u clear");
+        assert_eq!(keys(&ui), "Enter run | Esc cancel | C-u clear | C-b ? all keys");
         feed(&mut ui, &[b"\x03\x02x"]);
-        assert_eq!(keys(&ui), "y yes | any other key no");
+        assert_eq!(keys(&ui), "y yes | any other key no | C-b ? all keys");
         feed(&mut ui, &[b"n\x02\x1b[1;5A"]);
-        assert_eq!(keys(&ui), "C-←↑↓→ resize | M-←↑↓→ resize by 5");
+        assert_eq!(keys(&ui), "C-←↑↓→ resize | M-←↑↓→ resize by 5 | C-b ? all keys");
         // A key that was moved shows where it is now; one that was removed
         // is not offered.
         let ui = ui_with("[keys]\n\"c\" = \"\"\n\"t\" = \"new-window\"\n\"S\" = \"\"\n\"%\" = \"\"");
@@ -2431,8 +2748,8 @@ mod tests {
     #[test]
     fn key_list_fits_and_scrolls() {
         let mut ui = ui();
-        let list = ui.key_list();
-        let find = |k: &str| list.iter().find(|(key, _, _)| key == k).map(|(_, v, c)| (v.as_str(), c.as_str())).unwrap();
+        let list = ui.rows(Level::Prefix);
+        let find = |k: &str| list.iter().find(|r| r.keys() == k).map(|r| (r.what.as_str(), r.command.as_str())).unwrap();
         assert_eq!(find("c"), ("new local tab", "new-window"));
         assert_eq!(find("S"), ("open a host", "new-window …"));
         assert_eq!(find("A"), ("save this pane’s route as an alias", "save-alias …"));
@@ -2442,30 +2759,201 @@ mod tests {
         assert_eq!(find("←"), ("pane to the left", "select-pane -L"));
         assert_eq!((find("3"), find("M-1").0.starts_with("layout ")), (("tab 3", "select-window -t 3"), true));
         // Every default key says what it does.
-        assert!(list.iter().all(|(_, _, c)| !c.is_empty()), "{:?}", list.iter().filter(|(_, _, c)| c.is_empty()).collect::<Vec<_>>());
+        assert!(list.iter().all(|r| !r.command.is_empty()), "{:?}", list.iter().filter(|r| r.command.is_empty()).map(Row::keys).collect::<Vec<_>>());
         // 140 columns: two whole columns.
-        let (cols, colw, rows, _) = ui.key_layout(140);
+        let (cols, colw, rows, _) = ui.key_layout(Level::Prefix, 140);
         assert!(cols == 2 && cols * colw <= 140 && rows == list.len().div_ceil(2), "{cols} {colw} {rows}");
-        assert!(list.iter().all(|(k, v, c)| k.chars().count() + 4 + v.chars().count() + c.chars().count() < colw));
+        assert!(list.iter().all(|r| r.keys().chars().count() + 8 + r.what.chars().count() + r.command.chars().count() < colw));
         // This screen is 81 wide and shows 9 rows: one column, scrolled.
-        let (cols, _, rows, _) = ui.key_layout(81);
-        assert!(cols == 1 && rows == list.len() && rows > ui.key_page());
+        let (cols, _, rows, _) = ui.key_layout(Level::Prefix, 81);
+        let page = ui.key_page();
+        assert!(cols == 1 && rows == list.len() && rows > page);
         // Too narrow for one: still one column.
-        assert_eq!(ui.key_layout(10).0, 1);
+        assert_eq!(ui.key_layout(Level::Prefix, 10).0, 1);
+        let at = |ui: &Ui| match &ui.mode {
+            Mode::Keys { level: Level::Prefix, scroll, sel, .. } => (*sel, *scroll),
+            other => panic!("{other:?}"),
+        };
         feed(&mut ui, &[b"\x02?"]);
-        assert_eq!(ui.mode, Mode::Keys { scroll: 0 });
+        assert_eq!(at(&ui), (0, 0));
+        // The one chosen moves, and the list only when it would leave.
         feed(&mut ui, &[b"jj\x1b[A"]);
-        assert_eq!(ui.mode, Mode::Keys { scroll: 1 });
+        assert_eq!(at(&ui), (1, 0));
+        feed(&mut ui, &[b"\x1b[6~"]);
+        assert_eq!(at(&ui), (1 + page, page));
+        feed(&mut ui, &[b"\x1b[5~"]);
+        assert_eq!(at(&ui), (1, 0));
         feed(&mut ui, &[b"G"]);
-        assert_eq!(ui.mode, Mode::Keys { scroll: rows - ui.key_page() });
-        feed(&mut ui, &[b"jjjj \x1b[6~"]);
-        assert_eq!(ui.mode, Mode::Keys { scroll: rows - ui.key_page() });
+        assert_eq!(at(&ui), (rows - 1, rows - page));
+        feed(&mut ui, &[b"jjjj\x1b[6~"]);
+        assert_eq!(at(&ui), (rows - 1, rows - page));
+        feed(&mut ui, &[b"k"]);
+        assert_eq!(at(&ui), (rows - 2, rows - page));
         feed(&mut ui, &[b"g"]);
-        assert_eq!(ui.mode, Mode::Keys { scroll: 0 });
+        assert_eq!(at(&ui), (0, 0));
         // Other keys neither close it nor reach the pane; q closes.
-        assert_eq!(feed(&mut ui, &[b"xc"]), []);
-        assert_eq!(ui.mode, Mode::Keys { scroll: 0 });
+        assert_eq!(feed(&mut ui, &[b"ic"]), []);
+        assert_eq!(at(&ui), (0, 0));
         assert_eq!(feed(&mut ui, &[b"qz"]), [input(b"z")]);
+        // Enter is the key that is chosen.
+        let c = list.iter().position(|r| r.id == "c").unwrap();
+        feed(&mut ui, &[b"\x02?"]);
+        for _ in 0..c {
+            feed(&mut ui, &[b"j"]);
+        }
+        assert_eq!(feed(&mut ui, &[b"\r"]), [cmd(Command::NewWindow { target: None, relative: false })]);
+        assert_eq!(ui.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn the_keys_the_bar_shows_are_ticked_in_the_list() {
+        let mut ui = ui();
+        let bar = |ui: &Ui| ui.hints().items.into_iter().map(|h| format!("{} {}", h.keys(), h.what)).collect::<Vec<_>>().join(" | ");
+        let saved = |level: &'static str, ids: &[&str]| Effect::SaveHints { level, ids: Some(ids.iter().map(|s| s.to_string()).collect()) };
+        let to = |ui: &mut Ui, level: Level, id: &str| {
+            let i = ui.rows(level).iter().position(|r| r.id == id).unwrap();
+            feed(ui, &[b"g"]);
+            for _ in 0..i {
+                feed(ui, &[b"j"]);
+            }
+        };
+        // By itself a level has ticks where the bar had hints, and no two
+        // entries of a level have one name.
+        for level in Level::ALL {
+            let rows = ui.rows(level);
+            let mut ids: Vec<_> = rows.iter().map(|r| r.id.as_str()).collect();
+            ids.sort();
+            ids.dedup();
+            assert_eq!(ids.len(), rows.len(), "{level:?}");
+            assert!(rows.iter().all(|r| r.on == r.default_on) && rows.iter().any(|r| r.on), "{level:?}");
+        }
+
+        // After the prefix: a key that was not on the bar is put there,
+        // after the ones that are, in its own words.
+        feed(&mut ui, &[b"\x02?"]);
+        to(&mut ui, Level::Prefix, "x");
+        let out = feed(&mut ui, &[b" "]);
+        let Some(Effect::SaveHints { level: "prefix", ids: Some(ids) }) = out.first() else { panic!("{out:?}") };
+        assert_eq!(ids.join(" "), "\" % ? A D Down F Left Right S U Up [ c d n p w x z");
+        feed(&mut ui, &[b"q"]);
+        assert!(bar(&ui).ends_with("| d detach | ? all keys | x close this pane (asks)"), "{}", bar(&ui));
+        // One of two that share a hint goes: the other stays under it.
+        feed(&mut ui, &[b"\x02?"]);
+        to(&mut ui, Level::Prefix, "%");
+        feed(&mut ui, &[b"x"]);
+        to(&mut ui, Level::Prefix, "x");
+        feed(&mut ui, &[b" q"]);
+        assert!(bar(&ui).contains("| \" split | ←↑↓→ switch pane |") && bar(&ui).ends_with("| ? all keys"), "{}", bar(&ui));
+        // Ticked again, it is as it is by itself, which is not a list.
+        feed(&mut ui, &[b"\x02?"]);
+        to(&mut ui, Level::Prefix, "%");
+        assert_eq!(feed(&mut ui, &[b" "]), [Effect::SaveHints { level: "prefix", ids: None }]);
+        feed(&mut ui, &[b"q"]);
+        assert!(bar(&ui).contains("| % \" split |"), "{}", bar(&ui));
+
+        // Copy mode: `?` lists its keys, and closing the list is back in
+        // it, where it was.
+        feed(&mut ui, &[b"\x02[k"]);
+        let Mode::Copy(was) = &ui.mode else { panic!("{:?}", ui.mode) };
+        let was = *was;
+        feed(&mut ui, &[b"?"]);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Copy, .. }), "{:?}", ui.mode);
+        assert_eq!(bar(&ui), "↑↓ PgUp PgDn move | Space show in the bar or not | Enter do it | q close");
+        to(&mut ui, Level::Copy, "half_page");
+        assert_eq!(
+            feed(&mut ui, &[b" "]),
+            [saved("copy", &["move", "half_page", "word", "line_ends", "top_bottom", "select", "copy", "quit", "all_keys"])]
+        );
+        to(&mut ui, Level::Copy, "all_keys");
+        feed(&mut ui, &[b" "]);
+        // The list of keys has keys too; from there `?` is nothing more.
+        feed(&mut ui, &[b"?"]);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Keys, .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"?"]);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Keys, .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"q"]);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Copy, .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"q"]);
+        assert_eq!(ui.mode, Mode::Copy(was));
+        assert_eq!(
+            bar(&ui),
+            "←↑↓→ hjkl move | C-u C-d half a page up/down | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave"
+        );
+        // Unticked, the key still does it; and Enter on an entry is its key.
+        feed(&mut ui, &[b"?"]);
+        to(&mut ui, Level::Copy, "quit");
+        assert_eq!(feed(&mut ui, &[b"\r"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+
+        // The pane under a list over copy mode changes: the list closes,
+        // for there is no copy mode to go back to.
+        feed(&mut ui, &[b"\x02[?"]);
+        let mut view = ui.view.clone();
+        view.focus = 2;
+        ui.on_server(S2C::View(view), &mut vec![]);
+        assert_eq!(ui.mode, Mode::Normal);
+        let mut view = ui.view.clone();
+        view.focus = 1;
+        ui.on_server(S2C::View(view), &mut vec![]);
+
+        // The other lists.
+        feed(&mut ui, &[b"\x02w"]);
+        let Mode::Tree { sel: was, .. } = &ui.mode else { panic!("{:?}", ui.mode) };
+        let was = *was;
+        feed(&mut ui, &[b"k?"]);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Sessions, .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"q"]);
+        assert!(matches!(ui.mode, Mode::Tree { sel, .. } if sel + 1 == was), "{:?}", ui.mode);
+        feed(&mut ui, &[b"q\x02W?"]);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Web, .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"q"]);
+        assert!(matches!(ui.mode, Mode::Web(_)), "{:?}", ui.mode);
+        feed(&mut ui, &[b"q"]);
+
+        // Where typing is text, `?` is text and the prefix comes first.
+        feed(&mut ui, &[b"\x02:new?"]);
+        assert!(matches!(&ui.mode, Mode::Prompt { input, .. } if input == "new?"), "{:?}", ui.mode);
+        feed(&mut ui, &[b"\x02?"]);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Prompt, .. }), "{:?}", ui.mode);
+        to(&mut ui, Level::Prompt, "clear");
+        assert_eq!(feed(&mut ui, &[b" q"]), [saved("prompt", &["run", "cancel", "all_keys"])]);
+        assert!(matches!(&ui.mode, Mode::Prompt { input, .. } if input == "new?"), "{:?}", ui.mode);
+        assert_eq!(bar(&ui), "Enter run | Esc cancel | C-b ? all keys");
+        // The prefix and another key: the prompt goes on as it was.
+        feed(&mut ui, &[b"\x02c-"]);
+        assert!(matches!(&ui.mode, Mode::Prompt { input, .. } if input == "new?-"), "{:?}", ui.mode);
+        // What is pasted after the prefix is for the prompt all the same.
+        feed(&mut ui, &[b"\x02", b"\x1b[200~y?\x1b[201~", b"c"]);
+        assert!(matches!(&ui.mode, Mode::Prompt { input, .. } if input == "new?-y?"), "{:?}", ui.mode);
+        feed(&mut ui, &[b"\x03"]);
+
+        // A question is not answered by asking for its keys; `?` alone is
+        // a no, as any key but y is, and so is the prefix and another key.
+        ui.on_server(S2C::Confirm { id: 7, text: "open db".into() }, &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x02", b"\x02?"]), []);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Confirm, .. }), "{:?}", ui.mode);
+        // Enter there is on "no" until the user moves to "yes".
+        assert!(matches!(ui.mode, Mode::Keys { sel: 1, .. }), "{:?}", ui.mode);
+        assert!(ui.hints().items.iter().all(|h| h.parts.iter().all(|(_, act)| matches!(act, Some(Act::Key(_))))));
+        assert_eq!(feed(&mut ui, &[b"q"]), []);
+        assert!(matches!(ui.mode, Mode::Confirm { action: Confirming::Server(7), .. }), "{:?}", ui.mode);
+        // After the prefix its hints are not for clicking: a key is a no.
+        feed(&mut ui, &[b"\x02"]);
+        assert!(ui.hints().items.iter().all(|h| h.parts.iter().all(|(_, act)| act.is_none())));
+        feed(&mut ui, &[b"?q"]);
+        assert_eq!(feed(&mut ui, &[b"y"]), [Effect::Send(C2S::Confirm { id: 7, yes: true })]);
+        for keys in [&b"?"[..], b"\x02y", b"\x02\x02"] {
+            ui.on_server(S2C::Confirm { id: 8, text: "open db".into() }, &mut vec![]);
+            feed(&mut ui, &[b"\x02"]);
+            assert_eq!(feed(&mut ui, &[keys]), [Effect::Send(C2S::Confirm { id: 8, yes: false })], "{keys:?}");
+            assert_eq!(ui.mode, Mode::Normal);
+        }
+
+        // What the config says is what is ticked; a key that is not one
+        // any more is not in the way.
+        let ui = ui_with("[hint_keys]\nprefix = ['d', 'c', 'F12']\ncopy = []\n");
+        assert_eq!(bar(&ui), "c new tab | d detach");
+        assert!(ui.rows(Level::Copy).iter().all(|r| !r.on));
     }
 
     #[test]

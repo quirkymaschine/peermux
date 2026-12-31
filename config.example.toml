@@ -8,6 +8,9 @@ scrollback = 2000            # lines of history per pane
 split_inherits_route = true  # a split opens on the focused pane's host
 mouse = true                 # click, drag, wheel and middle button (README: Mouse); false leaves the mouse to your terminal
 hints = true                 # a second bar that says what the keys do right now
+                             # Which keys it shows is chosen in the list of keys (prefix ?, or ? in
+                             # copy mode and the other lists): Space ticks one. Peermux writes
+                             # that choice to a [hint_keys] table at the end of this file.
 welcome = true               # start on a screen listing sessions and hosts to open
 # Keys that work again without the prefix, for repeat_time milliseconds
 # after the last one. Add "Up", "Down", "Left", "Right" for tmux's behaviour

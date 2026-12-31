@@ -1,5 +1,7 @@
 //! Peermux's own configuration and runtime directory. Nothing outside these
-//! is ever written: ssh options go on ssh's command line.
+//! is ever written: ssh options go on ssh's command line. The configuration
+//! file is the user's, and is written only when they choose, in the list of
+//! keys, what the hints bar shows (`set_hint_keys`).
 
 use crate::keys;
 use anyhow::{Context, Result};
@@ -37,6 +39,9 @@ pub struct Config {
     pub web: Web,
     /// Additions to the default table; an empty command unbinds the key.
     pub keys: BTreeMap<String, String>,
+    /// The keys the hints bar shows, for each level (`ui::Level`) where
+    /// that is not what it shows by itself. Written from the list of keys.
+    pub hint_keys: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -121,6 +126,7 @@ impl Default for Config {
             control: Control::default(),
             web: Web::default(),
             keys: BTreeMap::new(),
+            hint_keys: BTreeMap::new(),
         }
     }
 }
@@ -202,6 +208,12 @@ impl Config {
                 crate::command::parse_str(v).with_context(|| msg!("config.binding", key = k))?;
             }
         }
+        // A key named there that is no longer one is let be: the list of
+        // keys leaves it out when it next writes.
+        if let Some(name) = cfg.hint_keys.keys().find(|name| crate::ui::Level::named(name).is_none()) {
+            let levels = crate::ui::Level::ALL.map(|l| l.name()).join(", ");
+            fail!("config.hint_level", name = name, levels = levels);
+        }
         Ok(cfg)
     }
 
@@ -223,6 +235,69 @@ impl Config {
     pub fn bindings(&self) -> BTreeMap<String, String> {
         bindings_for(&self.prefix, &self.keys)
     }
+}
+
+/// Write to the configuration file which keys the hints bar shows on a
+/// level; None for what it shows by itself, which takes the entry out.
+pub fn set_hint_keys(level: &str, ids: Option<&[String]>) -> Result<()> {
+    let path = config_path().with_context(|| msg!("config.nowhere"))?;
+    set_hint_keys_in(&path, level, ids)
+}
+
+/// Only that entry of `[hint_keys]` changes: the comments, the order and
+/// everything else in the file stay as they are.
+fn set_hint_keys_in(path: &std::path::Path, level: &str, ids: Option<&[String]>) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e).with_context(|| msg!("config.reading", path = path.display())),
+    };
+    // A file Peermux cannot read is not one for it to write.
+    Config::parse(&text).with_context(|| msg!("config.in_file", path = path.display()))?;
+    let mut doc: toml_edit::DocumentMut = text.parse().with_context(|| msg!("config.in_file", path = path.display()))?;
+    match ids {
+        Some(ids) => {
+            let table = doc.entry("hint_keys").or_insert_with(toml_edit::table);
+            let table = table.as_table_like_mut().with_context(|| msg!("config.in_file", path = path.display()))?;
+            table.insert(level, toml_edit::value(ids.iter().map(String::as_str).collect::<toml_edit::Array>()));
+        }
+        None => {
+            if let Some(table) = doc.get_mut("hint_keys").and_then(|t| t.as_table_like_mut()) {
+                table.remove(level);
+                if table.is_empty() {
+                    doc.remove("hint_keys");
+                }
+            }
+        }
+    }
+    let new = doc.to_string();
+    if new == text {
+        return Ok(());
+    }
+    Config::parse(&new).with_context(|| msg!("config.in_file", path = path.display()))?;
+    // Through a link to where the file is, so that the link stays; beside
+    // it under another name first, so that it is never there by half.
+    let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let dir = real.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    std::fs::create_dir_all(dir).with_context(|| msg!("io.creating", path = dir.display()))?;
+    let mode = std::fs::metadata(&real).map(|m| m.mode() & 0o7777).unwrap_or(0o600);
+    let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&temp);
+    let written = (|| {
+        let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&temp)?;
+        // As the file was, whatever the umask is.
+        file.set_permissions(std::os::unix::fs::PermissionsExt::from_mode(mode))?;
+        file.write_all(new.as_bytes())?;
+        file.sync_all()?;
+        std::fs::rename(&temp, &real)
+    })();
+    if written.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    written.with_context(|| msg!("config.writing", path = real.display()))
 }
 
 /// The keys after the prefix: the defaults, the prefix itself for sending
@@ -331,7 +406,60 @@ mod tests {
     }
 
     #[test]
+    fn the_hint_keys_are_written_and_nothing_else() {
+        let dir = std::env::temp_dir().join(format!("peermux-config-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real")).unwrap();
+        let ids = |list: &[&str]| list.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // A file with comments, in an order of its own, behind a link.
+        let before = "# mine\nprefix = \"C-a\"   # not C-b\n\n[keys]\n\"|\" = \"split-window -h\" # a bar\n\n[ssh]\nagent = false\n";
+        let real = dir.join("real/config.toml");
+        std::fs::write(&real, before).unwrap();
+        std::fs::set_permissions(&real, std::os::unix::fs::PermissionsExt::from_mode(0o640)).unwrap();
+        let path = dir.join("config.toml");
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        set_hint_keys_in(&path, "prefix", Some(&ids(&["c", "\"", "?"]))).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after, format!("{before}\n[hint_keys]\nprefix = [\"c\", '\"', \"?\"]\n"));
+        assert_eq!(Config::parse(&after).unwrap().hint_keys["prefix"], ids(&["c", "\"", "?"]));
+        assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::metadata(&real).unwrap().mode() & 0o777, 0o640);
+        // Another level beside it, and none ticked is a list with nothing.
+        set_hint_keys_in(&path, "copy", Some(&[])).unwrap();
+        set_hint_keys_in(&path, "prefix", Some(&ids(&["d"]))).unwrap();
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(after, format!("{before}\n[hint_keys]\nprefix = [\"d\"]\ncopy = []\n"));
+        // Back to what the bar shows by itself: the entry goes, and with
+        // the last one the table.
+        set_hint_keys_in(&path, "prefix", None).unwrap();
+        set_hint_keys_in(&path, "copy", None).unwrap();
+        set_hint_keys_in(&path, "web", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), before);
+        // Nothing is left beside it.
+        let names =
+            |d: &std::path::Path| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
+        assert_eq!((names(&dir.join("real")), names(&dir).len()), (vec!["config.toml".to_string()], 2));
+        // No file yet: one is made, and its directory.
+        let new = dir.join("new/peermux/config.toml");
+        set_hint_keys_in(&new, "copy", Some(&ids(&["quit"]))).unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "[hint_keys]\ncopy = [\"quit\"]\n");
+        set_hint_keys_in(&new, "copy", None).unwrap();
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "");
+        // A file that cannot be read as settings is left as it is.
+        for broken in ["prefix = [", "unknown = 1\n", "[hint_keys]\nnowhere = []\n"] {
+            std::fs::write(&real, broken).unwrap();
+            assert!(set_hint_keys_in(&path, "prefix", Some(&ids(&["c"]))).is_err(), "{broken}");
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), broken);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rejects_bad_config() {
+        let no = Config::parse("[hint_keys]\nprefix = []\nnowhere = []").unwrap_err().to_string();
+        assert!(no.contains("nowhere") && no.contains("prefix, copy, sessions"), "{no}");
+        // A key that is not one any more is not an error.
+        assert_eq!(Config::parse("[hint_keys]\nprefix = ['c', 'F12']").unwrap().hint_keys["prefix"], ["c", "F12"]);
         assert!(Config::parse("prefix = 'Up'").is_err());
         assert!(Config::parse("[keys]\nq = 'nonsense'").is_err());
         assert!(Config::parse("unknown = 1").is_err());

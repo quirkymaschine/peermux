@@ -543,14 +543,14 @@ fn welcome_screen_and_hints_bar() {
         last2(t)[0].contains("Enter open") && last2(t)[0].contains("C-b ? all keys") && last2(t)[1].contains(" 0 ▸0 sh ")
     });
 
-    // The prefix works from here: prefix ? is the key list, not a ? typed
-    // into the field.
+    // The prefix works from here: prefix ? is the list of this screen's
+    // keys, not a ? typed into the field, and closing it is back here.
     c.send(&format!("{PREFIX}?"));
     c.wait("the key list from the welcome screen", |t| {
-        t.contains("Keys after the prefix (C-b)") && t.contains("break-pane") && !t.contains("Local shells and SSH hosts")
+        t.contains("Keys on the welcome screen") && t.contains("type a host") && !t.contains("Local shells and SSH hosts")
     });
     c.send("q");
-    c.wait("the key list closed", |t| !t.contains("Keys after the prefix (C-b)"));
+    c.wait("the key list closed", |t| !t.contains("Keys on the welcome screen") && t.contains("Local shells and SSH hosts"));
     c.send(&format!("{PREFIX}d"));
     c.wait_exit();
     let mut c = env.attach();
@@ -1473,6 +1473,16 @@ fn web_ui() {
     // The prefix keys, as in a terminal.
     ws.send(tungstenite::Message::binary(format!("{PREFIX}n").into_bytes())).unwrap();
     until(&mut ws, &mut screen, &mut views, &|text, _| text.contains(" 0 ·0 sh ▸1 sh "));
+    // The list of keys in the page's terminal: a tick there is written to
+    // the config as from any other client.
+    ws.send(tungstenite::Message::binary(format!("{PREFIX}?").into_bytes())).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.contains("Keys after the prefix (C-b)"));
+    ws.send(tungstenite::Message::binary(b"j ".to_vec())).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.lines().any(|l| l.trim_start().starts_with("[ ]") && l.contains("split top and bottom")));
+    assert!(std::fs::read_to_string(env.dir.join("config.toml")).unwrap().contains("\n[hint_keys]\nprefix = ["));
+    ws.send(tungstenite::Message::binary(b" q".to_vec())).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| !text.contains("Keys after the prefix (C-b)"));
+    assert!(!std::fs::read_to_string(env.dir.join("config.toml")).unwrap().contains("hint_keys"));
     // The page's own prefix key, which is not told which key that is: also
     // after it was changed in this client.
     ws.send(tungstenite::Message::text(r#"{"type":"prefix"}"#)).unwrap();
@@ -1775,6 +1785,65 @@ fn messages_in_another_language() {
     assert_eq!(out.trim(), "0 : 2 fenêtres");
 }
 
+/// The keys the hints bar shows are ticked in the list of keys, on each
+/// level, and kept in the config file, which is otherwise as it was.
+#[test]
+fn the_hints_bar_shows_what_is_ticked() {
+    let env = Env::new("# mine\nwelcome = false # no first screen\n");
+    let path = env.dir.join("config.toml");
+    let before = std::fs::read_to_string(&path).unwrap();
+    let bar = |t: &str| t.lines().last().unwrap_or("").to_string();
+    let entry = |t: &str, words: &str| t.lines().find(|l| l.contains(words)).map(|l| l.trim_start().chars().take(3).collect::<String>());
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.wait("the bar as it is by itself", |t| bar(t).contains("% \" split"));
+
+    // After the prefix: the second entry is `"`, one of the two splits.
+    c.send(&format!("{PREFIX}?"));
+    c.wait("the list with its ticks", |t| {
+        t.contains("Keys after the prefix (C-b)")
+            && entry(t, "split top and bottom").as_deref() == Some("[x]")
+            && entry(t, "rename the session").as_deref() == Some("[ ]")
+    });
+    c.wait("the keys of the list itself", |t| bar(t).contains("Space show in the bar or not"));
+    c.send("j ");
+    c.wait("the tick gone", |t| entry(t, "split top and bottom").as_deref() == Some("[ ]"));
+    c.send("q");
+    c.wait("the bar without it", |t| bar(t).contains("% split") && !bar(t).contains("% \" split"));
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.starts_with(&before) && after.contains("\n[hint_keys]\nprefix = [") && !after.contains("'\"'"), "{after}");
+
+    // Copy mode has a list of its own, and closing it is back in copy mode.
+    c.send(&format!("{PREFIX}["));
+    c.wait("copy mode", |t| bar(t).contains("hjkl move") && bar(t).contains("? all keys") && !bar(t).contains("page up/down"));
+    c.send("?");
+    c.wait("the keys of copy mode", |t| t.contains("Keys in copy mode") && entry(t, "page up/down").as_deref() == Some("[ ]"));
+    c.send("j ");
+    c.wait("the tick", |t| entry(t, "page up/down").as_deref() == Some("[x]"));
+    c.send("q");
+    c.wait("copy mode again, with it", |t| bar(t).contains("hjkl move") && bar(t).contains("PgUp PgDn page up/down"));
+    c.send("q");
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.starts_with(&before) && after.contains("\ncopy = [\"move\", \"page\", "), "{after}");
+
+    // A client that starts later has it from the file.
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    let mut c = env.attach();
+    c.wait("the bar as it was left", |t| bar(t).contains("% split") && !bar(t).contains("% \" split"));
+    // Ticked again, the file says nothing of that level.
+    c.send(&format!("{PREFIX}?"));
+    c.wait_for("Keys after the prefix (C-b)");
+    c.send("j ");
+    c.wait("the tick back", |t| entry(t, "split top and bottom").as_deref() == Some("[x]"));
+    c.send("q");
+    c.wait("the bar with both", |t| bar(t).contains("% \" split"));
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.starts_with(&before) && !after.contains("prefix = [") && after.contains("copy = ["), "{after}");
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+}
+
 #[test]
 fn list_keys() {
     let env = Env::new("");
@@ -1788,7 +1857,7 @@ fn list_keys() {
     // Every binding can be read in full, a page at a time.
     let mut seen = c.text();
     for page in ["rows 23–44 of", "rows 41–62 of"] {
-        c.send(" ");
+        c.send("\x1b[6~");
         c.wait("the next page", |t| t.contains(page));
         seen = format!("{seen}\n{}", c.text());
     }
