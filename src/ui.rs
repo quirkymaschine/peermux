@@ -132,11 +132,49 @@ pub struct WelcomeItem {
     pub command: Option<Command>,
 }
 
+/// What a click on something drawn does.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Act {
+    /// As if this key was pressed, in whatever mode the client is in.
+    Key(Vec<u8>),
+    /// The binding of this key after the prefix.
+    Bound(String),
+    /// The prefix itself.
+    Prefix,
+    /// This entry of the list on screen, chosen.
+    Pick(usize),
+}
+
+/// A stretch of one row of the screen that a click acts on. They are
+/// noted as each frame is drawn, so that what can be clicked is exactly
+/// what is on screen.
+#[derive(Debug, PartialEq, Clone)]
+pub struct Zone {
+    pub x0: u16,
+    pub x1: u16,
+    pub y: u16,
+    pub act: Act,
+}
+
+/// One hint: its keys as shown, each with what a click on it does, what
+/// goes between them, and what they do in words.
+pub struct Hint {
+    pub parts: Vec<(String, Option<Act>)>,
+    pub sep: &'static str,
+    pub what: String,
+}
+
+impl Hint {
+    pub fn keys(&self) -> String {
+        self.parts.iter().map(|(shown, _)| shown.as_str()).collect::<Vec<_>>().join(self.sep)
+    }
+}
+
 /// What the keys do in the current mode, for the hints bar: an optional
-/// leading key (the prefix) and then (keys, what they do).
+/// leading key (the prefix) and then the hints.
 pub struct Hints {
     pub lead: Option<String>,
-    pub items: Vec<(String, String)>,
+    pub items: Vec<Hint>,
 }
 
 fn pretty(key: &str) -> String {
@@ -202,6 +240,11 @@ pub struct Ui {
     /// Where a `peermux web` started from inside peermux is listening: it
     /// ends when the server does, so leaving asks first.
     pub web_running: Option<String>,
+    /// What the last frame drew to be clicked.
+    pub zones: std::cell::RefCell<Vec<Zone>>,
+    /// The mode that frame was drawn in: a click that comes after the mode
+    /// changed and before the next frame is on nothing.
+    pub zones_mode: std::cell::Cell<Option<std::mem::Discriminant<Mode>>>,
 }
 
 fn forward(out: &mut Vec<Effect>, bytes: &[u8]) {
@@ -269,98 +312,176 @@ impl Ui {
             confirms: VecDeque::new(),
             local: true,
             web_running: None,
+            zones: Default::default(),
+            zones_mode: Default::default(),
         }
     }
 
-    /// The key that now does what `default_key` does out of the box.
-    fn key_for(&self, default_key: &str) -> Option<String> {
+    /// The key that now does what `default_key` does out of the box, as
+    /// the bar shows it, and what a click on it does.
+    fn part_for(&self, default_key: &str) -> Option<(String, Option<Act>)> {
         let cmd = self.defaults.get(default_key)?;
-        if self.bindings.get(default_key) == Some(cmd) {
-            return Some(pretty(default_key));
-        }
-        self.bindings.iter().find(|(_, v)| *v == cmd).map(|(k, _)| pretty(k))
+        let key = match self.bindings.get(default_key) {
+            Some(now) if now == cmd => default_key,
+            _ => self.bindings.iter().find(|(_, v)| *v == cmd).map(|(k, _)| k.as_str())?,
+        };
+        Some((pretty(key), Some(Act::Bound(key.to_string()))))
     }
 
     /// Several default keys as one hint: all that are still bound.
-    fn keys_for(&self, default_keys: &[&str], sep: &str) -> Option<String> {
-        let keys: Vec<String> = default_keys.iter().filter_map(|k| self.key_for(k)).collect();
-        (!keys.is_empty()).then(|| keys.join(sep))
+    fn hint_for(&self, default_keys: &[&str], sep: &'static str, what: String) -> Option<Hint> {
+        let parts: Vec<_> = default_keys.iter().filter_map(|k| self.part_for(k)).collect();
+        (!parts.is_empty()).then_some(Hint { parts, sep, what })
     }
 
     pub fn hints(&self) -> Hints {
-        let fixed = |items: &[(&str, String)]| items.iter().map(|(k, l)| (k.to_string(), l.clone())).collect::<Vec<_>>();
+        // Keys of a mode of its own: a click is the key itself. One with
+        // nothing to send is only shown.
+        let fixed = |parts: &[(&str, &[u8])], sep: &'static str, what: String| Hint {
+            parts: parts.iter().map(|(shown, bytes)| (shown.to_string(), (!bytes.is_empty()).then(|| Act::Key(bytes.to_vec())))).collect(),
+            sep,
+            what,
+        };
         let arrows = "←↑↓→";
+        let (up, down): (&[u8], &[u8]) = (b"\x1b[A", b"\x1b[B");
         match &self.mode {
             Mode::Normal | Mode::Prefix => {
                 // Only a pane on another host has a route to save.
                 let remote = self.focused().is_some_and(|p| p.state != "local");
-                let list: [(Option<String>, String); 12] = [
-                    (self.key_for("c"), msg!("hint.new_tab")),
-                    (self.key_for("S"), msg!("hint.ssh")),
-                    (self.key_for("F"), msg!("hint.ssh_here")),
-                    (self.key_for("A").filter(|_| remote), msg!("hint.save_alias")),
-                    (self.keys_for(&["%", "\""], " "), msg!("hint.split")),
-                    (self.keys_for(&["Left", "Up", "Down", "Right"], ""), msg!("hint.pane")),
-                    (self.keys_for(&["n", "p"], " "), msg!("hint.next_prev")),
-                    (self.key_for("z"), msg!("hint.zoom")),
-                    (self.key_for("["), msg!("hint.copy_mode")),
-                    (self.key_for("w"), msg!("hint.sessions")),
-                    (self.key_for("d"), msg!("hint.detach")),
-                    (self.key_for("?"), msg!("hint.all_keys")),
+                let list = [
+                    self.hint_for(&["c"], "", msg!("hint.new_tab")),
+                    self.hint_for(&["S"], "", msg!("hint.ssh")),
+                    self.hint_for(&["F"], "", msg!("hint.ssh_here")),
+                    self.hint_for(&["A"], "", msg!("hint.save_alias")).filter(|_| remote),
+                    self.hint_for(&["%", "\""], " ", msg!("hint.split")),
+                    self.hint_for(&["Left", "Up", "Down", "Right"], "", msg!("hint.pane")),
+                    self.hint_for(&["n", "p"], " ", msg!("hint.next_prev")),
+                    self.hint_for(&["z"], "", msg!("hint.zoom")),
+                    self.hint_for(&["["], "", msg!("hint.copy_mode")),
+                    self.hint_for(&["w"], "", msg!("hint.sessions")),
+                    self.hint_for(&["d"], "", msg!("hint.detach")),
+                    self.hint_for(&["?"], "", msg!("hint.all_keys")),
                 ];
-                Hints { lead: Some(self.prefix_name.clone()), items: list.into_iter().filter_map(|(k, l)| Some((k?, l))).collect() }
+                Hints { lead: Some(self.prefix_name.clone()), items: list.into_iter().flatten().collect() }
             }
             Mode::Repeat => Hints {
                 lead: None,
-                items: fixed(&[(&format!("C-{arrows}"), msg!("hint.resize")), (&format!("M-{arrows}"), msg!("hint.resize_more"))])
+                items: [(format!("C-{arrows}"), msg!("hint.resize")), (format!("M-{arrows}"), msg!("hint.resize_more"))]
                     .into_iter()
                     .filter(|(k, _)| self.repeat.iter().any(|r| r.starts_with(&k[..2])))
+                    .map(|(k, what)| fixed(&[(&k, b"")], "", what))
                     .collect(),
             },
-            Mode::Prompt { .. } => {
-                Hints { lead: None, items: fixed(&[("Enter", msg!("hint.run")), ("Esc", msg!("hint.cancel")), ("C-u", msg!("hint.clear"))]) }
-            }
-            Mode::Confirm { .. } => Hints { lead: None, items: vec![("y".into(), msg!("hint.yes")), (msg!("hint.other_key"), msg!("hint.no"))] },
+            Mode::Prompt { .. } => Hints {
+                lead: None,
+                items: vec![
+                    fixed(&[("Enter", b"\r")], "", msg!("hint.run")),
+                    fixed(&[("Esc", b"\x1b")], "", msg!("hint.cancel")),
+                    fixed(&[("C-u", b"\x15")], "", msg!("hint.clear")),
+                ],
+            },
+            Mode::Confirm { .. } => Hints {
+                lead: None,
+                items: vec![fixed(&[("y", b"y")], "", msg!("hint.yes")), fixed(&[(&msg!("hint.other_key"), b"n")], "", msg!("hint.no"))],
+            },
             Mode::Copy(_) => Hints {
                 lead: None,
-                items: fixed(&[
-                    (&format!("{arrows} hjkl"), msg!("hint.move")),
-                    ("w b", msg!("hint.word")),
-                    ("0 $", msg!("hint.line_ends")),
-                    ("g G", msg!("hint.top_bottom")),
-                    ("Space", msg!("hint.select")),
-                    ("Enter", msg!("hint.copy")),
-                    ("q", msg!("hint.quit")),
-                ]),
+                items: vec![
+                    fixed(&[(&format!("{arrows} hjkl"), b"")], "", msg!("hint.move")),
+                    fixed(&[("w", b"w"), ("b", b"b")], " ", msg!("hint.word")),
+                    fixed(&[("0", b"0"), ("$", b"$")], " ", msg!("hint.line_ends")),
+                    fixed(&[("g", b"g"), ("G", b"G")], " ", msg!("hint.top_bottom")),
+                    fixed(&[("Space", b" ")], "", msg!("hint.select")),
+                    fixed(&[("Enter", b"\r")], "", msg!("hint.copy")),
+                    fixed(&[("q", b"q")], "", msg!("hint.quit")),
+                ],
             },
-            Mode::Keys { .. } => Hints { lead: None, items: fixed(&[("↑↓ PgUp PgDn", msg!("hint.scroll")), ("q", msg!("hint.close"))]) },
-            Mode::Tree { .. } => {
-                Hints { lead: None, items: fixed(&[("↑↓", msg!("hint.move")), ("Enter", msg!("hint.switch")), ("q", msg!("hint.close"))]) }
-            }
+            Mode::Keys { .. } => Hints {
+                lead: None,
+                items: vec![
+                    fixed(&[("↑", up), ("↓", down), (" PgUp", b"\x1b[5~"), (" PgDn", b"\x1b[6~")], "", msg!("hint.scroll")),
+                    fixed(&[("q", b"q")], "", msg!("hint.close")),
+                ],
+            },
+            Mode::Tree { .. } => Hints {
+                lead: None,
+                items: vec![
+                    fixed(&[("↑", up), ("↓", down)], "", msg!("hint.move")),
+                    fixed(&[("Enter", b"\r")], "", msg!("hint.switch")),
+                    fixed(&[("q", b"q")], "", msg!("hint.close")),
+                ],
+            },
             Mode::Web(_) => Hints {
                 lead: None,
-                items: fixed(&[
-                    ("s", msg!("hint.web_start_stop")),
-                    ("n", msg!("hint.web_new")),
-                    ("p", msg!("hint.web_show")),
-                    ("y", msg!("hint.copy")),
-                    ("q", msg!("hint.close")),
-                ]),
+                items: vec![
+                    fixed(&[("s", b"s")], "", msg!("hint.web_start_stop")),
+                    fixed(&[("n", b"n")], "", msg!("hint.web_new")),
+                    fixed(&[("p", b"p")], "", msg!("hint.web_show")),
+                    fixed(&[("y", b"y")], "", msg!("hint.copy")),
+                    fixed(&[("q", b"q")], "", msg!("hint.close")),
+                ],
             },
-            Mode::Leave { .. } => {
-                Hints { lead: None, items: fixed(&[("x", msg!("hint.leave_exit")), ("d", msg!("hint.detach")), ("Esc", msg!("hint.cancel"))]) }
-            }
+            Mode::Leave { .. } => Hints {
+                lead: None,
+                items: vec![
+                    fixed(&[("x", b"x")], "", msg!("hint.leave_exit")),
+                    fixed(&[("d", b"d")], "", msg!("hint.detach")),
+                    fixed(&[("Esc", b"\x1b")], "", msg!("hint.cancel")),
+                ],
+            },
             Mode::Welcome { .. } => Hints {
                 lead: None,
-                items: fixed(&[
-                    ("↑↓", msg!("hint.move")),
-                    ("Enter", msg!("hint.open")),
-                    ("a-z", msg!("hint.type_host")),
-                    ("Esc", msg!("hint.close")),
-                    (&format!("{} ?", self.prefix_name), msg!("hint.all_keys")),
-                ]),
+                items: vec![
+                    fixed(&[("↑", up), ("↓", down)], "", msg!("hint.move")),
+                    fixed(&[("Enter", b"\r")], "", msg!("hint.open")),
+                    fixed(&[("a-z", b"")], "", msg!("hint.type_host")),
+                    fixed(&[("Esc", b"\x1b")], "", msg!("hint.close")),
+                    fixed(&[(&format!("{} ?", self.prefix_name), b"")], "", msg!("hint.all_keys")),
+                ],
             },
         }
+    }
+
+    /// Something drawn that a click acts on; see `Zone`.
+    pub fn zone(&self, x0: u16, x1: u16, y: u16, act: Act) {
+        self.zones.borrow_mut().push(Zone { x0, x1, y, act });
+    }
+
+    /// A press on something that was drawn to be clicked: done, and true.
+    /// Anything else the mouse does over such a thing is true as well, and
+    /// does nothing; the wheel and a drag that began elsewhere pass on.
+    fn click(&mut self, m: Mouse, out: &mut Vec<Effect>) -> bool {
+        if !self.mouse_on || m.b & 64 != 0 || self.press.is_some() {
+            return false;
+        }
+        if self.zones_mode.get() != Some(std::mem::discriminant(&self.mode)) {
+            return false;
+        }
+        let (x, y) = (m.x.wrapping_sub(1), m.y.wrapping_sub(1));
+        let Some(act) = self.zones.borrow().iter().find(|z| z.y == y && x >= z.x0 && x < z.x1).map(|z| z.act.clone()) else { return false };
+        if m.release || m.b & 32 != 0 || m.b & 3 != 0 {
+            return true;
+        }
+        match act {
+            Act::Key(bytes) => self.on_unit(&bytes, out),
+            Act::Prefix => {
+                let prefix = self.prefix.clone();
+                self.on_unit(&prefix, out);
+            }
+            Act::Bound(key) => {
+                self.leave_copy();
+                self.mode = Mode::Normal;
+                self.message = None;
+                self.bound(&key, out);
+            }
+            Act::Pick(i) => {
+                if let Mode::Tree { sel, .. } | Mode::Welcome { sel, .. } = &mut self.mode {
+                    *sel = i;
+                    self.on_unit(b"\r", out);
+                }
+            }
+        }
+        true
     }
 
     /// The bindings as the key list shows them: the key, and what it does
@@ -499,8 +620,19 @@ impl Ui {
             return;
         }
         if let Some(m) = parse_mouse(unit) {
-            if matches!(self.mode, Mode::Normal | Mode::Copy(_) | Mode::Repeat) {
+            if self.click(m, out) {
+            } else if matches!(self.mode, Mode::Normal | Mode::Copy(_) | Mode::Repeat) {
                 self.mouse(m, out);
+            } else if m.b & 64 != 0 && self.mouse_on {
+                // The wheel in a list: as its arrow keys.
+                let rows = match self.mode {
+                    Mode::Tree { .. } | Mode::Welcome { .. } => 1,
+                    Mode::Keys { .. } => 3,
+                    _ => 0,
+                };
+                for _ in 0..rows {
+                    self.on_unit(if m.b & 1 == 0 { b"\x1b[A" } else { b"\x1b[B" }, out);
+                }
             }
             return;
         }
@@ -805,6 +937,8 @@ impl Ui {
                 WebOp::Stop => WebDo::Stop,
                 WebOp::NewPassphrase => WebDo::Renew,
             })),
+            // A server from before it knew the request would hang up on it.
+            Command::KillWindowAt(_) if self.server_level < LEVEL_KILL_AT => self.message = Some(msg!("ui.old_server")),
             c if self.web_running.is_some() && self.ends_server(&c) => {
                 self.mode = Mode::Leave { addr: self.web_running.clone().unwrap_or_default(), command: c };
             }
@@ -821,7 +955,7 @@ impl Ui {
         match cmd {
             Command::KillServer => true,
             Command::KillSession => one_session,
-            Command::KillWindow => one_window,
+            Command::KillWindow | Command::KillWindowAt(_) => one_window,
             Command::KillPane => one_window && self.view.panes.len() <= 1,
             _ => false,
         }
@@ -1027,7 +1161,7 @@ impl Ui {
     fn input_to(&self, pane: PaneId, bytes: &[u8], out: &mut Vec<Effect>) {
         if pane == self.view.focus {
             forward(out, bytes);
-        } else if self.server_level >= SERVER_LEVEL {
+        } else if self.server_level >= LEVEL_MOUSE {
             out.push(Effect::Send(C2S::InputTo { pane, data: bytes.to_vec() }));
         }
     }
@@ -1095,6 +1229,14 @@ impl Ui {
         match m.b & 3 {
             0 => self.pressed(x, y, under, out),
             1 => self.middle(under, out),
+            // The right button brings the pane under it forward, for
+            // whoever shows a menu for it; no more than that here.
+            2 => {
+                if let Some(p) = under.filter(|p| p.id != self.view.focus) {
+                    self.leave_copy();
+                    out.push(Effect::Send(C2S::Command(Command::SelectPane(PaneSel::Id(p.id)))));
+                }
+            }
             _ => {}
         }
     }
@@ -1140,7 +1282,7 @@ impl Ui {
     fn dragged(&mut self, x: u16, y: u16, out: &mut Vec<Effect>) {
         match self.press {
             Some(Press::Divider { pane, horizontal }) => {
-                if self.server_level >= SERVER_LEVEL {
+                if self.server_level >= LEVEL_MOUSE {
                     out.push(Effect::Send(C2S::MoveDivider { pane, horizontal, to: if horizontal { x } else { y } }));
                 }
             }
@@ -1272,7 +1414,7 @@ impl Ui {
         let clean: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).map(|c| if c == '\n' { '\r' } else { c }).collect();
         let bytes = if s.bracketed_paste() { [PASTE_START, clean.as_bytes(), PASTE_END].concat() } else { clean.into_bytes() };
         if p.id != self.view.focus {
-            if self.server_level < SERVER_LEVEL {
+            if self.server_level < LEVEL_MOUSE {
                 return;
             }
             out.push(Effect::Send(C2S::Command(Command::SelectPane(PaneSel::Id(p.id)))));
@@ -1954,6 +2096,44 @@ mod tests {
     }
 
     #[test]
+    fn the_wheel_moves_through_lists_and_the_right_button_focuses() {
+        let mut ui = ui();
+        feed(&mut ui, &[b"\x02w"]);
+        let at = |ui: &Ui| match &ui.mode {
+            Mode::Tree { sel, .. } => *sel,
+            other => panic!("{other:?}"),
+        };
+        let start = at(&ui);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<65;5;3M"]), []);
+        assert_eq!(at(&ui), start + 1);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<64;5;3M"]), []);
+        assert_eq!(at(&ui), start);
+        feed(&mut ui, &[b"q\x02?"]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<65;5;3M"]), []);
+        assert!(matches!(ui.mode, Mode::Keys { scroll: 3 }), "{:?}", ui.mode);
+        // A press there that is on nothing does nothing.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M\x1b[<0;5;3m"]), []);
+        assert!(matches!(ui.mode, Mode::Keys { .. }));
+        feed(&mut ui, &[b"q"]);
+
+        // The right button: the pane under it comes forward, no more.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<2;5;3M\x1b[<2;5;3m"]), [cmd(Command::SelectPane(PaneSel::Id(2)))]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<2;50;3M\x1b[<2;50;3m"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn a_tab_is_closed_by_its_number_on_a_server_that_knows_how() {
+        let mut ui = ui();
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-window -t 0\r"]), [cmd(Command::KillWindowAt(0))]);
+        ui.on_server(S2C::Hello { proto: LEVEL_KILL_AT - 1 }, &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-window -t 0\r"]), []);
+        assert!(ui.message.as_deref().is_some_and(|m| m.contains("older than this client")), "{:?}", ui.message);
+        // The older request still goes.
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-window\r"]), [cmd(Command::KillWindow)]);
+    }
+
+    #[test]
     fn the_mouse_is_turned_off_and_on() {
         let mut ui = ui();
         assert_eq!(feed(&mut ui, &[b"\x02M"]), []);
@@ -2043,7 +2223,7 @@ mod tests {
     #[test]
     fn hints_follow_the_mode_and_the_bindings() {
         let mut ui = ui();
-        let keys = |ui: &Ui| ui.hints().items.into_iter().map(|(k, l)| format!("{k} {l}")).collect::<Vec<_>>().join(" | ");
+        let keys = |ui: &Ui| ui.hints().items.into_iter().map(|h| format!("{} {}", h.keys(), h.what)).collect::<Vec<_>>().join(" | ");
         assert_eq!(ui.hints().lead.as_deref(), Some("C-b"));
         assert_eq!(
             keys(&ui),

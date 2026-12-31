@@ -1522,6 +1522,45 @@ fn the_web_server_is_not_started_from_afar() {
 }
 
 #[test]
+fn hints_and_lists_take_clicks_and_a_tab_closes_by_number() {
+    let env = Env::new("welcome = false\nhints = true\n");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // Where a piece of text is on screen, as the mouse counts: from 1.
+    let at = |c: &Client, needle: &str| {
+        let text = c.text();
+        let (y, line) = text.lines().enumerate().find(|(_, l)| l.contains(needle)).unwrap_or_else(|| panic!("{needle:?} not in\n{text}"));
+        (line[..line.find(needle).unwrap()].chars().count() + 1, y + 1)
+    };
+    let click = |c: &mut Client, needle: &str| {
+        let (x, y) = at(c, needle);
+        c.send(&format!("\x1b[<0;{x};{y}M\x1b[<0;{x};{y}m"));
+    };
+    // A hint: a new tab, then the list of sessions and tabs, and a row of it.
+    click(&mut c, "new tab");
+    c.wait_for(" 0 ·0 sh ▸1 sh ");
+    c.send(&format!("{PREFIX}w"));
+    c.wait_for("    0: sh");
+    click(&mut c, "    0: sh");
+    c.wait_for(" 0 ▸0 sh ·1 sh ");
+    // A question is answered with a click.
+    c.send(&format!("{PREFIX}%"));
+    c.wait("split", |t| t.contains('│'));
+    c.send(&format!("{PREFIX}x"));
+    c.wait_for("Close this pane? (y/n)");
+    click(&mut c, " y ");
+    c.wait("one pane again", |t| !t.contains('│'));
+
+    // A tab that is not the active one, closed by its number.
+    c.send(&format!("{PREFIX}:kill-window -t 1\r"));
+    c.wait("the other tab gone", |t| t.contains(" 0 ▸0 sh ") && !t.contains("1 sh"));
+    c.send(&format!("{PREFIX}:kill-window -t 7\r"));
+    c.wait_for("cannot find tab 7");
+    c.send(&format!("{PREFIX}:kill-server\r"));
+    c.wait_exit();
+}
+
+#[test]
 fn messages_in_another_language() {
     let env = Env::new("");
     std::fs::create_dir_all(env.dir.join("locales")).unwrap();

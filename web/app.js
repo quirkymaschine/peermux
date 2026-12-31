@@ -10,6 +10,10 @@
   let state = { sessions: [], aliases: [], hosts: [], prefix: [2], hints: true };
   let term, fit, ws;
   let view = null; // what the client says is on screen: session and tabs
+  let menuAt = () => {}; // show the menu of a pane, at a point of the page
+  let menuView = () => {}; // the view changed: what the menu makes of it
+  let touched = 0; // when a finger was last on the terminal
+  let shownTab = ""; // the active tab last scrolled into view
   let renewing = false; // trading the sign-in for a new one, about to reload
   let pending = null; // a command to say once attached
   let sticky = { ctrl: false, alt: false };
@@ -215,6 +219,7 @@
       bytes(d);
     });
     touchMouse($("screen"));
+    paneMenu($("screen"));
     term.onBinary((d) => send(Uint8Array.from(d, (c) => c.charCodeAt(0))));
     term.onResize(({ rows, cols }) => send(JSON.stringify({ type: "resize", rows, cols })));
     // Once the room has stopped changing: every new size is a resize for
@@ -279,12 +284,13 @@
     };
 
     box.addEventListener("touchstart", (e) => {
+      touched = Date.now();
       dragged = false;
       offerCopy();
       // A second finger: not a gesture of ours.
       if (t || e.touches.length !== 1 || !wanted()) return end();
       const f = e.changedTouches[0];
-      const now = { id: f.identifier, x: f.clientX, y: f.clientY, cell: cell(f), mode: null, timer: 0 };
+      const now = { id: f.identifier, x: f.clientX, y: f.clientY, cell: cell(f), mode: null, timer: 0, moved: false };
       now.timer = setTimeout(() => {
         if (t !== now) return;
         now.mode = "drag";
@@ -315,6 +321,7 @@
       } else if (t.mode === "drag") {
         const c = cell(f);
         if (c.x !== t.cell.x || c.y !== t.cell.y) {
+          t.moved = true;
           t.cell = c;
           report(32, c, false);
         }
@@ -323,6 +330,7 @@
 
     box.addEventListener("touchend", (e) => {
       if (!mine(e)) return;
+      touched = Date.now();
       // No mouse events made up from this touch: xterm.js would report
       // them a second time.
       e.preventDefault();
@@ -331,6 +339,9 @@
       if (!was.mode) {
         report(0, was.cell, false);
         report(0, was.cell, true);
+      } else if (was.mode === "drag" && !was.moved) {
+        // Held and let go where it was: the menu of the pane under it.
+        return menuAt(was.x, was.y, true);
       } else if (was.mode === "drag") {
         dragged = true;
         offerCopy();
@@ -380,6 +391,7 @@
       else if (m.type === "view") {
         view = m.view;
         offerCopy();
+        menuView();
         // Attached, once the client knows its session.
         if (pending && view.session) {
           command(pending);
@@ -413,19 +425,143 @@
 
   // ---- the bar on top ----------------------------------------------------
 
+  // A tab: its name, which goes to it, and a button that closes it, after
+  // asking.
+  function tab(w) {
+    const name = `${w.index} ${w.name}`;
+    const close = el("button", { type: "button", class: "x", textContent: "×", title: S.close_tab.replace("{tab}", () => name) });
+    close.setAttribute("aria-label", close.title);
+    close.addEventListener("click", () => {
+      ask(S.close_tab_ask.replace("{tab}", () => name), S.close, () => {
+        // Still the tab that was asked about, not another that took its number.
+        if (view && view.session && view.windows.some((now) => now.index === w.index && now.name === w.name)) command(`kill-window -t ${w.index}`);
+      });
+    });
+    return el("span", { class: w.active ? "tab active" : "tab" },
+      el("button", {
+        type: "button",
+        class: "name",
+        textContent: name,
+        // From the start page or the program tabs too: back to the terminal.
+        on: { click: () => { show("term"); command(`select-window -t ${w.index}`); term.focus(); } },
+      }),
+      close,
+    );
+  }
+
+  // A question in a box of its own: `label` does it, Cancel and Esc do not.
+  function ask(text, label, act) {
+    const box = $("ask");
+    const done = (yes) => {
+      box.close();
+      if (yes) act();
+    };
+    box.replaceChildren(
+      el("p", { textContent: text }),
+      el("div", { class: "row" },
+        el("button", { type: "button", textContent: S.cancel, on: { click: () => done(false) } }),
+        el("button", { type: "button", class: "danger", textContent: label, on: { click: () => done(true) } }),
+      ),
+    );
+    if (box.open) box.close();
+    box.showModal();
+  }
+
+  // The menu of a pane: on a right-click, or a finger held still. Shift
+  // with the right button leaves the browser its own menu.
+  function paneMenu(box) {
+    const WAIT = 150; // ms for the client to say which pane the press fell on
+    const menu = $("menu");
+    let waiting = null;
+    const close = () => {
+      if (waiting) clearTimeout(waiting.timer);
+      waiting = null;
+      menu.hidden = true;
+    };
+    const item = (label, act, kind) => {
+      const b = el("button", { type: "button", class: kind || "", textContent: label, on: { click: () => { close(); act(); } } });
+      b.setAttribute("role", "menuitem");
+      return b;
+    };
+    const run = (text) => () => { command(text); term.focus(); };
+    const open = ({ x, y, touch }) => {
+      waiting = null;
+      // A program that has the mouse has its right button too.
+      if (!view || !view.session || view.grabbed || $("term").hidden || $("ask").open) return;
+      menu.replaceChildren(
+        item(S.menu_split_right, run("split-window -h")),
+        item(S.menu_split_down, run("split-window -v")),
+        item(view.zoomed ? S.menu_unzoom : S.menu_zoom, run("resize-pane -Z")),
+        el("hr"),
+        item(S.menu_copy, run("copy-mode")),
+        item(S.menu_paste, async () => {
+          term.focus();
+          try { paste(await navigator.clipboard.readText()); } catch (_) { notice(S.no_paste); }
+        }),
+        el("hr"),
+        item(S.menu_close, () => ask(S.close_pane_ask, S.close, () => { command("kill-pane"); term.focus(); }), "danger"),
+      );
+      menu.setAttribute("aria-label", S.menu);
+      menu.hidden = false;
+      const r = menu.getBoundingClientRect();
+      menu.style.left = `${Math.max(0, Math.min(x, innerWidth - r.width - 4))}px`;
+      menu.style.top = `${Math.max(0, Math.min(y, innerHeight - r.height - 4))}px`;
+      // A finger has no use for the focus, and moving it would fold the
+      // keyboard away.
+      if (!touch) menu.querySelector("button").focus();
+    };
+    // The press itself went to the client, which brings the pane under it
+    // forward and says so: what that pane's program wants is known then.
+    menuAt = (x, y, touch) => {
+      close();
+      waiting = { x, y, touch, timer: setTimeout(() => waiting && open(waiting), WAIT) };
+    };
+    menuView = () => {
+      if (waiting) {
+        clearTimeout(waiting.timer);
+        open(waiting);
+      } else if (!menu.hidden && (!view || view.grabbed)) close();
+    };
+    box.addEventListener("contextmenu", (e) => {
+      if (e.shiftKey) return e.stopPropagation();
+      e.preventDefault();
+      // A finger held down says so itself, when it is lifted.
+      if (e.pointerType !== "touch" && Date.now() - touched > 1000) menuAt(e.clientX, e.clientY, false);
+    }, true);
+    menu.addEventListener("contextmenu", (e) => e.preventDefault());
+    menu.addEventListener("keydown", (e) => {
+      const items = Array.from(menu.querySelectorAll("button"));
+      const at = items.indexOf(document.activeElement);
+      if (e.key === "Escape") {
+        close();
+        term.focus();
+      } else if (e.key === "ArrowDown") items[(at + 1) % items.length].focus();
+      else if (e.key === "ArrowUp") items[(at + items.length - 1) % items.length].focus();
+      else return;
+      e.preventDefault();
+    });
+    const away = (e) => { if (!menu.contains(e.target)) close(); };
+    document.addEventListener("pointerdown", away, true);
+    document.addEventListener("keydown", (e) => { if (!menu.hidden && !menu.contains(e.target)) close(); }, true);
+    window.addEventListener("blur", close);
+    window.addEventListener("resize", close);
+  }
+
   function drawTop() {
     const attached = !!(view && view.session);
     $("tabs").replaceChildren(
       ...(attached ? view.windows : []).map((w) =>
-        el("button", {
-          type: "button",
-          class: w.active ? "active" : "",
-          textContent: `${w.index} ${w.name}`,
-          // From the start page or the program tabs too: back to the terminal.
-          on: { click: () => { show("term"); command(`select-window -t ${w.index}`); term.focus(); } },
-        }),
+        tab(w),
       ),
     );
+    // The tab that was gone to, where it can be seen; not on every
+    // redraw, which would undo a scroll through the tabs.
+    const on = attached ? `${view.session}:${(view.windows.find((w) => w.active) || {}).index}` : "";
+    if (on !== shownTab) {
+      shownTab = on;
+      const active = $("tabs").querySelector(".active");
+      if (active) active.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
     $("add").hidden = !attached;
     const pick = $("sessions");
     pick.hidden = !attached || view.sessions.length < 2;

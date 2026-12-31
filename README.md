@@ -99,6 +99,11 @@ now, leaves it to your terminal):
 | middle button | paste what was last copied in this Peermux window |
 | click a tab on the status bar, wheel on the bar | select a tab, go through the tabs |
 | click the session name on the bar | list sessions and tabs |
+| click a hint on the hints bar | do what it says: each key of a hint by itself, the words for the first key; the prefix chip is the prefix |
+| click a row of the sessions list or the welcome screen, an entry of the key list | switch to it, open it, run that key |
+| click ` y ` or ` n ` after a question, a key named in the web panel | answer it, press it |
+| wheel in a list | move through it |
+| right-click a pane | focus it (the web page shows a menu there) |
 
 A program that asks for the mouse (vim, htop) gets clicks and drags in its
 pane itself. While the mouse is on, your terminal's own selection needs
@@ -317,7 +322,12 @@ it is running and where, and how many browsers are signed in.
 
 Open the address and type the passphrase. Around the terminal the page has:
 
-- **Tabs** on top to click, `+` for a new one, and a menu of sessions.
+- **Tabs** on top to click, each with a `×` that closes it after asking,
+  `+` for a new one, and a menu of sessions.
+- **A menu on a pane** (right-click; on a touch screen, hold a finger still
+  and lift it): split right, split down, zoom, scroll and copy, paste, close
+  the pane (asks). Shift with the right button gives the browser's own menu;
+  a program that asked for the mouse gets the right button itself.
 - **A start page** (click `Peermux`): sessions to attach to, a field to open
   a target as a tab, your saved aliases (open, add, rename, delete) and the
   hosts of your SSH config.
@@ -328,8 +338,9 @@ Open the address and type the passphrase. Around the terminal the page has:
   previous and next tab, split, copy mode, paste.
 
 The mouse works as in a terminal. On a touch screen: tap a pane or a tab on
-the bar to pick it, swipe up and down to scroll, press and hold then drag to
-select, and tap `Copy` to copy what is selected. On a phone the page does
+the bar to pick it (hints, lists and questions take a tap as they take a
+click), swipe up and down to scroll, press and hold then drag to select, and
+tap `Copy` to copy what is selected. On a phone the page does
 not zoom, and it keeps to the part of the screen the keyboard and the
 browser's bars leave free.
 
@@ -463,7 +474,11 @@ are in English only.
   was copied in the same Peermux window, not the system clipboard.
 - A server started by an older version keeps running after an upgrade. Until
   it is restarted, dragging the line between panes, and the wheel and middle
-  button over a pane that is not the focused one, do nothing.
+  button over a pane that is not the focused one, do nothing, and
+  `kill-window -t N` (the `×` on a tab of the web page) is refused with a
+  note to restart the server.
+- The menu on a pane is the web page's. In a terminal the right button only
+  focuses the pane under it.
 - Layouts are tmux's five presets; a layout is not kept when a pane is added.
 - A persistent pane whose host cannot be reached when the server restarts shows
   `reconnecting` until it can.

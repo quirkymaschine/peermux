@@ -1594,6 +1594,12 @@ impl Server {
                     self.close_pane(id);
                 }
             }
+            Command::KillWindowAt(n) => {
+                let pos = self.sessions[self.cur].windows.iter().position(|w| w.index == n).ok_or_else(|| err!("server.no_window", index = n))?;
+                for id in self.sessions[self.cur].windows[pos].root.panes() {
+                    self.close_pane(id);
+                }
+            }
             Command::KillServer => self.quit = true,
             Command::Zoom => {
                 let w = self.win();

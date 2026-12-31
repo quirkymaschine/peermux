@@ -6,7 +6,7 @@ use crate::keys::Scanner;
 use crate::proto::*;
 use crate::route::Route;
 use crate::server::socket_path;
-use crate::ui::{Confirming, Effect, Mode, Ui, WebAsk, WebDo, WebPanel, status_left};
+use crate::ui::{Act, Confirming, Effect, Mode, Ui, WebAsk, WebDo, WebPanel, status_left};
 use anyhow::{Context, Result, bail};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -348,6 +348,30 @@ impl Write for Frame {
     }
 }
 
+/// The keys a line of text offers, as `x: what · y: what`, made to take a
+/// click: each from its key to the end of what it does.
+fn key_zones(ui: &Ui, line: &str, x: u16, y: u16) {
+    let key = |name: &str| match name {
+        "Esc" => Some(b"\x1b".to_vec()),
+        "Enter" => Some(b"\r".to_vec()),
+        k if k.len() == 1 && k.as_bytes()[0].is_ascii_alphanumeric() => Some(k.as_bytes().to_vec()),
+        _ => None,
+    };
+    let mut col = x;
+    for part in line.split(" · ") {
+        let width = part.width() as u16;
+        // The last "k: " of the part: what is before it is a sentence.
+        let found = part.match_indices(": ").filter_map(|(i, _)| {
+            let name = part[..i].rsplit(' ').next().unwrap_or("");
+            key(name).map(|bytes| (i - name.len(), bytes))
+        });
+        if let Some((start, bytes)) = found.last() {
+            ui.zone(col + part[..start].width() as u16, col + width, y, Act::Key(bytes));
+        }
+        col += width + 3;
+    }
+}
+
 /// Text in lines no wider than `w`, broken between words.
 fn wrap(text: &str, w: usize) -> Vec<String> {
     let mut lines = vec![String::new()];
@@ -366,7 +390,7 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
 }
 
 /// The panel for `peermux web`: how it stands, and what the keys do.
-fn web_panel(panel: &WebPanel, w: u16, body: u16, buf: &mut Buffer) {
+fn web_panel(ui: &Ui, panel: &WebPanel, w: u16, body: u16, buf: &mut Buffer) {
     use crate::web::Standing;
     let dim = Style::default().fg(Color::Indexed(245));
     let warn = Style::default().fg(WARN);
@@ -421,6 +445,7 @@ fn web_panel(panel: &WebPanel, w: u16, body: u16, buf: &mut Buffer) {
     put(buf, 0, 0, &format!(" {} ", msg!("ui.web.title")), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
     for (i, (line, style)) in lines.iter().enumerate().take(body.saturating_sub(2) as usize) {
         put(buf, 1, i as u16 + 2, line, *style);
+        key_zones(ui, line, 1, i as u16 + 2);
     }
 }
 
@@ -672,8 +697,10 @@ pub async fn drive(
             let sessions: Vec<_> = v.sessions.iter().map(|s| &s.name).collect();
             // Whether text is selected: a touch screen offers to copy it.
             let selecting = matches!(ui.mode, Mode::Copy(crate::ui::CopyState { sel: Some(_), .. }));
-            let now =
-                serde_json::json!({ "session": v.session, "sessions": sessions, "windows": windows, "zoomed": v.zoomed, "selecting": selecting });
+            // Whether the focused pane's program has the mouse: then a
+            // right-click is its own, not a menu's.
+            let grabbed = ui.focused_screen().is_some_and(|s| s.mouse_protocol_mode() != MouseProtocolMode::None);
+            let now = serde_json::json!({ "session": v.session, "sessions": sessions, "windows": windows, "zoomed": v.zoomed, "selecting": selecting, "grabbed": grabbed });
             if now != summary {
                 summary = now.clone();
                 sink(Out::View(now))?;
@@ -735,6 +762,8 @@ fn blank(buf: &mut Buffer, w: u16, rows: u16) {
 
 /// Draw the whole screen; returns where the cursor belongs, if visible.
 pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
+    ui.zones.borrow_mut().clear();
+    ui.zones_mode.set(Some(std::mem::discriminant(&ui.mode)));
     let (w, h) = (area.width, area.height);
     if w == 0 || h == 0 {
         return None;
@@ -859,6 +888,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             let style = if i == *sel { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() };
             let line: String = format!("{:<1$}", item.text, w as usize).chars().take(w as usize).collect();
             put(buf, 0, row as u16, &line, style);
+            ui.zone(0, w, row as u16, Act::Pick(i));
         }
     }
 
@@ -879,6 +909,10 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 continue;
             }
             let (x, y) = ((col * colw) as u16, (row - scroll) as u16 + 1);
+            // A click on an entry is its key after the prefix.
+            if let Some(key) = ui.bindings.keys().nth(i) {
+                ui.zone(x, x + colw as u16, y, Act::Bound(key.clone()));
+            }
             put(buf, x + 1, y, &format!("{k:>keys$}"), Style::default().add_modifier(Modifier::BOLD));
             put(buf, x + keys as u16 + 3, y, v, Style::default());
             // The command behind the words, for those who know tmux.
@@ -888,7 +922,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
 
     if let Mode::Web(panel) = &ui.mode {
         blank(buf, w, body);
-        web_panel(panel, w, body, buf);
+        web_panel(ui, panel, w, body, buf);
     }
 
     if let Mode::Welcome { input, sel } = &ui.mode {
@@ -921,12 +955,21 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             row(buf, 0, &[(" ? ", warn), (" ", bar), (&msg!("ui.ask_too_long"), bright)]);
         }
         Mode::Confirm { text, .. } => {
-            row(buf, 0, &[(" ? ", warn), (" ", bar), (text, bright)]);
+            let x = row(buf, 0, &[(" ? ", warn), (" ", bar), (text, bright)]);
+            // Yes and no to click, where there is room after the question.
+            if x.saturating_add(9) <= w {
+                put(buf, x + 1, y, " y ", chip);
+                put(buf, x + 5, y, " n ", chip);
+                ui.zone(x + 1, x + 4, y, Act::Key(b"y".to_vec()));
+                ui.zone(x + 5, x + 8, y, Act::Key(b"n".to_vec()));
+            }
         }
         // Short enough to be read whole on a narrow screen: the three
         // answers are at its end.
         Mode::Leave { .. } => {
-            row(buf, 0, &[(" ? ", warn), (" ", bar), (&msg!("ui.web.leave"), bright)]);
+            let text = msg!("ui.web.leave");
+            row(buf, 0, &[(" ? ", warn), (" ", bar), (&text, bright)]);
+            key_zones(ui, &text, 4, y);
         }
         Mode::Normal if ui.asking().is_some() => {
             row(buf, 0, &[(" ? ", warn), (" ", bar), (&ui.asking().unwrap(), bright)]);
@@ -988,6 +1031,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         put(buf, 0, y, &" ".repeat(w as usize), label);
         let list = ui.hints();
         let mut x = 0u16;
+        let on_row = |x0: u16, x1: u16, act: &Act| ui.zone(x0, x1.min(w), y, act.clone());
         if let Some(lead) = &list.lead {
             // Lit while peermux waits for the key after the prefix.
             let style = if ui.mode == Mode::Prefix {
@@ -998,14 +1042,28 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             let text = format!(" {lead} ");
             put(buf, 0, y, &text, style);
             x = text.width() as u16;
+            on_row(0, x, &Act::Prefix);
         }
-        for (keys, what) in &list.items {
+        for hint in &list.items {
+            let (keys, what) = (hint.keys(), &hint.what);
             let need = (keys.width() + what.width() + 3) as u16;
             if x + need > w {
                 break;
             }
-            put(buf, x + 1, y, keys, key);
+            put(buf, x + 1, y, &keys, key);
             put(buf, x + 2 + keys.width() as u16, y, what, label);
+            // Each key takes a click for itself; the words, for the first.
+            let mut at = x + 1;
+            for (shown, act) in &hint.parts {
+                let end = at + shown.width() as u16;
+                if let Some(act) = act {
+                    on_row(at, end, act);
+                }
+                at = end + hint.sep.width() as u16;
+            }
+            if let Some(first) = hint.parts.iter().find_map(|(_, act)| act.as_ref()) {
+                on_row(x + 1 + keys.width() as u16, x + need - 1, first);
+            }
             x += need;
         }
     }
@@ -1043,6 +1101,7 @@ fn welcome(ui: &Ui, input: &str, sel: usize, w: u16, body: u16, buf: &mut Buffer
     let first = sel.saturating_sub(shown.saturating_sub(1));
     for (row, (i, item)) in items.iter().enumerate().skip(first).take(shown).enumerate() {
         let y = top + 5 + row as u16;
+        ui.zone(x0, x0 + width, y, Act::Pick(i));
         let on = i == sel;
         let line = if on { Style::default().fg(Color::Black).bg(ACCENT) } else { plain };
         let side = if on { line } else { dim };
@@ -1064,6 +1123,7 @@ fn welcome(ui: &Ui, input: &str, sel: usize, w: u16, body: u16, buf: &mut Buffer
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::command::Command;
 
     #[test]
     fn the_outer_terminal_reports_dragging_while_the_mouse_is_on() {
@@ -1071,6 +1131,157 @@ mod tests {
         assert!(Outer::wanted(&ui, false).mouse == MouseProtocolMode::ButtonMotion);
         ui.mouse_on = false;
         assert!(Outer::wanted(&ui, false).mouse == MouseProtocolMode::None);
+    }
+
+    /// A screen 100 wide and 12 high: two panes side by side, the bar, and
+    /// the hints under it. Pane 1, on the right, has the focus.
+    fn screen() -> (Ui, Rect) {
+        let mut ui = Ui::new(&Config::parse("").unwrap());
+        let mut out = vec![];
+        ui.on_server(S2C::Hello { proto: SERVER_LEVEL }, &mut out);
+        ui.on_server(S2C::Snapshot { pane: 1, rows: 10, cols: 49, data: vec![] }, &mut out);
+        ui.on_server(S2C::Snapshot { pane: 2, rows: 10, cols: 50, data: vec![] }, &mut out);
+        ui.on_server(
+            S2C::View(View {
+                rows: 11,
+                cols: 100,
+                windows: vec![
+                    WinInfo { index: 0, name: "sh".into(), active: true, last: false },
+                    WinInfo { index: 1, name: "db".into(), active: false, last: true },
+                ],
+                panes: vec![
+                    PaneInfo { id: 2, x: 0, y: 0, w: 50, h: 10, label: "local".into(), state: "local".into() },
+                    PaneInfo { id: 1, x: 51, y: 0, w: 49, h: 10, label: "local".into(), state: "local".into() },
+                ],
+                focus: 1,
+                zoomed: false,
+                session: "0".into(),
+                sessions: vec![
+                    SessInfo { name: "0".into(), windows: vec![(0, "sh".into()), (1, "db".into())] },
+                    SessInfo { name: "work".into(), windows: vec![(0, "vim".into())] },
+                ],
+            }),
+            &mut out,
+        );
+        ui.screen_cols = Some(100);
+        (ui, Rect::new(0, 0, 100, 12))
+    }
+
+    /// Keys, as typed.
+    fn keys(ui: &mut Ui, bytes: &[u8]) -> Vec<Effect> {
+        let mut scanner = Scanner::default();
+        let mut out = vec![];
+        scanner.feed(bytes);
+        while let Some(u) = scanner.next(false) {
+            ui.on_unit(&u, &mut out);
+        }
+        out
+    }
+
+    /// Draw the screen, then press and release the left button on the
+    /// first cell of `needle`, which must be on screen (on `row`, if given).
+    #[track_caller]
+    fn click(ui: &mut Ui, area: Rect, row: Option<u16>, needle: &str) -> Vec<Effect> {
+        let mut buf = Buffer::empty(area);
+        draw(ui, area, &mut buf);
+        let lines: Vec<String> = (0..area.height).map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect()).collect();
+        let found = lines.iter().enumerate().filter(|(y, _)| row.is_none_or(|r| r as usize == *y)).find_map(|(y, l)| Some((l.find(needle)?, y, l)));
+        let Some((at, y, line)) = found else { panic!("{needle:?} is not on screen:\n{}", lines.join("\n")) };
+        let x = line[..at].chars().count();
+        let mut out = vec![];
+        ui.on_unit(format!("\x1b[<0;{};{}M", x + 1, y + 1).as_bytes(), &mut out);
+        ui.on_unit(format!("\x1b[<0;{};{}m", x + 1, y + 1).as_bytes(), &mut out);
+        out
+    }
+
+    #[test]
+    fn what_is_drawn_to_be_chosen_takes_a_click() {
+        let (mut ui, area) = screen();
+        // By keys, on a screen of its own, for what a click should do.
+        let typed = |bytes: &[u8]| keys(&mut screen().0, bytes);
+
+        // The hints bar: the words and each key of a hint.
+        assert_eq!(click(&mut ui, area, Some(11), "new tab"), typed(b"\x02c"));
+        assert_eq!(click(&mut ui, area, Some(11), "% \""), typed(b"\x02%"));
+        assert_eq!(click(&mut ui, area, Some(11), "\" split"), typed(b"\x02\""));
+        assert_eq!(click(&mut ui, area, Some(11), "split"), typed(b"\x02%"));
+        // Each arrow of the four is its own; the words are the first.
+        let said = |out: Vec<Effect>| format!("{out:?}");
+        assert_eq!(said(click(&mut ui, area, Some(11), "switch pane")), "[Send(Command(SelectPane(Dir(Left))))]");
+        assert_eq!(said(click(&mut ui, area, Some(11), "↑")), "[Send(Command(SelectPane(Dir(Up))))]");
+        assert_eq!(said(click(&mut ui, area, Some(11), "→")), "[Send(Command(SelectPane(Dir(Right))))]");
+        ui.end_repeat();
+        assert_eq!(ui.mode, Mode::Normal);
+        // The prefix chip is the prefix; the key after it may be typed.
+        assert_eq!(click(&mut ui, area, Some(11), "C-b"), []);
+        assert_eq!(ui.mode, Mode::Prefix);
+        assert_eq!(keys(&mut ui, b"z"), typed(b"\x02z"));
+        // What was drawn in one mode is not there to click in the next,
+        // until that is drawn.
+        let mut buf = Buffer::empty(area);
+        draw(&ui, area, &mut buf);
+        keys(&mut ui, b"\x02:");
+        assert_eq!(keys(&mut ui, b"\x1b[<0;8;12M\x1b[<0;8;12m"), []);
+        assert!(matches!(ui.mode, Mode::Prompt { .. }), "{:?}", ui.mode);
+        keys(&mut ui, b"\x15");
+        assert_eq!(click(&mut ui, area, Some(11), "cancel"), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        // Beside the hints: nothing, and nothing changes.
+        assert_eq!(click(&mut ui, area, Some(11), "   "), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        // A program that has the mouse does not have the bars.
+        ui.on_server(S2C::Output { pane: 1, data: b"\x1b[?1000h\x1b[?1006h".to_vec() }, &mut vec![]);
+        assert_eq!(click(&mut ui, area, Some(11), "new tab"), typed(b"\x02c"));
+        assert!(matches!(click(&mut ui, area, Some(3), "│")[..], []));
+        ui.on_server(S2C::Output { pane: 1, data: b"\x1b[?1000l".to_vec() }, &mut vec![]);
+
+        // In a mode of its own the hints are that mode's keys.
+        keys(&mut ui, b"\x02[");
+        assert!(matches!(ui.mode, Mode::Copy(_)));
+        assert_eq!(click(&mut ui, area, Some(11), "leave"), []);
+        assert_eq!(ui.mode, Mode::Normal);
+
+        // The list of sessions and tabs: a row is chosen and switched to.
+        keys(&mut ui, b"\x02w");
+        let work = Effect::Send(C2S::Command(Command::SwitchClient(crate::command::SwitchTo::Target { session: "work".into(), window: None })));
+        assert_eq!(click(&mut ui, area, None, "work: 1 tab"), [work]);
+        assert_eq!(ui.mode, Mode::Normal);
+        keys(&mut ui, b"\x02w");
+        assert_eq!(click(&mut ui, area, Some(11), "close"), []);
+        assert_eq!(ui.mode, Mode::Normal);
+
+        // The list of keys: an entry is its key.
+        keys(&mut ui, b"\x02?");
+        assert_eq!(click(&mut ui, area, None, "split left and right"), typed(b"\x02%"));
+        assert_eq!(ui.mode, Mode::Normal);
+
+        // A question: yes and no after it.
+        keys(&mut ui, b"\x02x");
+        assert_eq!(click(&mut ui, area, Some(10), " n "), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        keys(&mut ui, b"\x02x");
+        assert_eq!(click(&mut ui, area, Some(10), " y "), typed(b"\x02xy"));
+        assert!(!typed(b"\x02xy").is_empty());
+
+        // The web panel's keys, and the question on leaving.
+        keys(&mut ui, b"\x02W");
+        ui.web_result(WebDo::Look, Ok(crate::web::Standing::Off { addr: "127.0.0.1:7717".into(), exposed: false }));
+        assert_eq!(click(&mut ui, area, None, "s: start"), [Effect::Web(WebDo::Start { exposed_ok: false })]);
+        assert_eq!(click(&mut ui, area, None, "close"), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        ui.web_running = Some("127.0.0.1:7717".into());
+        keys(&mut ui, b"\x02:kill-server\r");
+        assert_eq!(click(&mut ui, area, Some(10), "cancel"), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        keys(&mut ui, b"\x02:kill-server\r");
+        assert_eq!(click(&mut ui, area, Some(10), "d: detach"), [Effect::Detach]);
+        keys(&mut ui, b"\x02:kill-server\r");
+        assert_eq!(click(&mut ui, area, Some(10), "stop it and exit"), [Effect::Send(C2S::Command(Command::KillServer))]);
+
+        // The welcome screen: an entry is opened.
+        ui.web_running = None;
+        ui.welcome();
+        assert_eq!(click(&mut ui, area, None, "New local tab"), keys(&mut screen().0, b"\x02c"));
     }
 
     #[test]

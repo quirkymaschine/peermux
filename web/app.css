@@ -52,8 +52,15 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 #tabs { flex: 0 1 auto; min-width: 0; }
 #home { color: var(--accent); font-weight: 600; }
 #tabs { display: flex; gap: 0.25em; overflow-x: auto; scrollbar-width: none; }
-#tabs button { white-space: nowrap; font-family: var(--mono); font-size: 13px; }
-#tabs button.active { background: var(--accent); color: #111; }
+/* A tab: its name and its close button, two buttons in one shape. */
+#tabs .tab { display: flex; flex: none; border-radius: 4px; overflow: hidden; background: var(--tab); }
+#tabs .tab.active { background: var(--accent); color: #111; }
+#tabs button { white-space: nowrap; font-family: var(--mono); font-size: 13px; background: none; border-radius: 0; }
+#tabs button:focus-visible { outline-offset: -2px; }
+#tabs .tab.active button:focus-visible { outline-color: #111; }
+#tabs button.name { padding-right: 0.4em; }
+#tabs button.x { padding: 0.5em 0.6em; opacity: 0.7; }
+#tabs button.x:hover, #tabs button.x:focus-visible { opacity: 1; }
 .grow { flex: 1; }
 #notice { padding: 0.5em 1em; background: var(--panel); }
 #notice.error { color: var(--bad); }
@@ -65,6 +72,17 @@ main { flex: 1; min-height: 0; }
 #screen { flex: 1; min-height: 0; padding: 2px; touch-action: none; }
 #copysel { position: absolute; right: 0.8em; bottom: 4em; z-index: 5; padding: 0.7em 1.2em; background: var(--accent); color: #111; box-shadow: 0 2px 8px #000a; }
 #screen .xterm { height: 100%; }
+/* The menu of a pane, where it was asked for. */
+#menu { position: fixed; z-index: 20; display: flex; flex-direction: column; min-width: 11em; padding: 0.25em; background: var(--panel); border: 1px solid var(--line); border-radius: 6px; box-shadow: 0 4px 16px #000a; }
+#menu button { text-align: left; background: none; padding: 0.5em 0.8em; }
+#menu button:hover, #menu button:focus-visible { background: var(--tab); filter: none; }
+#menu button.danger { color: var(--bad); }
+#menu hr { width: 100%; margin: 0.2em 0; border: 0; border-top: 1px solid var(--line); }
+#ask { max-width: min(28em, calc(100vw - 2em)); padding: 1em 1.2em; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
+#ask::backdrop { background: #0008; }
+#ask p { margin: 0 0 1em; }
+#ask .row { display: flex; justify-content: flex-end; gap: 0.5em; padding: 0; border: 0; }
+#ask button { padding: 0.5em 1em; }
 #keys { display: flex; gap: 0.25em; overflow-x: auto; padding: 0.3em; background: var(--bar); scrollbar-width: none; }
 #keys button { flex: none; min-width: 2.6em; padding: 0.55em 0.6em; font-family: var(--mono); font-size: 13px; }
 #keys button.on, #agents.on { background: var(--accent); color: #111; }
@@ -106,6 +124,11 @@ h2 { font-size: 0.8rem; letter-spacing: 0.06em; text-transform: uppercase; color
   html, body { font-size: 13px; }
   #start, #watch { padding: 0.6em; }
   .row { flex-wrap: wrap; }
+  /* The tabs on a row of their own: beside the rest there is no room for
+     a name and its close button. */
+  #top { flex-wrap: wrap; }
+  #tabs { order: 5; flex: 1 1 calc(100% - 56px); }
+  #add { order: 6; }
 }
 
 /* iOS Safari zooms the page in, and leaves it so, when a field whose text
@@ -114,4 +137,5 @@ h2 { font-size: 0.8rem; letter-spacing: 0.06em; text-transform: uppercase; color
   input, select, textarea, .xterm .xterm-helper-textarea { font-size: 16px !important; }
   /* A finger is wider than a pointer. */
   #top button, #top select { min-height: 44px; min-width: 44px; }
+  #menu button, #ask button { min-height: 44px; }
 }

@@ -97,6 +97,8 @@ pub enum Command {
     /// Handled by the client: `peermux web` for this server, from inside
     /// peermux. Without a word, the panel that shows and steers it.
     Web(Option<WebOp>),
+    /// Close the tab with this index, the active one or not.
+    KillWindowAt(usize),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -215,7 +217,11 @@ pub fn parse(words: &[String]) -> Result<Command> {
             _ => fail!("command.usage.select_window"),
         },
         "kill-pane" | "killp" => none(Command::KillPane),
-        "kill-window" | "killw" => none(Command::KillWindow),
+        "kill-window" | "killw" => match args.as_slice() {
+            [] => Ok(Command::KillWindow),
+            ["-t", n] => Ok(Command::KillWindowAt(n.trim_start_matches(':').parse().map_err(|_| err!("command.bad_index", value = *n))?)),
+            _ => fail!("command.usage.kill_window"),
+        },
         "kill-server" => none(Command::KillServer),
         "resize-pane" | "resizep" => match args.as_slice() {
             ["-Z"] => Ok(Command::Zoom),
@@ -364,6 +370,10 @@ mod tests {
         assert_eq!(parse_str("set -g mouse off").unwrap(), Command::SetOption { name: "mouse".into(), value: Some(false) });
         assert_eq!(parse_str("set-option mouse").unwrap(), Command::SetOption { name: "mouse".into(), value: None });
         assert!(parse_str("set mouse maybe").is_err() && parse_str("set status off").is_err());
+        assert_eq!(parse_str("kill-window").unwrap(), Command::KillWindow);
+        assert_eq!(parse_str("kill-window -t 2").unwrap(), Command::KillWindowAt(2));
+        assert_eq!(parse_str("killw -t :0").unwrap(), Command::KillWindowAt(0));
+        assert!(parse_str("kill-window -t x").is_err() && parse_str("kill-window 2").is_err());
         assert_eq!(parse_str("web").unwrap(), Command::Web(None));
         assert_eq!(parse_str("web start").unwrap(), Command::Web(Some(WebOp::Start)));
         assert_eq!(parse_str("web stop").unwrap(), Command::Web(Some(WebOp::Stop)));
