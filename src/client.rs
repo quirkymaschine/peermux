@@ -289,6 +289,8 @@ pub enum In {
     Resize { rows: u16, cols: u16 },
     /// A command, as typed at the command prompt.
     Command(String),
+    /// The prefix key, whichever it is now.
+    Prefix,
 }
 
 /// What the client has for its own side.
@@ -609,6 +611,7 @@ pub async fn drive(
                     effects.push(Effect::Send(C2S::Resize { rows: server_rows(opts.hints, rows), cols }));
                 }
                 Some(In::Command(cmd)) => ui.run(&cmd, &mut effects),
+                Some(In::Prefix) => ui.press_prefix(&mut effects),
             },
             _ = flush => {
                 while let Some(u) = scanner.next(true) {

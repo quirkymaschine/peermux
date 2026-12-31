@@ -270,9 +270,28 @@ fn local_tabs_splits_detach_reattach() {
     c.wait_for("^B");
     c.send("\x04");
 
-    // Detach, then a new client sees the same windows and contents.
-    c.send(&format!("{PREFIX}d"));
+    // Another prefix for this client: C-a does what C-b did, C-b is the
+    // pane's, and C-a twice is a literal C-a.
+    let config = std::fs::read(env.dir.join("config.toml")).unwrap();
+    c.send(&format!("{PREFIX}:set-option prefix C-a\r"));
+    c.wait_for("prefix is now C-a");
+    c.send("\x01z");
+    c.wait_for(" zoom ");
+    c.send("\x01z");
+    c.wait("separator back", |t| t.contains('│'));
+    c.send("cat -v\r");
+    c.send(&format!("{PREFIX}z\x01\x01\r"));
+    c.wait_for("^Bz^A");
+    assert!(c.text().contains('│'));
+    c.send("\x04");
+    c.send("\x01:set-option prefix\r");
+    c.wait_for("prefix: C-a");
+
+    // Detach, then a new client sees the same windows and contents, and
+    // has the prefix of the config, which was not written to.
+    c.send("\x01d");
     c.wait_exit();
+    assert_eq!(std::fs::read(env.dir.join("config.toml")).unwrap(), config);
     let mut c = env.attach();
     c.wait_for("·0 sh ▸1 sh ");
     c.wait_for("three-3");
@@ -1272,7 +1291,7 @@ fn web_ui() {
     // Signed in. No server yet: no sessions.
     let (status, _, body) = http(addr, "GET", "/api/state", &signed, "");
     assert!(status == 200 && parsed(&body)["sessions"] == serde_json::json!([]), "{status} {body}");
-    assert_eq!((&parsed(&body)["strings"]["open"], &parsed(&body)["prefix"]), (&serde_json::json!("Open"), &serde_json::json!([2])));
+    assert_eq!(parsed(&body)["strings"]["open"], serde_json::json!("Open"));
     // A terminal is not for another site's page.
     assert_eq!(http(addr, "GET", "/ws", &signed, "").0, 403);
     assert_eq!(http(addr, "GET", "/ws", &[("Host", addr), ("Authorization", &bearer), ("Origin", "http://evil.example")], "").0, 403);
@@ -1357,6 +1376,16 @@ fn web_ui() {
     until(&mut ws, &mut screen, &mut views, &|text, _| text.contains(" 0 ▸0 sh ·1 sh ") && text.contains("web-23"));
     // The prefix keys, as in a terminal.
     ws.send(tungstenite::Message::binary(format!("{PREFIX}n").into_bytes())).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.contains(" 0 ·0 sh ▸1 sh "));
+    // The page's own prefix key, which is not told which key that is: also
+    // after it was changed in this client.
+    ws.send(tungstenite::Message::text(r#"{"type":"prefix"}"#)).unwrap();
+    ws.send(tungstenite::Message::binary(b"p".to_vec())).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.contains(" 0 ▸0 sh ·1 sh "));
+    ws.send(tungstenite::Message::text(r#"{"type":"command","text":"set-option prefix C-a"}"#)).unwrap();
+    until(&mut ws, &mut screen, &mut views, &|text, _| text.contains("prefix is now C-a"));
+    ws.send(tungstenite::Message::text(r#"{"type":"prefix"}"#)).unwrap();
+    ws.send(tungstenite::Message::binary(b"n".to_vec())).unwrap();
     until(&mut ws, &mut screen, &mut views, &|text, _| text.contains(" 0 ·0 sh ▸1 sh "));
     // A new size.
     ws.send(tungstenite::Message::text(r#"{"type":"resize","rows":30,"cols":100}"#)).unwrap();

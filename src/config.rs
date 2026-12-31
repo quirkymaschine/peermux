@@ -221,17 +221,23 @@ impl Config {
     }
 
     pub fn bindings(&self) -> BTreeMap<String, String> {
-        let mut m = keys::default_bindings();
-        m.insert(self.prefix.clone(), "send-prefix".into());
-        for (k, v) in &self.keys {
-            if v.trim().is_empty() {
-                m.remove(k);
-            } else {
-                m.insert(k.clone(), v.clone());
-            }
-        }
-        m
+        bindings_for(&self.prefix, &self.keys)
     }
+}
+
+/// The keys after the prefix: the defaults, the prefix itself for sending
+/// it to the pane, and over those what `[keys]` says.
+pub fn bindings_for(prefix: &str, keys: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut m = keys::default_bindings();
+    m.insert(prefix.to_string(), "send-prefix".into());
+    for (k, v) in keys {
+        if v.trim().is_empty() {
+            m.remove(k);
+        } else {
+            m.insert(k.clone(), v.clone());
+        }
+    }
+    m
 }
 
 /// Private per-user directory for sockets (ours and ssh's control sockets).

@@ -99,6 +99,10 @@ pub enum Command {
     Web(Option<WebOp>),
     /// Close the tab with this index, the active one or not.
     KillWindowAt(usize),
+    /// Handled by the client, for itself: another prefix key until it
+    /// detaches, or without a key, say which it is. (Last, as new commands
+    /// are: the server knows them by their place.)
+    SetPrefix(Option<String>),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -280,6 +284,9 @@ pub fn parse(words: &[String]) -> Result<Command> {
             match args.strip_prefix(&["-g"]).unwrap_or(&args) {
                 ["mouse"] => Ok(Command::SetOption { name: "mouse".into(), value: None }),
                 ["mouse", v] => Ok(Command::SetOption { name: "mouse".into(), value: value(v)? }),
+                ["prefix"] => Ok(Command::SetPrefix(None)),
+                ["prefix", key] if crate::keys::key_bytes(key).is_some() => Ok(Command::SetPrefix(Some(key.to_string()))),
+                ["prefix", key] => fail!("config.bad_prefix", key = key),
                 _ => fail!("command.usage.set_option"),
             }
         }
@@ -370,6 +377,10 @@ mod tests {
         assert_eq!(parse_str("set -g mouse off").unwrap(), Command::SetOption { name: "mouse".into(), value: Some(false) });
         assert_eq!(parse_str("set-option mouse").unwrap(), Command::SetOption { name: "mouse".into(), value: None });
         assert!(parse_str("set mouse maybe").is_err() && parse_str("set status off").is_err());
+        assert_eq!(parse_str("set -g prefix C-a").unwrap(), Command::SetPrefix(Some("C-a".into())));
+        assert_eq!(parse_str("set-option prefix '`'").unwrap(), Command::SetPrefix(Some("`".into())));
+        assert_eq!(parse_str("set prefix").unwrap(), Command::SetPrefix(None));
+        assert!(parse_str("set prefix Up").is_err() && parse_str("set prefix C-a C-b").is_err());
         assert_eq!(parse_str("kill-window").unwrap(), Command::KillWindow);
         assert_eq!(parse_str("kill-window -t 2").unwrap(), Command::KillWindowAt(2));
         assert_eq!(parse_str("killw -t :0").unwrap(), Command::KillWindowAt(0));

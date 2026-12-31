@@ -203,6 +203,9 @@ pub struct Ui {
     prefix: Vec<u8>,
     pub prefix_name: String,
     pub bindings: BTreeMap<String, String>,
+    /// What `[keys]` in the config says, for making `bindings` again when
+    /// the prefix changes.
+    user_keys: BTreeMap<String, String>,
     defaults: BTreeMap<String, String>,
     /// Draw the hints bar.
     pub hints_on: bool,
@@ -290,6 +293,7 @@ impl Ui {
             prefix: key_bytes(&cfg.prefix).unwrap_or_else(|| vec![2]),
             prefix_name: cfg.prefix.clone(),
             bindings: cfg.bindings(),
+            user_keys: cfg.keys.clone(),
             defaults: crate::keys::default_bindings(),
             hints_on: cfg.hints,
             hosts: Vec::new(),
@@ -464,10 +468,7 @@ impl Ui {
         }
         match act {
             Act::Key(bytes) => self.on_unit(&bytes, out),
-            Act::Prefix => {
-                let prefix = self.prefix.clone();
-                self.on_unit(&prefix, out);
-            }
+            Act::Prefix => self.press_prefix(out),
             Act::Bound(key) => {
                 self.leave_copy();
                 self.mode = Mode::Normal;
@@ -854,6 +855,26 @@ impl Ui {
         Some(msg!("ui.ask_notice", question = question, prefix = &self.prefix_name))
     }
 
+    /// Press the prefix, whichever key it is now.
+    pub fn press_prefix(&mut self, out: &mut Vec<Effect>) {
+        let prefix = self.prefix.clone();
+        self.on_unit(&prefix, out);
+    }
+
+    /// Another prefix key for this client, until it detaches: the config is
+    /// not touched. Sending the prefix to the pane moves to the new key, and
+    /// the old one is bound again as it was.
+    fn set_prefix(&mut self, name: &str) {
+        let Some(bytes) = key_bytes(name) else {
+            self.message = Some(msg!("config.bad_prefix", key = name));
+            return;
+        };
+        self.prefix = bytes;
+        self.prefix_name = name.to_string();
+        self.bindings = crate::config::bindings_for(name, &self.user_keys);
+        self.message = Some(msg!("ui.prefix_set", key = name));
+    }
+
     pub fn run(&mut self, cmd: &str, out: &mut Vec<Effect>) {
         match command::parse_str(cmd) {
             Ok(c) => self.exec(c, out),
@@ -925,6 +946,8 @@ impl Ui {
                 self.press = None;
                 self.message = Some(if self.mouse_on { msg!("ui.mouse_on") } else { msg!("ui.mouse_off") });
             }
+            Command::SetPrefix(Some(key)) => self.set_prefix(&key),
+            Command::SetPrefix(None) => self.message = Some(msg!("ui.prefix_is", key = &self.prefix_name)),
             Command::Web(_) if !self.local => self.message = Some(msg!("ui.web.not_local")),
             Command::Web(None) => {
                 self.mode = Mode::Web(WebPanel::default());
@@ -1518,6 +1541,9 @@ fn describe(shown: &str) -> Option<String> {
         "save-alias …" => msg!("keys.do.save_alias"),
         "send-prefix" => msg!("keys.do.send_prefix"),
         "set-option mouse" => msg!("keys.do.mouse"),
+        other if other.strip_prefix("set-option prefix ").or(other.strip_prefix("set prefix ")).is_some_and(|k| !k.contains(' ')) => {
+            msg!("keys.do.prefix", key = other.rsplit(' ').next().unwrap_or(""))
+        }
         "web" => msg!("keys.do.web"),
         other => match (other.strip_prefix("select-window -t "), other.strip_prefix("select-layout ")) {
             (Some(n), _) if n.parse::<u32>().is_ok() => msg!("keys.do.tab", n = n),
@@ -1613,6 +1639,42 @@ mod tests {
     fn prefix_twice_sends_it_literally() {
         let mut ui = ui();
         assert_eq!(feed(&mut ui, &[b"\x02\x02x"]), [input(b"\x02x")]);
+    }
+
+    #[test]
+    fn the_prefix_can_be_changed_for_this_client() {
+        let mut ui = ui();
+        let before = ui.bindings.clone();
+        ui.run("set-option prefix", &mut vec![]);
+        assert_eq!(ui.message.take().as_deref(), Some("prefix: C-b"));
+        // Through the prompt, as a user does it.
+        assert_eq!(feed(&mut ui, &[b"\x02:set -g prefix C-a\r"]), []);
+        assert_eq!(ui.message.take().as_deref(), Some("prefix is now C-a, for this client until it detaches"));
+        assert_eq!((ui.prefix_name.as_str(), ui.hints().lead.as_deref()), ("C-a", Some("C-a")));
+        // The new key is the prefix, the old one the pane's.
+        assert_eq!(feed(&mut ui, &[b"\x01c", b"\x02c"]), [cmd(Command::NewWindow { target: None, relative: false }), input(b"\x02c")]);
+        // Twice sends the new one, and only the new one is bound to that.
+        assert_eq!(feed(&mut ui, &[b"\x01\x01x"]), [input(b"\x01x")]);
+        assert_eq!((ui.bindings.get("C-a").map(String::as_str), ui.bindings.get("C-b")), (Some("send-prefix"), None));
+        assert_eq!(feed(&mut ui, &[b"\x01\x02x"]), [input(b"x")]);
+        // In the kitty protocol too.
+        output(&mut ui, 1, b"\x1b[>1u");
+        assert_eq!(feed(&mut ui, &[b"\x1b[97;5u%"]), [cmd(Command::SplitWindow { horizontal: true, target: None, relative: false })]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[97;5u\x01", b"\x1b[98;5u"]), [input(b"\x1b[97;5u\x1b[98;5u")]);
+        output(&mut ui, 1, b"\x1b[<u");
+        // A key that cannot be one is refused, and nothing changes.
+        ui.run("set-option prefix Up", &mut vec![]);
+        assert_eq!(ui.message.take().as_deref(), Some("unsupported prefix key \"Up\""));
+        assert_eq!(ui.prefix_name, "C-a");
+        // What the page's prefix key and a click on the chip press.
+        let mut out = vec![];
+        ui.press_prefix(&mut out);
+        assert_eq!((ui.mode == Mode::Prefix, out.len()), (true, 0));
+        feed(&mut ui, &[b"Q"]);
+        // Back again, the keys are as they were.
+        ui.run("set-option prefix C-b", &mut vec![]);
+        assert_eq!(ui.bindings, before);
+        assert_eq!(feed(&mut ui, &[b"\x02\x02\x01"]), [input(b"\x02\x01")]);
     }
 
     #[test]

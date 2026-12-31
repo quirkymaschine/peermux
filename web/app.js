@@ -7,7 +7,7 @@
   const $ = (id) => document.getElementById(id);
   const small = window.matchMedia("(max-width: 700px)");
   let S = {}; // the page's words, from the server's catalogue
-  let state = { sessions: [], aliases: [], hosts: [], prefix: [2], hints: true };
+  let state = { sessions: [], aliases: [], hosts: [], hints: true };
   let term, fit, ws;
   let view = null; // what the client says is on screen: session and tabs
   let menuAt = () => {}; // show the menu of a pane, at a point of the page
@@ -599,7 +599,7 @@
       key("↑", () => bytes(arrow("A")), undefined, S.key_up),
       key("↓", () => bytes(arrow("B")), undefined, S.key_down),
       key("→", () => bytes(arrow("C")), undefined, S.key_right),
-      key(S.key_prefix, () => send(new Uint8Array(state.prefix))),
+      key(S.key_prefix, () => send(JSON.stringify({ type: "prefix" }))),
       key(S.key_zoom, () => command("resize-pane -Z")),
       key("‹", () => command("previous-window"), undefined, S.prev_tab),
       key("›", () => command("next-window"), undefined, S.next_tab),

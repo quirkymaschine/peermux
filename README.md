@@ -74,6 +74,11 @@ The defaults are tmux's. Prefix `C-b`, then:
 something here it has no use for. Everything that is
 not the prefix goes to the pane byte for byte.
 
+The prefix is `prefix` in the config (`C-a`, `M-a`, `` ` ``). To change it
+while Peermux runs, type `set-option prefix C-a` at the command prompt
+(`prefix :`): that is for the client you typed it in, until it detaches, and
+the config file is not changed. `set-option prefix` says which key it is.
+
 After a resize key the same keys work again without the prefix for half a
 second (tmux's `-r`); `repeat` and `repeat_time` in the config choose which
 keys and how long.

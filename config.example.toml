@@ -2,7 +2,8 @@
 # (or $XDG_CONFIG_HOME/peermux/config.toml, or the path in $PEERMUX_CONFIG).
 # Every setting is optional; these are the defaults.
 
-prefix = "C-b"               # tmux notation: C-a, M-a, `
+prefix = "C-b"               # tmux notation: C-a, M-a, `. To try one without editing this
+                             # file: `set-option prefix C-a` at the command prompt (prefix :)
 scrollback = 2000            # lines of history per pane
 split_inherits_route = true  # a split opens on the focused pane's host
 mouse = true                 # click, drag, wheel and middle button (README: Mouse); false leaves the mouse to your terminal

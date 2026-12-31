@@ -627,7 +627,6 @@ async fn state(st: &State) -> Reply {
             "suggest": crate::alias::suggest(),
             "hints": cfg.hints,
             "font": cfg.web.font,
-            "prefix": cfg.prefix_bytes().map_err(bad)?,
             "strings": strings(),
         }),
     ))
@@ -765,6 +764,9 @@ fn said(text: &str) -> Option<In> {
             let text = v["text"].as_str()?;
             (text.len() <= 4096 && !text.chars().any(char::is_control)).then(|| In::Command(text.to_string()))
         }
+        // The page does not know which key it is: it may have been changed
+        // in this client since the page was loaded.
+        "prefix" => Some(In::Prefix),
         _ => None,
     }
 }
@@ -1295,6 +1297,7 @@ mod tests {
     fn what_the_page_says() {
         assert!(matches!(said(r#"{"type":"resize","rows":30,"cols":100}"#), Some(In::Resize { rows: 30, cols: 100 })));
         assert!(matches!(said(r#"{"type":"command","text":"select-window -t 1"}"#), Some(In::Command(c)) if c == "select-window -t 1"));
+        assert!(matches!(said(r#"{"type":"prefix"}"#), Some(In::Prefix)));
         for odd in ["", "[]", r#"{"type":"resize"}"#, r#"{"type":"command","text":"a\nb"}"#, r#"{"type":"other"}"#] {
             assert!(said(odd).is_none(), "{odd}");
         }
