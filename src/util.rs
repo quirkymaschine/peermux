@@ -1,4 +1,5 @@
 use anyhow::{Context, Result};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -9,7 +10,7 @@ pub fn spawn_detached(args: &[&str], log: Option<&Path>) -> Result<()> {
     let exe = std::env::current_exe().context(msg!("util.find_binary"))?;
     let mut cmd = Command::new(exe);
     cmd.args(args).stdin(Stdio::null());
-    match log.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).open(p).ok()) {
+    match log.and_then(|p| std::fs::OpenOptions::new().create(true).append(true).mode(0o600).open(p).ok()) {
         Some(f) => {
             cmd.stdout(f.try_clone()?).stderr(f);
         }

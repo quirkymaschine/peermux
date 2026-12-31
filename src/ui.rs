@@ -1,11 +1,12 @@
 //! The client's interface state: what a key means right now. Pure, so it can
 //! be tested without a terminal.
 
-use crate::command::{self, Command, PaneSel, SwitchTo};
+use crate::command::{self, Command, PaneSel, SwitchTo, WebOp};
 use crate::config::Config;
 use crate::keys::{Mouse, ignorable, key_bytes, key_name, kitty_bytes, parse_mouse};
 use crate::proto::*;
 use crate::term::{Mirror, mirror};
+use crate::web::Standing;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
@@ -77,6 +78,49 @@ pub enum Mode {
         input: String,
         sel: usize,
     },
+    /// `peermux web` for this server: what it is doing, and keys for it.
+    Web(WebPanel),
+    /// Something that would end the peermux server, and with it the web
+    /// server started from inside it, at `addr`: asked about first.
+    Leave {
+        addr: String,
+        command: Command,
+    },
+}
+
+/// What the client is to do about `peermux web`; it answers with
+/// `Ui::web_result`.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum WebDo {
+    /// Only say how it stands.
+    Look,
+    Start {
+        exposed_ok: bool,
+    },
+    Stop,
+    Renew,
+}
+
+/// A yes or no the panel waits for.
+#[derive(Debug, PartialEq, Clone, Copy)]
+pub enum WebAsk {
+    /// Start where other machines can reach it.
+    Exposed,
+    /// A new passphrase: every browser is signed out.
+    Renew,
+    /// Stop with browsers signed in.
+    Stop,
+}
+
+#[derive(Debug, PartialEq, Default)]
+pub struct WebPanel {
+    /// None until the client has looked.
+    pub standing: Option<Standing>,
+    /// The passphrase is drawn; otherwise only that there is one.
+    pub shown: bool,
+    pub ask: Option<WebAsk>,
+    /// What the last key came to, or why it did not.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -114,6 +158,7 @@ pub enum Effect {
     Exit(String),
     /// Text for the clipboard.
     Copy(String),
+    Web(WebDo),
 }
 
 pub struct Ui {
@@ -150,6 +195,13 @@ pub struct Ui {
     pub parsers: HashMap<PaneId, Mirror>,
     pub message: Option<String>,
     confirms: VecDeque<(u64, String)>,
+    /// This client sits at a terminal of this machine: not the web page's,
+    /// not reached over SSH, not inside a pane. Only such a one may start
+    /// or steer `peermux web`, or see its passphrase.
+    pub local: bool,
+    /// Where a `peermux web` started from inside peermux is listening: it
+    /// ends when the server does, so leaving asks first.
+    pub web_running: Option<String>,
 }
 
 fn forward(out: &mut Vec<Effect>, bytes: &[u8]) {
@@ -215,6 +267,8 @@ impl Ui {
             parsers: HashMap::new(),
             message: None,
             confirms: VecDeque::new(),
+            local: true,
+            web_running: None,
         }
     }
 
@@ -282,6 +336,19 @@ impl Ui {
             Mode::Keys { .. } => Hints { lead: None, items: fixed(&[("↑↓ PgUp PgDn", msg!("hint.scroll")), ("q", msg!("hint.close"))]) },
             Mode::Tree { .. } => {
                 Hints { lead: None, items: fixed(&[("↑↓", msg!("hint.move")), ("Enter", msg!("hint.switch")), ("q", msg!("hint.close"))]) }
+            }
+            Mode::Web(_) => Hints {
+                lead: None,
+                items: fixed(&[
+                    ("s", msg!("hint.web_start_stop")),
+                    ("n", msg!("hint.web_new")),
+                    ("p", msg!("hint.web_show")),
+                    ("y", msg!("hint.copy")),
+                    ("q", msg!("hint.close")),
+                ]),
+            },
+            Mode::Leave { .. } => {
+                Hints { lead: None, items: fixed(&[("x", msg!("hint.leave_exit")), ("d", msg!("hint.detach")), ("Esc", msg!("hint.cancel"))]) }
             }
             Mode::Welcome { .. } => Hints {
                 lead: None,
@@ -560,6 +627,43 @@ impl Ui {
                     }
                 }
             }
+            Mode::Web(mut p) => {
+                let key = key_name(unit);
+                p.note = None;
+                if let Some(ask) = p.ask.take() {
+                    if matches!(key.as_deref(), Some("y") | Some("Y")) {
+                        out.push(Effect::Web(match ask {
+                            WebAsk::Exposed => WebDo::Start { exposed_ok: true },
+                            WebAsk::Renew => WebDo::Renew,
+                            WebAsk::Stop => WebDo::Stop,
+                        }));
+                    }
+                    self.mode = Mode::Web(p);
+                } else if !matches!(key.as_deref(), Some("q") | Some("Escape") | Some("C-c")) {
+                    match (key.as_deref(), &p.standing) {
+                        (Some("r"), _) => out.push(Effect::Web(WebDo::Look)),
+                        (Some("s") | Some("Enter"), Some(Standing::Off { exposed: true, .. })) => p.ask = Some(WebAsk::Exposed),
+                        (Some("s") | Some("Enter"), Some(Standing::Off { .. })) => out.push(Effect::Web(WebDo::Start { exposed_ok: false })),
+                        (Some("s"), Some(Standing::On(r))) if r.browsers > 0 => p.ask = Some(WebAsk::Stop),
+                        (Some("s"), Some(Standing::On(_))) => out.push(Effect::Web(WebDo::Stop)),
+                        (Some("n"), Some(Standing::On(_))) => p.ask = Some(WebAsk::Renew),
+                        (Some("p"), Some(Standing::On(_))) => p.shown = !p.shown,
+                        // To the clipboard without ever being on screen.
+                        (Some("y"), Some(Standing::On(r))) => {
+                            out.push(Effect::Copy(r.words.clone()));
+                            p.note = Some(msg!("ui.web.copied"));
+                        }
+                        _ => {}
+                    }
+                    self.mode = Mode::Web(p);
+                }
+            }
+            Mode::Leave { command, .. } => match key_name(unit).as_deref() {
+                // Straight to the server: it has been asked about.
+                Some("x") | Some("X") => out.push(Effect::Send(C2S::Command(command))),
+                Some("d") | Some("D") => out.push(Effect::Detach),
+                _ => {}
+            },
             Mode::Tree { items, mut sel } => match key_name(unit).as_deref() {
                 Some("Enter") => {
                     if let Some(it) = items.get(sel) {
@@ -689,7 +793,71 @@ impl Ui {
                 self.press = None;
                 self.message = Some(if self.mouse_on { msg!("ui.mouse_on") } else { msg!("ui.mouse_off") });
             }
+            Command::Web(_) if !self.local => self.message = Some(msg!("ui.web.not_local")),
+            Command::Web(None) => {
+                self.mode = Mode::Web(WebPanel::default());
+                out.push(Effect::Web(WebDo::Look));
+            }
+            Command::Web(Some(op)) => out.push(Effect::Web(match op {
+                // Where other machines can reach it, only from the panel,
+                // which asks.
+                WebOp::Start => WebDo::Start { exposed_ok: false },
+                WebOp::Stop => WebDo::Stop,
+                WebOp::NewPassphrase => WebDo::Renew,
+            })),
+            c if self.web_running.is_some() && self.ends_server(&c) => {
+                self.mode = Mode::Leave { addr: self.web_running.clone().unwrap_or_default(), command: c };
+            }
             other => out.push(Effect::Send(C2S::Command(other))),
+        }
+    }
+
+    /// Would this leave the server with nothing to keep it going? Judged
+    /// from what this client sees; a zoomed tab shows one pane of perhaps
+    /// several, and counts as its last.
+    fn ends_server(&self, cmd: &Command) -> bool {
+        let one_session = self.view.sessions.len() <= 1;
+        let one_window = one_session && self.view.windows.len() <= 1;
+        match cmd {
+            Command::KillServer => true,
+            Command::KillSession => one_session,
+            Command::KillWindow => one_window,
+            Command::KillPane => one_window && self.view.panes.len() <= 1,
+            _ => false,
+        }
+    }
+
+    /// What came of something asked with `Effect::Web`: how `peermux web`
+    /// stands now, or why it could not be done.
+    pub fn web_result(&mut self, did: WebDo, result: Result<Standing, String>) {
+        if let Ok(standing) = &result {
+            self.web_running = match standing {
+                Standing::On(r) if r.background => Some(r.addr.clone()),
+                _ => None,
+            };
+        }
+        match (&mut self.mode, result) {
+            (Mode::Web(p), Ok(standing)) => {
+                if matches!(standing, Standing::Off { .. }) {
+                    p.shown = false;
+                }
+                p.standing = Some(standing);
+            }
+            (Mode::Web(p), Err(why)) => p.note = Some(why),
+            (_, _) if did == WebDo::Look => {}
+            (_, Ok(Standing::On(r))) => self.message = Some(msg!("ui.web.is_on", link = format!("http://{}/", r.addr))),
+            (_, Ok(Standing::Off { .. })) => self.message = Some(msg!("ui.web.is_off")),
+            (_, Err(why)) => self.message = Some(why),
+        }
+    }
+
+    /// The client should look again now and then: the panel is open, or
+    /// there is a web server whose end would matter.
+    pub fn web_watch(&self) -> Option<bool> {
+        match self.mode {
+            Mode::Web(_) => Some(true),
+            _ if self.web_running.is_some() => Some(false),
+            _ => None,
         }
     }
 
@@ -1208,6 +1376,7 @@ fn describe(shown: &str) -> Option<String> {
         "save-alias …" => msg!("keys.do.save_alias"),
         "send-prefix" => msg!("keys.do.send_prefix"),
         "set-option mouse" => msg!("keys.do.mouse"),
+        "web" => msg!("keys.do.web"),
         other => match (other.strip_prefix("select-window -t "), other.strip_prefix("select-layout ")) {
             (Some(n), _) if n.parse::<u32>().is_ok() => msg!("keys.do.tab", n = n),
             (_, Some(name)) => msg!("keys.do.layout", name = name),
@@ -1641,6 +1810,147 @@ mod tests {
         output(&mut ui, 1, b"\x1b[?1002l\x1b[?1000h");
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;47;3M\x1b[<32;51;4M\x1b[<0;51;4m"]), [input(b"\x1b[<0;6;3M\x1b[<0;10;4m")]);
         assert_eq!(ui.mode, Mode::Normal);
+    }
+
+    fn on(browsers: u64, background: bool) -> Standing {
+        Standing::On(crate::web::Running {
+            addr: "127.0.0.1:7717".into(),
+            exposed: false,
+            background,
+            browsers,
+            words: "one two three".into(),
+            until: None,
+        })
+    }
+
+    fn off(exposed: bool) -> Standing {
+        Standing::Off { addr: "127.0.0.1:7717".into(), exposed }
+    }
+
+    fn panel(ui: &Ui) -> &WebPanel {
+        match &ui.mode {
+            Mode::Web(p) => p,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_web_server_is_started_and_steered_from_a_panel() {
+        let mut ui = ui();
+        // The panel opens and asks how things stand.
+        assert_eq!(feed(&mut ui, &[b"\x02W"]), [Effect::Web(WebDo::Look)]);
+        assert_eq!(panel(&ui).standing, None);
+        // Nothing to start or stop until that is known.
+        assert_eq!(feed(&mut ui, &[b"s", b"n", b"p", b"y"]), []);
+        ui.web_result(WebDo::Look, Ok(off(false)));
+        assert_eq!(feed(&mut ui, &[b"n", b"p", b"y"]), []);
+        assert_eq!(feed(&mut ui, &[b"s"]), [Effect::Web(WebDo::Start { exposed_ok: false })]);
+        // It could not: said in the panel, which stays.
+        ui.web_result(WebDo::Start { exposed_ok: false }, Err("cannot listen".into()));
+        assert_eq!(panel(&ui).note.as_deref(), Some("cannot listen"));
+        assert_eq!(ui.web_running, None);
+        assert_eq!(feed(&mut ui, &[b"\r"]), [Effect::Web(WebDo::Start { exposed_ok: false })]);
+        ui.web_result(WebDo::Start { exposed_ok: false }, Ok(on(0, true)));
+        assert_eq!((panel(&ui).note.as_deref(), ui.web_running.as_deref()), (None, Some("127.0.0.1:7717")));
+
+        // The passphrase is not shown until asked for, and is copied
+        // without being shown.
+        assert!(!panel(&ui).shown);
+        assert_eq!(feed(&mut ui, &[b"y"]), [Effect::Copy("one two three".into())]);
+        assert!(!panel(&ui).shown && panel(&ui).note.is_some());
+        assert_eq!(feed(&mut ui, &[b"p"]), []);
+        assert!(panel(&ui).shown && panel(&ui).note.is_none());
+        assert_eq!(feed(&mut ui, &[b"p"]), []);
+        assert!(!panel(&ui).shown);
+
+        // A new passphrase signs browsers out: asked first, and only y is yes.
+        assert_eq!(feed(&mut ui, &[b"n", b"x"]), []);
+        assert_eq!(panel(&ui).ask, None);
+        assert_eq!(feed(&mut ui, &[b"n", b"y"]), [Effect::Web(WebDo::Renew)]);
+        // Stopping at once with nobody signed in; asked first otherwise.
+        assert_eq!(feed(&mut ui, &[b"s"]), [Effect::Web(WebDo::Stop)]);
+        ui.web_result(WebDo::Look, Ok(on(2, true)));
+        assert_eq!(feed(&mut ui, &[b"s"]), []);
+        assert_eq!(panel(&ui).ask, Some(WebAsk::Stop));
+        assert_eq!(feed(&mut ui, &[b"\r"]), []);
+        assert_eq!(feed(&mut ui, &[b"s", b"y"]), [Effect::Web(WebDo::Stop)]);
+        // Stopped: a passphrase that was showing is put away.
+        feed(&mut ui, &[b"p"]);
+        ui.web_result(WebDo::Stop, Ok(off(false)));
+        assert!(!panel(&ui).shown && ui.web_running.is_none());
+        assert_eq!(feed(&mut ui, &[b"r"]), [Effect::Web(WebDo::Look)]);
+        assert_eq!(feed(&mut ui, &[b"q"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+
+        // Where other machines can reach it: only after a yes.
+        feed(&mut ui, &[b"\x02W"]);
+        ui.web_result(WebDo::Look, Ok(off(true)));
+        assert_eq!(feed(&mut ui, &[b"s", b"n"]), []);
+        assert_eq!(feed(&mut ui, &[b"s", b"y"]), [Effect::Web(WebDo::Start { exposed_ok: true })]);
+        assert_eq!(feed(&mut ui, &[b"q"]), []);
+
+        // As commands, without the panel: the answer is on the bar.
+        assert_eq!(feed(&mut ui, &[b"\x02:web start\r"]), [Effect::Web(WebDo::Start { exposed_ok: false })]);
+        ui.web_result(WebDo::Start { exposed_ok: false }, Ok(on(0, true)));
+        assert_eq!(ui.message.as_deref(), Some("web server running at http://127.0.0.1:7717/"));
+        assert_eq!(feed(&mut ui, &[b"\x02:web stop\r"]), [Effect::Web(WebDo::Stop)]);
+        ui.web_result(WebDo::Stop, Ok(off(false)));
+        assert_eq!(ui.message.as_deref(), Some("web server not running"));
+        // A look by the clock says nothing.
+        ui.message = None;
+        ui.web_result(WebDo::Look, Err("no".into()));
+        assert_eq!(ui.message, None);
+    }
+
+    #[test]
+    fn a_client_driven_from_elsewhere_cannot_touch_the_web_server() {
+        let mut ui = ui();
+        ui.local = false;
+        for keys in [&b"\x02W"[..], b"\x02:web start\r", b"\x02:web stop\r", b"\x02:web new-passphrase\r"] {
+            assert_eq!(feed(&mut ui, &[keys]), []);
+            assert_eq!(ui.mode, Mode::Normal);
+            assert!(ui.message.as_deref().is_some_and(|m| m.contains("only from a terminal on this machine")), "{:?}", ui.message);
+        }
+    }
+
+    #[test]
+    fn leaving_asks_while_a_web_server_started_here_runs() {
+        let mut ui = ui();
+        // None running, or one started in a terminal of its own: no question.
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-server\r"]), [cmd(Command::KillServer)]);
+        ui.web_result(WebDo::Look, Ok(on(0, false)));
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-server\r"]), [cmd(Command::KillServer)]);
+
+        ui.web_result(WebDo::Look, Ok(on(0, true)));
+        // What leaves the server running does not ask: other sessions,
+        // tabs and panes remain.
+        for (line, c) in [("kill-session", Command::KillSession), ("kill-window", Command::KillWindow), ("kill-pane", Command::KillPane)] {
+            assert_eq!(feed(&mut ui, &[format!("\x02:{line}\r").as_bytes()]), [cmd(c)], "{line}");
+        }
+        assert_eq!(feed(&mut ui, &[b"\x02d"]), [Effect::Detach]);
+        // What ends it does, with three answers.
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-server\r"]), []);
+        assert!(matches!(&ui.mode, Mode::Leave { addr, .. } if addr == "127.0.0.1:7717"), "{:?}", ui.mode);
+        assert_eq!(feed(&mut ui, &[b"n"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-server\r", b"d"]), [Effect::Detach]);
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-server\r", b"y"]), []);
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-server\r", b"x"]), [cmd(Command::KillServer)]);
+
+        // The last session, its last tab, its last pane.
+        ui.view.sessions.truncate(1);
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-session\r", b"x"]), [cmd(Command::KillSession)]);
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-window\r"]), [cmd(Command::KillWindow)]);
+        ui.view.windows.truncate(1);
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-window\r", b"x"]), [cmd(Command::KillWindow)]);
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-pane\r"]), [cmd(Command::KillPane)]);
+        ui.view.panes.truncate(1);
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-pane\r"]), []);
+        assert!(matches!(ui.mode, Mode::Leave { .. }));
+        assert_eq!(feed(&mut ui, &[b"x"]), [cmd(Command::KillPane)]);
+        // Stopped: no more questions.
+        ui.web_result(WebDo::Stop, Ok(off(false)));
+        assert_eq!(feed(&mut ui, &[b"\x02:kill-pane\r"]), [cmd(Command::KillPane)]);
     }
 
     #[test]

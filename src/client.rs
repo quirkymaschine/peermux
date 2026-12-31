@@ -6,7 +6,7 @@ use crate::keys::Scanner;
 use crate::proto::*;
 use crate::route::Route;
 use crate::server::socket_path;
-use crate::ui::{Confirming, Effect, Mode, Ui, status_left};
+use crate::ui::{Confirming, Effect, Mode, Ui, WebAsk, WebDo, WebPanel, status_left};
 use anyhow::{Context, Result, bail};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -313,6 +313,24 @@ pub struct Opts {
     pub rows: u16,
     pub cols: u16,
     pub session: SessionReq,
+    /// The server's name, for a client that may start and steer `peermux
+    /// web` for it: one at a terminal of this machine. None for the web
+    /// page's own clients, over SSH, and inside a pane.
+    pub web: Option<String>,
+}
+
+/// Do what the panel asked of `peermux web`, and say how it stands then.
+async fn web_do(server: &str, did: WebDo) -> Result<crate::web::Standing, String> {
+    let done = match did {
+        WebDo::Look => Ok(()),
+        WebDo::Start { exposed_ok } => crate::web::start(server, exposed_ok).await,
+        WebDo::Stop => crate::web::stop(server).await.map(|_| ()),
+        WebDo::Renew => crate::web::renew(server).await,
+    };
+    match done {
+        Ok(()) => crate::web::standing(server).await.map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Where ratatui draws: memory, handed on after each frame.
@@ -327,6 +345,82 @@ impl Write for Frame {
 
     fn flush(&mut self) -> std::io::Result<()> {
         Ok(())
+    }
+}
+
+/// Text in lines no wider than `w`, broken between words.
+fn wrap(text: &str, w: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split_whitespace() {
+        let last = lines.last_mut().unwrap();
+        if !last.is_empty() && last.width() + 1 + word.width() > w {
+            lines.push(word.to_string());
+        } else {
+            if !last.is_empty() {
+                last.push(' ');
+            }
+            last.push_str(word);
+        }
+    }
+    lines
+}
+
+/// The panel for `peermux web`: how it stands, and what the keys do.
+fn web_panel(panel: &WebPanel, w: u16, body: u16, buf: &mut Buffer) {
+    use crate::web::Standing;
+    let dim = Style::default().fg(Color::Indexed(245));
+    let warn = Style::default().fg(WARN);
+    let bold = Style::default().add_modifier(Modifier::BOLD);
+    let mut lines: Vec<(String, Style)> = Vec::new();
+    let mut say = |text: String, style: Style| {
+        for line in wrap(&text, (w as usize).saturating_sub(2).max(1)) {
+            lines.push((line, style));
+        }
+    };
+    match &panel.standing {
+        None => say(msg!("ui.web.looking"), dim),
+        Some(Standing::Off { addr, exposed }) => {
+            say(msg!("ui.web.off", addr = addr), Style::default());
+            if *exposed {
+                say(String::new(), dim);
+                say(msg!("ui.web.exposed"), warn);
+            }
+            say(String::new(), dim);
+            say(msg!("ui.web.keys_off"), dim);
+        }
+        Some(Standing::On(r)) => {
+            say(msg!("ui.web.on", link = format!("http://{}/", r.addr)), bold);
+            say(if r.background { msg!("ui.web.here") } else { msg!("ui.web.elsewhere") }, dim);
+            if r.exposed {
+                say(msg!("ui.web.exposed"), warn);
+            }
+            say(String::new(), dim);
+            say(msg!("ui.web.browsers", count = r.browsers), Style::default());
+            let life = match &r.until {
+                Some(until) => msg!("ui.web.until", until = until),
+                None => msg!("ui.web.kept"),
+            };
+            // The words only when asked for: someone may be looking on.
+            let words = if panel.shown { r.words.clone() } else { msg!("ui.web.hidden", count = r.words.split(' ').count()) };
+            say(format!("{}: {words}", msg!("ui.web.passphrase")), Style::default());
+            say(life, dim);
+            say(String::new(), dim);
+            say(msg!("ui.web.keys_on"), dim);
+        }
+    }
+    let ask = match (&panel.ask, &panel.standing) {
+        (Some(WebAsk::Exposed), _) => Some(msg!("ui.web.ask_exposed")),
+        (Some(WebAsk::Renew), _) => Some(msg!("ui.web.ask_renew")),
+        (Some(WebAsk::Stop), Some(Standing::On(r))) => Some(msg!("ui.web.ask_stop", count = r.browsers)),
+        _ => None,
+    };
+    if let Some(text) = ask.or_else(|| panel.note.clone()) {
+        say(String::new(), dim);
+        say(text, warn.add_modifier(Modifier::BOLD));
+    }
+    put(buf, 0, 0, &format!(" {} ", msg!("ui.web.title")), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    for (i, (line, style)) in lines.iter().enumerate().take(body.saturating_sub(2) as usize) {
+        put(buf, 1, i as u16 + 2, line, *style);
     }
 }
 
@@ -400,7 +494,11 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
         }
         Ok(())
     };
-    let opts = Opts { kitty: info.kitty, welcome: welcome && cfg.welcome, hints: cfg.hints, summary: false, rows, cols, session };
+    // Driven from somewhere else, this client does not get to open a way
+    // in from yet another place.
+    let far = info.peermux || ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].iter().any(|v| std::env::var_os(v).is_some());
+    let web = (!far).then(|| name.to_string());
+    let opts = Opts { kitty: info.kitty, welcome: welcome && cfg.welcome, hints: cfg.hints, summary: false, rows, cols, session, web };
     let bye = drive(&cfg, stream, in_rx, &mut sink, opts).await;
     drop(restore);
     println!("{}", bye?);
@@ -449,13 +547,21 @@ pub async fn drive(
         ui.aliases = crate::alias::listed();
         ui.welcome();
     }
+    ui.local = opts.web.is_some();
+    if let Some(server) = &opts.web {
+        // One started earlier from inside peermux may still be running.
+        ui.web_result(WebDo::Look, web_do(server, WebDo::Look).await);
+    }
+    let mut web_tick = tokio::time::interval(Duration::from_secs(2));
+    web_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut web_ticks = 0u32;
     let mut outer = OUTER_OFF;
     let mut summary = serde_json::Value::Null;
     let mut scanner = Scanner::default();
     let mut effects = Vec::new();
     let mut repeat_seq = ui.repeat_seq;
     let mut repeat_until = tokio::time::Instant::now();
-    let bye;
+    let mut bye;
     'main: loop {
         // A lone ESC is the Escape key only if nothing follows it shortly.
         let flush = async { if scanner.pending() { tokio::time::sleep(Duration::from_millis(40)).await } else { std::future::pending().await } };
@@ -496,6 +602,15 @@ pub async fn drive(
                 }
             }
             _ = tokio::time::sleep_until(repeat_until), if ui.mode == Mode::Repeat => ui.end_repeat(),
+            // The passphrase changes with each sign-in, and browsers come
+            // and go: the open panel follows; without it, a look now and
+            // then is enough.
+            _ = web_tick.tick(), if opts.web.is_some() && ui.web_watch().is_some() => {
+                web_ticks = web_ticks.wrapping_add(1);
+                if ui.web_watch() == Some(true) || web_ticks.is_multiple_of(15) {
+                    effects.push(Effect::Web(WebDo::Look));
+                }
+            }
         }
         if ui.repeat_seq != repeat_seq {
             repeat_seq = ui.repeat_seq;
@@ -505,12 +620,33 @@ pub async fn drive(
             match e {
                 Effect::Send(m) => write_frame(&mut wr, &m).await?,
                 Effect::Copy(text) => sink(Out::Copy(text))?,
+                Effect::Web(did) => {
+                    if let Some(server) = &opts.web {
+                        ui.web_result(did, web_do(server, did).await);
+                    }
+                }
                 Effect::Detach => {
-                    bye = msg!("client.bye.detached");
+                    bye = match &ui.web_running {
+                        Some(addr) => {
+                            format!("{}\n{}", msg!("client.bye.detached"), msg!("client.bye.web_running", link = format!("http://{addr}/")))
+                        }
+                        None => msg!("client.bye.detached"),
+                    };
                     break 'main;
                 }
                 Effect::Exit(reason) => {
                     bye = reason;
+                    // The server takes with it the web server started from
+                    // inside it: said, once that is so.
+                    if let (Some(server), true) = (&opts.web, ui.web_running.is_some()) {
+                        for _ in 0..20 {
+                            if let Ok(crate::web::Standing::Off { .. }) = web_do(server, WebDo::Look).await {
+                                bye = format!("{bye}\n{}", msg!("client.bye.web_stopped"));
+                                break;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                    }
                     break 'main;
                 }
             }
@@ -750,6 +886,11 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
     }
 
+    if let Mode::Web(panel) = &ui.mode {
+        blank(buf, w, body);
+        web_panel(panel, w, body, buf);
+    }
+
     if let Mode::Welcome { input, sel } = &ui.mode {
         cursor = welcome(ui, input, *sel, w, body, buf);
     }
@@ -781,6 +922,11 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
         Mode::Confirm { text, .. } => {
             row(buf, 0, &[(" ? ", warn), (" ", bar), (text, bright)]);
+        }
+        // Short enough to be read whole on a narrow screen: the three
+        // answers are at its end.
+        Mode::Leave { .. } => {
+            row(buf, 0, &[(" ? ", warn), (" ", bar), (&msg!("ui.web.leave"), bright)]);
         }
         Mode::Normal if ui.asking().is_some() => {
             row(buf, 0, &[(" ? ", warn), (" ", bar), (&ui.asking().unwrap(), bright)]);

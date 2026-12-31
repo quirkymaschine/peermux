@@ -260,6 +260,8 @@ pub async fn run(name: &str) -> Result<()> {
         }
     }
     s.shutdown(!keep_remote);
+    // What was started from inside this server does not outlive it.
+    crate::web::stop_background(&socket);
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(&pid_file);
     // Let the writers flush the goodbye.

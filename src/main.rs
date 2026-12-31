@@ -223,6 +223,12 @@ enum Cmd {
         /// Sign a browser out, by its number in the --browsers list, or all.
         #[arg(long, value_name = "N|all", conflicts_with = "listen")]
         sign_out: Option<String>,
+        /// Stop the running `peermux web`, and exit.
+        #[arg(long, conflicts_with_all = ["listen", "passphrase", "new_passphrase", "browsers", "sign_out"])]
+        stop: bool,
+        /// Started from inside peermux: print nothing, end with the server.
+        #[arg(long, hide = true)]
+        background: bool,
     },
     /// Stop the server and everything in it.
     KillServer,
@@ -315,7 +321,8 @@ async fn main() {
         Cmd::Web { new_passphrase: true, .. } => web::admin(&cli.name, web::Admin::Renew).await,
         Cmd::Web { browsers: true, .. } => web::admin(&cli.name, web::Admin::Sessions).await,
         Cmd::Web { sign_out: Some(which), .. } => web::admin(&cli.name, web::Admin::SignOut(which)).await,
-        Cmd::Web { listen, .. } => web::serve(&cli.name, listen).await,
+        Cmd::Web { stop: true, .. } => web::admin(&cli.name, web::Admin::Stop).await,
+        Cmd::Web { listen, background, .. } => web::serve(&cli.name, listen, background).await,
         Cmd::KillServer => client::kill_server(&cli.name).await,
         Cmd::Install { target, binary } => install::install(&target, binary).await,
         Cmd::Server => server::run(&cli.name).await,

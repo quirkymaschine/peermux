@@ -1432,6 +1432,96 @@ fn web_ui() {
 }
 
 #[test]
+fn the_web_server_is_started_from_inside() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new("[web]\nlisten = '127.0.0.1:0'\n");
+    let words = || run_plain(&env, &["web", "--passphrase"]).1.trim().to_string();
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    assert_ne!(run_plain(&env, &["web", "--stop"]).0, 0);
+
+    // The panel: not running, then started with a key.
+    c.send(&format!("{PREFIX}W"));
+    c.wait_for("Not running. It would listen on 127.0.0.1:0.");
+    c.send("s");
+    c.wait_for("Running at http://127.0.0.1:");
+    c.wait_for("0 browsers signed in");
+    let text = c.text();
+    let addr = text.split("Running at http://").nth(1).unwrap().split('/').next().unwrap().to_string();
+    let first = words();
+    // The passphrase is there, but not on screen, nor in the file that
+    // takes what the background process says, which is the user's alone.
+    assert_eq!(first.split(' ').count(), 8, "{first}");
+    assert!(text.contains("hidden (8 words)") && !text.contains(&first), "{text}");
+    let log = env.dir.join("state/web-default.log");
+    assert_eq!(std::fs::metadata(&log).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!std::fs::read_to_string(&log).unwrap().contains(&first));
+    // One per server.
+    let (code, _, err) = run_plain(&env, &["web", "--listen", "127.0.0.1:0"]);
+    assert!(code != 0 && err.contains("already running"), "{err}");
+
+    // The page is there, and a browser signs in: the panel follows.
+    let origin = format!("http://{addr}");
+    assert_eq!(http(&addr, "GET", "/", &[("Host", &addr)], "").0, 200);
+    let body = format!(r#"{{"passphrase":"{first}"}}"#);
+    assert_eq!(http(&addr, "POST", "/api/login", &[("Host", &addr), ("Origin", &origin)], &body).0, 200);
+    c.wait_for("1 browser signed in");
+    // Shown when asked for: the next one, the first being used up.
+    let second = words();
+    assert_ne!(first, second);
+    c.send("p");
+    c.wait_for(&second);
+    c.send("p");
+    c.wait("hidden again", |t| !t.contains(&second));
+    // A new one signs the browser out, after a yes.
+    c.send("n");
+    c.wait_for("signs every browser out");
+    c.send("y");
+    c.wait_for("0 browsers signed in");
+    assert_ne!(words(), second);
+    c.send("q");
+
+    // Detaching leaves it running, and says so.
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    assert!(c.raw().contains(&format!("The web server is still running at http://{addr}/.")), "{}", c.raw());
+    assert_eq!(http(&addr, "GET", "/", &[("Host", &addr)], "").0, 200);
+
+    // Ending the server would end it: asked first, even by a client that
+    // was not the one to start it.
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.send(&format!("{PREFIX}:kill-server\r"));
+    c.wait_for("web server still running — x: stop it and exit · d: detach · Esc: cancel");
+    c.send("\x1b");
+    c.wait_for(" 0 ▸0 sh ");
+    c.send(&format!("{PREFIX}:kill-server\r"));
+    c.wait_for("web server still running");
+    c.send("x");
+    c.wait_exit();
+    assert!(c.raw().contains("The web server was stopped."), "{}", c.raw());
+    assert_ne!(run_plain(&env, &["web", "--stop"]).0, 0);
+    assert!(std::net::TcpStream::connect(&addr).is_err());
+}
+
+#[test]
+fn the_web_server_is_not_started_from_afar() {
+    let env = Env::new("[web]\nlisten = '127.0.0.1:0'\n");
+    // Over SSH: neither the panel nor the command.
+    let mut cmd = env.command(&[]);
+    cmd.env("SSH_CONNECTION", "192.0.2.1 50000 192.0.2.2 22");
+    let mut c = env.spawn(cmd);
+    c.wait_for(" 0 ▸0 sh ");
+    c.send(&format!("{PREFIX}W"));
+    c.wait_for("managed only from a terminal on this machine");
+    c.send(&format!("{PREFIX}:web start\r"));
+    c.wait_for("managed only from a terminal on this machine");
+    assert_ne!(run_plain(&env, &["web", "--stop"]).0, 0);
+    c.send(&format!("{PREFIX}:kill-server\r"));
+    c.wait_exit();
+}
+
+#[test]
 fn messages_in_another_language() {
     let env = Env::new("");
     std::fs::create_dir_all(env.dir.join("locales")).unwrap();
@@ -1477,7 +1567,7 @@ fn list_keys() {
     assert!(!c.text().contains("before-2"), "{}", c.text());
     // Every binding can be read in full, a page at a time.
     let mut seen = c.text();
-    for page in ["rows 23–44 of", "rows 38–59 of"] {
+    for page in ["rows 23–44 of", "rows 39–60 of"] {
         c.send(" ");
         c.wait("the next page", |t| t.contains(page));
         seen = format!("{seen}\n{}", c.text());
@@ -1501,6 +1591,7 @@ fn list_keys() {
         "rename-session …",
         "send-prefix",
         "set-option mouse",
+        "web",
     ] {
         assert!(seen.lines().any(|l| l.contains(&format!("  {cmd} ")) || l.trim_end().ends_with(&format!("  {cmd}"))), "missing {cmd}:\n{seen}");
     }

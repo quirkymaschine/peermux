@@ -94,6 +94,16 @@ pub enum Command {
         name: String,
         value: Option<bool>,
     },
+    /// Handled by the client: `peermux web` for this server, from inside
+    /// peermux. Without a word, the panel that shows and steers it.
+    Web(Option<WebOp>),
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
+pub enum WebOp {
+    Start,
+    Stop,
+    NewPassphrase,
 }
 
 /// Split a command line into words; single and double quotes group, backslash
@@ -267,6 +277,13 @@ pub fn parse(words: &[String]) -> Result<Command> {
                 _ => fail!("command.usage.set_option"),
             }
         }
+        "web" => match args.as_slice() {
+            [] => Ok(Command::Web(None)),
+            ["start"] => Ok(Command::Web(Some(WebOp::Start))),
+            ["stop"] => Ok(Command::Web(Some(WebOp::Stop))),
+            ["new-passphrase"] => Ok(Command::Web(Some(WebOp::NewPassphrase))),
+            _ => fail!("command.usage.web"),
+        },
         "detach-client" | "detach" => none(Command::DetachClient),
         "copy-mode" => match args.as_slice() {
             [] => Ok(Command::CopyMode { page_up: false }),
@@ -347,6 +364,11 @@ mod tests {
         assert_eq!(parse_str("set -g mouse off").unwrap(), Command::SetOption { name: "mouse".into(), value: Some(false) });
         assert_eq!(parse_str("set-option mouse").unwrap(), Command::SetOption { name: "mouse".into(), value: None });
         assert!(parse_str("set mouse maybe").is_err() && parse_str("set status off").is_err());
+        assert_eq!(parse_str("web").unwrap(), Command::Web(None));
+        assert_eq!(parse_str("web start").unwrap(), Command::Web(Some(WebOp::Start)));
+        assert_eq!(parse_str("web stop").unwrap(), Command::Web(Some(WebOp::Stop)));
+        assert_eq!(parse_str("web new-passphrase").unwrap(), Command::Web(Some(WebOp::NewPassphrase)));
+        assert!(parse_str("web restart").is_err() && parse_str("web start now").is_err());
         assert_eq!(parse_str("resize-pane -Z").unwrap(), Command::Zoom);
         assert_eq!(
             parse_str("confirm-before -p 'kill? (y/n)' kill-pane").unwrap(),

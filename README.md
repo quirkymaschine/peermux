@@ -59,6 +59,7 @@ The defaults are tmux's. Prefix `C-b`, then:
 | `[`, `PgUp` | copy mode (below) |
 | `A` | save the focused pane's route as an alias (below) |
 | **`M`** | turn the mouse on or off for now |
+| **`W`** | the web server: start, stop, passphrase (see [Web UI](#web-ui)) |
 | `,` `$` | rename tab, rename session |
 | `w`, `s` | choose a session or tab from a list |
 | `(` `)` | previous, next session |
@@ -69,7 +70,7 @@ The defaults are tmux's. Prefix `C-b`, then:
 | **`S`** | open an SSH target in a new tab |
 | **`F`** | open an SSH target *from here*: reached through the focused pane's host |
 
-`S`, `F` and `M` are Peermux's own, on keys tmux leaves unbound or that do
+`S`, `F`, `M` and `W` are Peermux's own, on keys tmux leaves unbound or that do
 something here it has no use for. Everything that is
 not the prefix goes to the pane byte for byte.
 
@@ -290,6 +291,29 @@ $ peermux web
 peermux web: http://127.0.0.1:7717/
 passphrase: eight words from a list …   (works once; valid until 2026-12-31 14:05)
 ```
+
+Or start it from inside Peermux: `prefix W` opens a panel that says whether
+it is running and where, and how many browsers are signed in.
+
+- `s` starts it (as `[web]` in the config has it) or stops it; `n` makes a
+  new passphrase, which signs every browser out; `r` looks again; `q` closes
+  the panel. Stopping with browsers signed in, a new passphrase, and starting
+  on an address other machines can reach each ask first.
+- The passphrase is not on screen until `p` shows it; `y` copies it without
+  showing it.
+- Started this way it runs in the background: it keeps running when you
+  detach (the goodbye line says so), and ends when you stop it or when the
+  Peermux server ends. Something that would end the server (`kill-server`,
+  closing the last pane) asks first while it runs: `x` to stop it and exit,
+  `d` to detach and keep both running, `Esc` to cancel. Only a shell that ends by
+  itself in the last pane cannot be asked: then both end, and the goodbye
+  line says the web server was stopped.
+- Only from a terminal on the machine itself: not in a Peermux reached over
+  SSH, not from the web page, not from inside a pane.
+- The same as commands: `web start`, `web stop`, `web new-passphrase`. A
+  `peermux web` started in a terminal shows in the panel too and can be
+  stopped from it (or with `peermux web --stop`), but does not end with the
+  Peermux server.
 
 Open the address and type the passphrase. Around the terminal the page has:
 

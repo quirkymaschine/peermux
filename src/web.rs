@@ -111,6 +111,14 @@ struct State {
     shown: Mutex<String>,
     /// One sign-in at a time: a passphrase works once.
     signing: Mutex<()>,
+    /// Where it listens.
+    addr: SocketAddr,
+    /// Started from inside peermux, not in a terminal of its own: it
+    /// prints nothing, and ends with the peermux server.
+    background: bool,
+    /// Asked to stop: `stop` is told once the answer is on its way.
+    stopping: std::sync::atomic::AtomicBool,
+    stop: tokio::sync::Notify,
 }
 
 fn now() -> u64 {
@@ -395,7 +403,10 @@ impl State {
         let mut shown = self.shown.lock().unwrap();
         if *shown != pass.words {
             *shown = pass.words.clone();
-            println!("{}", pass_line(pass, self.life));
+            // In the background what is printed lands in a file: never there.
+            if !self.background {
+                println!("{}", pass_line(pass, self.life));
+            }
         }
     }
 
@@ -448,7 +459,10 @@ impl State {
         self.was_right(at, from);
         // Said where the user will see it: here, and on their terminals.
         let notice = msg!("web.signed_in", addr = from.to_string());
-        println!("{notice}");
+        // (In the background "here" is a file: the terminals are enough.)
+        if !self.background {
+            println!("{notice}");
+        }
         let server = self.server.clone();
         tokio::spawn(async move {
             let _ = crate::control::notice(&server, notice).await;
@@ -801,7 +815,8 @@ where
             page.try_send(m).map_err(|_| anyhow!("{}", msg!("web.slow_page")))
         };
         // The page has its own start page for what the welcome screen offers.
-        let opts = Opts { kitty: false, welcome: false, hints, summary: true, rows, cols, session };
+        // Not a client that may start or steer this very server.
+        let opts = Opts { kitty: false, welcome: false, hints, summary: true, rows, cols, session, web: None };
         client::drive(&cfg, stream, in_rx, &mut sink, opts).await
     };
     let last = tokio::select! {
@@ -845,6 +860,18 @@ fn admin_answer(st: &State, ask: &Value) -> Value {
                 Err(e) => json!({ "error": e.to_string() }),
             }
         }
+        Some("status") => {
+            let now = now();
+            let browsers = st.sessions.lock().unwrap().iter().filter(|s| s.until.is_none_or(|until| now < until)).count();
+            json!({ "addr": st.addr.to_string(), "exposed": !st.addr.ip().is_loopback(), "background": st.background, "browsers": browsers })
+        }
+        // `background_only`: the peermux server ending takes with it only
+        // what was started from inside it.
+        Some("stop") if ask["background_only"] == true && !st.background => json!({ "stopped": false }),
+        Some("stop") => {
+            st.stopping.store(true, std::sync::atomic::Ordering::SeqCst);
+            json!({ "stopped": true })
+        }
         _ => json!({ "error": msg!("web.bad_request") }),
     }
 }
@@ -859,6 +886,11 @@ async fn admin_serve(st: Arc<State>, listener: tokio::net::UnixListener) {
             if read.is_ok() {
                 let answer = admin_answer(&st, &serde_json::from_str(&line).unwrap_or(Value::Null));
                 let _ = wr.write_all(format!("{answer}\n").as_bytes()).await;
+                let _ = wr.shutdown().await;
+            }
+            // Only now: the one who asked has the answer.
+            if st.stopping.load(std::sync::atomic::Ordering::SeqCst) {
+                st.stop.notify_one();
             }
         });
     }
@@ -884,6 +916,118 @@ pub enum Admin {
     Sessions,
     /// End a sign-in, or all.
     SignOut(String),
+    /// Stop the running one.
+    Stop,
+}
+
+/// The running `peermux web`, as the panel inside peermux shows it.
+#[derive(Debug, PartialEq, Clone)]
+pub struct Running {
+    pub addr: String,
+    /// Other machines can reach it.
+    pub exposed: bool,
+    /// Started from inside peermux.
+    pub background: bool,
+    /// How many browsers are signed in.
+    pub browsers: u64,
+    /// The passphrase a browser can sign in with now.
+    pub words: String,
+    /// Until when that one is valid, as the clock shows it.
+    pub until: Option<String>,
+}
+
+/// What there is to say of `peermux web` for this server.
+#[derive(Debug, PartialEq, Clone)]
+pub enum Standing {
+    /// Not running: where it would listen, and whether other machines
+    /// could reach it there.
+    Off {
+        addr: String,
+        exposed: bool,
+    },
+    On(Running),
+}
+
+pub async fn standing(server: &str) -> Result<Standing> {
+    let cfg = Config::load()?;
+    let Some(answer) = admin_ask(server, json!({ "op": "status" })).await? else {
+        let exposed = cfg.web.listen.parse::<SocketAddr>().map_or(true, |a| !a.ip().is_loopback());
+        return Ok(Standing::Off { addr: cfg.web.listen.clone(), exposed });
+    };
+    let life = life(&cfg);
+    let pass = current_pass(server, cfg.web.passphrase_words, life)?;
+    Ok(Standing::On(Running {
+        addr: answer["addr"].as_str().unwrap_or("").to_string(),
+        exposed: answer["exposed"].as_bool().unwrap_or(true),
+        background: answer["background"].as_bool().unwrap_or(false),
+        browsers: answer["browsers"].as_u64().unwrap_or(0),
+        until: pass.until(life).map(clock),
+        words: pass.words,
+    }))
+}
+
+/// Where a `peermux web` started in the background says why it could not
+/// start. For the user alone, and never the passphrase: in the background
+/// that is not printed.
+fn log_path(server: &str) -> Result<PathBuf> {
+    socket_path(server)?;
+    Ok(crate::config::state_dir()?.join(format!("web-{server}.log")))
+}
+
+/// Start `peermux web` in the background, as the `[web]` settings have it.
+/// On an address other machines can reach only if `exposed_ok`.
+pub async fn start(server: &str, exposed_ok: bool) -> Result<()> {
+    if admin_ask(server, json!({ "op": "status" })).await?.is_some() {
+        fail!("web.already", name = server);
+    }
+    let cfg = Config::load()?;
+    let Ok(addr) = cfg.web.listen.parse::<SocketAddr>() else { fail!("web.bad_listen", value = &cfg.web.listen) };
+    if !addr.ip().is_loopback() && !exposed_ok {
+        fail!("web.exposed_unconfirmed", addr = addr.to_string());
+    }
+    let log = log_path(server)?;
+    let _ = std::fs::remove_file(&log);
+    crate::util::spawn_detached(&["-L", server, "web", "--background"], Some(&log))?;
+    for _ in 0..40 {
+        tokio::time::sleep(Duration::from_millis(75)).await;
+        if admin_ask(server, json!({ "op": "status" })).await?.is_some() {
+            return Ok(());
+        }
+    }
+    // Why not, in its own words.
+    let said = std::fs::read_to_string(&log).unwrap_or_default();
+    match said.lines().rev().find(|l| !l.trim().is_empty()) {
+        Some(why) => anyhow::bail!("{}", why.trim().chars().filter(|c| !c.is_control()).take(200).collect::<String>()),
+        None => fail!("web.no_start"),
+    }
+}
+
+/// Stop the running one; false if there was none.
+pub async fn stop(server: &str) -> Result<bool> {
+    Ok(admin_ask(server, json!({ "op": "stop" })).await?.is_some())
+}
+
+/// A new passphrase from the running one, which signs every browser out.
+pub async fn renew(server: &str) -> Result<()> {
+    match admin_ask(server, json!({ "op": "new_passphrase" })).await? {
+        None => fail!("web.not_running"),
+        Some(answer) => match answer["error"].as_str() {
+            Some(e) => anyhow::bail!("{e}"),
+            None => Ok(()),
+        },
+    }
+}
+
+/// The peermux server whose socket this is has ended: a `peermux web`
+/// started from inside it ends too. Not async, and never long: it is
+/// called on the way out.
+pub fn stop_background(socket: &std::path::Path) {
+    let Ok(mut stream) = std::os::unix::net::UnixStream::connect(socket.with_extension("web.sock")) else { return };
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    if stream.write_all(format!("{}\n", json!({ "op": "stop", "background_only": true })).as_bytes()).is_ok() {
+        let _ = stream.read(&mut [0u8; 64]);
+    }
 }
 
 pub async fn admin(server: &str, what: Admin) -> Result<()> {
@@ -951,12 +1095,18 @@ pub async fn admin(server: &str, what: Admin) -> Result<()> {
             let Some(answer) = admin_ask(server, json!({ "op": "sign_out", "n": n })).await? else { fail!("web.not_running") };
             println!("{}", msg!("web.signed_out_count", count = ended(Some(answer))));
         }
+        Admin::Stop => {
+            if !stop(server).await? {
+                fail!("web.not_running");
+            }
+            println!("{}", msg!("web.stopped"));
+        }
     }
     Ok(())
 }
 
 /// `peermux web`
-pub async fn serve(server: &str, listen: Option<String>) -> Result<()> {
+pub async fn serve(server: &str, listen: Option<String>, background: bool) -> Result<()> {
     let cfg = Config::load()?;
     let want = listen.unwrap_or_else(|| cfg.web.listen.clone());
     let Ok(addr) = want.parse::<SocketAddr>() else { fail!("web.bad_listen", value = &want) };
@@ -981,8 +1131,14 @@ pub async fn serve(server: &str, listen: Option<String>) -> Result<()> {
         fails: Mutex::default(),
         shown: Mutex::default(),
         signing: Mutex::default(),
+        addr,
+        background,
+        stopping: Default::default(),
+        stop: tokio::sync::Notify::new(),
     });
-    println!("{}", msg!("web.link", link = format!("http://{addr}/")));
+    if !background {
+        println!("{}", msg!("web.link", link = format!("http://{addr}/")));
+    }
     st.show(&pass);
     if !addr.ip().is_loopback() {
         eprintln!("{}", msg!("web.exposed", names = st.names.join(", ")));
@@ -1025,6 +1181,7 @@ pub async fn serve(server: &str, listen: Option<String>) -> Result<()> {
         _ = serve => {}
         _ = tokio::signal::ctrl_c() => {}
         _ = ended.recv() => {}
+        _ = st.stop.notified() => {}
     }
     let _ = std::fs::remove_file(&admin);
     Ok(())
@@ -1102,7 +1259,33 @@ mod tests {
             fails: Mutex::default(),
             shown: Mutex::default(),
             signing: Mutex::default(),
+            addr: "127.0.0.1:7717".parse().unwrap(),
+            background: false,
+            stopping: Default::default(),
+            stop: tokio::sync::Notify::new(),
         }
+    }
+
+    #[test]
+    fn how_it_stands_and_stopping_it() {
+        use std::sync::atomic::Ordering;
+        let mut st = state(None);
+        st.sign_in("127.0.0.1".parse().unwrap(), "a browser".into(), None).unwrap();
+        let said = admin_answer(&st, &json!({ "op": "status" }));
+        assert_eq!(said, json!({ "addr": "127.0.0.1:7717", "exposed": false, "background": false, "browsers": 1 }));
+        // Never who is signed in, nor what signing in gave them.
+        assert!(!said.to_string().contains("a browser"));
+        // The peermux server ending stops only one started from inside it.
+        assert_eq!(admin_answer(&st, &json!({ "op": "stop", "background_only": true })), json!({ "stopped": false }));
+        assert!(!st.stopping.load(Ordering::SeqCst));
+        st.background = true;
+        st.addr = "0.0.0.0:7717".parse().unwrap();
+        assert_eq!(admin_answer(&st, &json!({ "op": "status" }))["exposed"], true);
+        assert_eq!(admin_answer(&st, &json!({ "op": "stop", "background_only": true })), json!({ "stopped": true }));
+        assert!(st.stopping.load(Ordering::SeqCst));
+        // Asked by hand, either kind stops.
+        let st = state(None);
+        assert_eq!(admin_answer(&st, &json!({ "op": "stop" })), json!({ "stopped": true }));
     }
 
     #[test]
