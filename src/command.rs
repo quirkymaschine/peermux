@@ -125,6 +125,13 @@ pub enum Command {
         session: String,
         name: String,
     },
+    /// Close a session, the current one or not, with all its tabs.
+    KillSessionAt(String),
+    /// Close a tab of a session that is not the current one.
+    KillWindowIn {
+        session: String,
+        index: usize,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -245,7 +252,14 @@ pub fn parse(words: &[String]) -> Result<Command> {
         "kill-pane" | "killp" => none(Command::KillPane),
         "kill-window" | "killw" => match args.as_slice() {
             [] => Ok(Command::KillWindow),
-            ["-t", n] => Ok(Command::KillWindowAt(n.trim_start_matches(':').parse().map_err(|_| err!("command.bad_index", value = *n))?)),
+            ["-t", t] => {
+                let index = |n: &str| n.parse().map_err(|_| err!("command.bad_index", value = *t));
+                match t.rsplit_once(':') {
+                    Some(("", n)) => Ok(Command::KillWindowAt(index(n)?)),
+                    Some((s, n)) => Ok(Command::KillWindowIn { session: s.to_string(), index: index(n)? }),
+                    None => Ok(Command::KillWindowAt(index(t)?)),
+                }
+            }
             _ => fail!("command.usage.kill_window"),
         },
         "kill-server" => none(Command::KillServer),
@@ -299,7 +313,11 @@ pub fn parse(words: &[String]) -> Result<Command> {
             [n] => Ok(Command::RenameSession(n.to_string())),
             _ => fail!("command.usage.rename_session"),
         },
-        "kill-session" => none(Command::KillSession),
+        "kill-session" => match args.as_slice() {
+            [] => Ok(Command::KillSession),
+            ["-t", s] => Ok(Command::KillSessionAt(s.to_string())),
+            _ => fail!("command.usage.kill_session"),
+        },
         "next-layout" | "nextl" => none(Command::SelectLayout(None)),
         "select-layout" | "selectl" => match args.as_slice() {
             [n] => Ok(Command::SelectLayout(Some(n.to_string()))),
@@ -451,6 +469,9 @@ mod tests {
         assert!(parse_str("rename-window -t x name").is_err() && parse_str("rename-window -t 1").is_err());
         assert_eq!(parse_str("rename-session -t work play").unwrap(), Command::RenameSessionAt { session: "work".into(), name: "play".into() });
         assert!(parse_str("rename-session -t work").is_err());
+        assert_eq!(parse_str("kill-session -t work").unwrap(), Command::KillSessionAt("work".into()));
+        assert_eq!(parse_str("kill-window -t work:2").unwrap(), Command::KillWindowIn { session: "work".into(), index: 2 });
+        assert!(parse_str("kill-session work").is_err() && parse_str("kill-window -t work:x").is_err());
         assert_eq!(parse_str("killw -t :0").unwrap(), Command::KillWindowAt(0));
         assert!(parse_str("kill-window -t x").is_err() && parse_str("kill-window 2").is_err());
         assert_eq!(parse_str("web").unwrap(), Command::Web(None));

@@ -1862,7 +1862,7 @@ fn list_keys() {
     assert!(!c.text().contains("before-2"), "{}", c.text());
     // Every binding can be read in full, a page at a time.
     let mut seen = c.text();
-    for page in ["rows 23–44 of", "rows 41–62 of"] {
+    for page in ["rows 23–44 of", "rows 42–63 of"] {
         c.send("\x1b[6~");
         c.wait("the next page", |t| t.contains(page));
         seen = format!("{seen}\n{}", c.text());
@@ -1877,6 +1877,7 @@ fn list_keys() {
         "detach-client",
         "list-keys",
         "kill-pane ?",
+        "kill-session ?",
         "copy-mode -u",
         "choose-tree",
         "next-layout",
@@ -1973,10 +1974,31 @@ fn sessions() {
     // `new` from the command line.
     c.send(&format!("{PREFIX}d"));
     c.wait_exit();
-    let fresh = env.run(&["new", "-s", "third"]);
+    let mut fresh = env.run(&["new", "-s", "third"]);
     fresh.wait_for(" third ▸0 sh ");
     // In the same server, next to the session that was there.
     assert_eq!(env.output(&["ls"]).trim(), "0: 1 tab\nthird: 1 tab (attached)");
+
+    // A session is closed from the list of sessions, the current one or
+    // not, after a yes.
+    fresh.send(&format!("{PREFIX}w"));
+    fresh.wait_for("third: 1 tab");
+    fresh.send("kkkkx");
+    fresh.wait_for("Close session 0 and all its tabs? (y/n)");
+    fresh.send("n");
+    assert_eq!(env.output(&["ls"]).trim(), "0: 1 tab\nthird: 1 tab (attached)");
+    fresh.send(&format!("{PREFIX}w"));
+    fresh.wait_for("third: 1 tab");
+    fresh.send("kkkkx");
+    fresh.wait_for("Close session 0 and all its tabs? (y/n)");
+    fresh.send("y");
+    fresh.wait("the other session is gone", |_| env.output(&["ls"]).trim() == "third: 1 tab (attached)");
+    // The key for the current one asks as well; it was the last, so the
+    // server ends with it.
+    fresh.send(&format!("{PREFIX}X"));
+    fresh.wait_for("Close this session and all its tabs? (y/n)");
+    fresh.send("y");
+    fresh.wait_exit();
 }
 
 #[test]

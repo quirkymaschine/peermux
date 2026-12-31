@@ -1388,7 +1388,7 @@ mod tests {
         assert_eq!(click(&mut ui, area, None, "work: 1 tab"), [work]);
         assert_eq!(ui.mode, Mode::Normal);
         keys(&mut ui, b"\x02w");
-        assert_eq!(click(&mut ui, area, Some(11), "close"), []);
+        assert_eq!(click(&mut ui, area, Some(11), "q close"), []);
         assert_eq!(ui.mode, Mode::Normal);
 
         // The list of keys: an entry is its key.

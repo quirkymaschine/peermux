@@ -601,6 +601,7 @@ impl Ui {
                 row("move", &[("↑", up), ("↓", down)], "", msg!("hint.move"), true),
                 row("switch", &[("Enter", b"\r")], "", msg!("hint.switch"), true),
                 row("rename", &[("r", b"r")], "", msg!("hint.rename"), true),
+                row("kill", &[("x", b"x")], "", msg!("hint.tree_kill"), true),
                 row("close", &[("q", b"q")], "", msg!("hint.close"), true),
                 all(true),
             ],
@@ -1257,6 +1258,30 @@ impl Ui {
                     },
                     None => self.mode = Mode::Tree { items, sel },
                 },
+                // Close the one chosen, after a yes: a tab with its panes,
+                // or a session with its tabs. It is said by name which, so
+                // that the yes is for what was asked wherever this client
+                // is by then; only to a server from before it knew that,
+                // what is in the current session goes as it always did.
+                Some("x") => match items.get(sel) {
+                    Some(it) => {
+                        let here = it.session == self.view.session && self.server_level < LEVEL_KILL_IN;
+                        let (text, command) = match it.window {
+                            Some(index) => (
+                                msg!("tree.kill_tab", index = index, name = &it.name),
+                                vec![
+                                    "kill-window".to_string(),
+                                    "-t".into(),
+                                    if here { index.to_string() } else { format!("{}:{index}", it.session) },
+                                ],
+                            ),
+                            None if here => (msg!("tree.kill_session", name = &it.name), vec!["kill-session".to_string()]),
+                            None => (msg!("tree.kill_session", name = &it.name), vec!["kill-session".to_string(), "-t".into(), it.session.clone()]),
+                        };
+                        self.mode = Mode::Confirm { text, action: Confirming::Local(command) };
+                    }
+                    None => self.mode = Mode::Tree { items, sel },
+                },
                 key => {
                     match key {
                         Some("Up") | Some("k") => sel = sel.saturating_sub(1),
@@ -1469,6 +1494,9 @@ impl Ui {
             Command::RenameWindowAt { .. } | Command::RenameSessionAt { .. } if self.server_level < LEVEL_RENAME_AT => {
                 self.message = Some(msg!("ui.old_server"))
             }
+            Command::KillSessionAt(_) | Command::KillWindowIn { .. } if self.server_level < LEVEL_KILL_IN => {
+                self.message = Some(msg!("ui.old_server"))
+            }
             c if self.web_running.is_some() && self.ends_server(&c) => {
                 self.mode = Mode::Leave { addr: self.web_running.clone().unwrap_or_default(), command: c };
             }
@@ -1484,8 +1512,8 @@ impl Ui {
         let one_window = one_session && self.view.windows.len() <= 1;
         match cmd {
             Command::KillServer => true,
-            Command::KillSession => one_session,
-            Command::KillWindow | Command::KillWindowAt(_) => one_window,
+            Command::KillSession | Command::KillSessionAt(_) => one_session,
+            Command::KillWindow | Command::KillWindowAt(_) | Command::KillWindowIn { .. } => one_window,
             Command::KillPane => one_window && self.view.panes.len() <= 1,
             _ => false,
         }
@@ -2035,6 +2063,7 @@ fn describe(shown: &str) -> Option<String> {
         "select-window -t …" => msg!("keys.do.goto_tab"),
         "kill-pane ?" => msg!("keys.do.close_pane"),
         "kill-window ?" => msg!("keys.do.close_tab"),
+        "kill-session ?" => msg!("keys.do.close_session"),
         "resize-pane -Z" => msg!("keys.do.zoom"),
         "detach-client" => msg!("keys.do.detach"),
         "copy-mode" => msg!("keys.do.copy_mode"),
@@ -3247,6 +3276,28 @@ mod tests {
         assert_eq!(feed(&mut ui, &[press]), [cmd(Command::SelectWindow(0))]);
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;11;11M\x1b[<0;11;11m"]), [cmd(Command::SelectWindow(1))]);
         assert_eq!(ui.mode, Mode::Normal);
+
+        // Closing from the list asks first; in another session it says
+        // which one.
+        feed(&mut ui, &[b"\x02w", b"kx"]);
+        assert!(matches!(&ui.mode, Mode::Confirm { text, .. } if text == "Close tab 0: sh? (y/n)"), "{:?}", ui.mode);
+        assert_eq!(feed(&mut ui, &[b"n"]), []);
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"kx", b"y"]), [cmd(Command::KillWindowIn { session: "0".into(), index: 0 })]);
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"jjx", b"y"]), [cmd(Command::KillWindowIn { session: "work".into(), index: 0 })]);
+        feed(&mut ui, &[b"\x02w", b"jx"]);
+        assert!(matches!(&ui.mode, Mode::Confirm { text, .. } if text == "Close session work and all its tabs? (y/n)"), "{:?}", ui.mode);
+        assert_eq!(feed(&mut ui, &[b"y"]), [cmd(Command::KillSessionAt("work".into()))]);
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"kkx", b"y"]), [cmd(Command::KillSessionAt("0".into()))]);
+        // The key for the current session asks too.
+        feed(&mut ui, &[b"\x02X"]);
+        assert!(matches!(&ui.mode, Mode::Confirm { text, .. } if text == "Close this session and all its tabs? (y/n)"), "{:?}", ui.mode);
+        assert_eq!(feed(&mut ui, &[b"y"]), [cmd(Command::KillSession)]);
+        ui.on_server(S2C::Hello { proto: LEVEL_KILL_IN - 1 }, &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"jx", b"y"]), []);
+        assert_eq!(ui.message.take().as_deref(), Some("the running peermux server is older than this client: restart it to do that"));
+        // What is in the current session it can still close.
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"kx", b"y"]), [cmd(Command::KillWindowAt(0))]);
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"kkx", b"y"]), [cmd(Command::KillSession)]);
 
         // A server from before it knew these is not sent them.
         ui.on_server(S2C::Hello { proto: LEVEL_RENAME_AT - 1 }, &mut vec![]);

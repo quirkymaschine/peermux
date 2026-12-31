@@ -10,13 +10,15 @@ pub const PROTO_VERSION: u32 = 2;
 /// What a server says of itself in its `Hello`. A client sends the requests
 /// added since `PROTO_VERSION` (`InputTo`, `MoveDivider`) only to a server
 /// that says at least this: an older one would hang up on them.
-pub const SERVER_LEVEL: u32 = 5;
+pub const SERVER_LEVEL: u32 = 6;
 /// From this level a server knows `InputTo` and `MoveDivider`.
 pub const LEVEL_MOUSE: u32 = 3;
 /// From this one, `Command::KillWindowAt`.
 pub const LEVEL_KILL_AT: u32 = 4;
 /// From this one, `Command::RenameWindowAt` and `Command::RenameSessionAt`.
 pub const LEVEL_RENAME_AT: u32 = 5;
+/// From this one, `Command::KillSessionAt` and `Command::KillWindowIn`.
+pub const LEVEL_KILL_IN: u32 = 6;
 const MAX_FRAME: usize = 64 << 20;
 
 pub type PaneId = u64;

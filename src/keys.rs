@@ -337,6 +337,7 @@ pub fn default_bindings() -> BTreeMap<String, String> {
     }
     b("x", &format!("confirm-before -p '{}' kill-pane", label(msg!("prompt.kill_pane"))));
     b("&", &format!("confirm-before -p '{}' kill-window", label(msg!("prompt.kill_window"))));
+    b("X", &format!("confirm-before -p '{}' kill-session", label(msg!("prompt.kill_session"))));
     b("z", "resize-pane -Z");
     b("d", "detach-client");
     b("[", "copy-mode");

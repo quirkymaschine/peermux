@@ -1825,6 +1825,20 @@ impl Server {
                     self.close_pane(id);
                 }
             }
+            Command::KillSessionAt(name) => {
+                let si = self.sessions.iter().position(|s| s.name == name).ok_or_else(|| err!("server.no_session", name = &name))?;
+                let ids: Vec<PaneId> = self.sessions[si].windows.iter().flat_map(|w| w.root.panes()).collect();
+                for id in ids {
+                    self.close_pane(id);
+                }
+            }
+            Command::KillWindowIn { session, index } => {
+                let si = self.sessions.iter().position(|s| s.name == session).ok_or_else(|| err!("server.no_session", name = &session))?;
+                let w = self.sessions[si].windows.iter().find(|w| w.index == index).ok_or_else(|| err!("server.no_window", index = index))?;
+                for id in w.root.panes() {
+                    self.close_pane(id);
+                }
+            }
             Command::SelectLayout(name) => {
                 let w = self.win();
                 let idx = match &name {
