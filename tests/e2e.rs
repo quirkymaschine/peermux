@@ -1472,7 +1472,7 @@ fn list_keys() {
     assert!(!c.text().contains("before-2"), "{}", c.text());
     // Every binding can be read in full, a page at a time.
     let mut seen = c.text();
-    for page in ["rows 23–44 of", "rows 37–58 of"] {
+    for page in ["rows 23–44 of", "rows 38–59 of"] {
         c.send(" ");
         c.wait("the next page", |t| t.contains(page));
         seen = format!("{seen}\n{}", c.text());
@@ -1495,6 +1495,7 @@ fn list_keys() {
         "resize-pane -R 5",
         "rename-session …",
         "send-prefix",
+        "set-option mouse",
     ] {
         assert!(seen.lines().any(|l| l.contains(&format!("  {cmd} ")) || l.trim_end().ends_with(&format!("  {cmd}"))), "missing {cmd}:\n{seen}");
     }
@@ -1637,7 +1638,15 @@ fn a_new_server_picks_up_panes_held_by_agents() {
 
 #[test]
 fn layouts_copy_mode_and_mouse() {
-    let env = Env::new("mouse = true\ncopy_command = 'cat > @DIR@/clip'\n");
+    // The mouse is on unless the config says otherwise.
+    let env = Env::new("copy_command = 'cat > @DIR@/clip'\n");
+    let clip = |want: &str| {
+        let end = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(env.dir.join("clip")).unwrap_or_default() != want {
+            assert!(Instant::now() < end, "clip: {:?}", std::fs::read_to_string(env.dir.join("clip")));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     let mut c = env.attach();
     c.wait_for(" 0 ▸0 sh ");
     c.send(&format!("{PREFIX}%"));
@@ -1682,6 +1691,45 @@ fn layouts_copy_mode_and_mouse() {
     c.wait_for("·0 sh ▸1 sh ");
     c.send("\x1b[<0;6;24M\x1b[<0;6;24m");
     c.wait_for("▸0 sh ·1 sh ");
+
+    // Three panes, one above the other, lines under rows 7 and 15. The
+    // first line is dragged up to row 3.
+    c.wait("even-vertical", |t| t.lines().nth(7).is_some_and(|l| l.starts_with("────")));
+    c.send("\x1b[<0;10;8M\x1b[<32;10;6M\x1b[<32;10;4M\x1b[<0;10;4m");
+    c.wait("the line moved", |t| t.lines().nth(3).is_some_and(|l| l.starts_with("────")) && !t.lines().nth(7).unwrap().starts_with("────"));
+
+    // A double click selects a word; nothing is copied until asked.
+    c.send("clear; echo one two-$((1+1)) three\r");
+    c.wait("output", |t| t.lines().take(3).any(|l| l.starts_with("one two-2 three")));
+    let y = c.text().lines().position(|l| l.starts_with("one two-2 three")).unwrap() + 1;
+    let click = format!("\x1b[<0;6;{y}M\x1b[<0;6;{y}m");
+    c.send(&click);
+    c.send(&click);
+    c.wait_for("copy · ");
+    assert!(!c.text().contains("copied"));
+    c.send("y");
+    c.wait_for("copied 5 characters");
+    clip("two-2");
+    // A drag selects from where it began to where it ends.
+    std::thread::sleep(Duration::from_millis(500));
+    c.send(&format!("\x1b[<0;1;{y}M\x1b[<32;3;{y}M\x1b[<0;3;{y}m"));
+    c.wait_for("copy · ");
+    c.send("\r");
+    c.wait_for("copied 3 characters");
+    clip("one");
+    // The middle button pastes it: here, and into a pane that is not the
+    // focused one, which it then is.
+    c.send("echo pasted-");
+    c.send(&format!("\x1b[<1;5;{y}M\x1b[<1;5;{y}m"));
+    c.send("\r");
+    c.wait("pasted", |t| t.lines().take(3).any(|l| l.starts_with("pasted-one")));
+    c.send("\x1b[<1;5;21M\x1b[<1;5;21m");
+    c.wait("pasted below", |t| t.lines().skip(14).take(9).any(|l| l.contains("one")));
+    c.send("\x03");
+    // The mouse is turned off, and the terminal told to stop reporting it.
+    c.send(&format!("{PREFIX}M"));
+    c.wait_for("mouse off");
+    c.wait_raw("\x1b[?1002l");
 }
 
 #[test]

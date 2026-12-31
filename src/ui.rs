@@ -8,6 +8,7 @@ use crate::proto::*;
 use crate::term::{Mirror, mirror};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::num::NonZeroU16;
+use std::time::{Duration, Instant};
 use vt100::{MouseProtocolEncoding, MouseProtocolMode};
 
 use crate::keys::{PASTE_END, PASTE_START};
@@ -25,6 +26,19 @@ pub struct CopyState {
     pub col: u16,
     pub sel: Option<(usize, u16)>,
 }
+
+/// A mouse button held down, and what it took hold of.
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Press {
+    /// In a pane, at this row of its history and column; `moved` once the
+    /// pointer has left that cell.
+    Pane { id: PaneId, row: usize, col: u16, moved: bool },
+    /// On the line right of a pane (`horizontal`) or below it.
+    Divider { pane: PaneId, horizontal: bool },
+}
+
+/// Two clicks on a cell within this are a double click.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct TreeItem {
@@ -120,6 +134,15 @@ pub struct Ui {
     /// Goes up each time repeat mode is (re)entered, to restart its timer.
     pub repeat_seq: u64,
     pub mouse_on: bool,
+    press: Option<Press>,
+    /// The last click: where, when, and how many in a row it made.
+    last_click: Option<(u16, u16, Instant, u8)>,
+    /// What was last copied here, for the middle button.
+    last_copy: Option<String>,
+    /// A pane the wheel was turned over while another had the focus.
+    pending_wheel: Option<PaneId>,
+    /// What the server said of itself; see `SERVER_LEVEL`.
+    server_level: u32,
     scrollback: usize,
     pub mode: Mode,
     in_paste: bool,
@@ -179,6 +202,11 @@ impl Ui {
             repeat: cfg.repeat.clone(),
             repeat_seq: 0,
             mouse_on: cfg.mouse,
+            press: None,
+            last_click: None,
+            last_copy: None,
+            pending_wheel: None,
+            server_level: 0,
             scrollback: cfg.scrollback,
             mode: Mode::Normal,
             in_paste: false,
@@ -656,6 +684,11 @@ impl Ui {
                 forward(out, &bytes);
             }
             Command::DisplayMessage(m) => self.message = Some(m),
+            Command::SetOption { name, value } if name == "mouse" => {
+                self.mouse_on = value.unwrap_or(!self.mouse_on);
+                self.press = None;
+                self.message = Some(if self.mouse_on { msg!("ui.mouse_on") } else { msg!("ui.mouse_off") });
+            }
             other => out.push(Effect::Send(C2S::Command(other))),
         }
     }
@@ -762,6 +795,7 @@ impl Ui {
                 if st.sel.is_some() {
                     let text = self.copy_text(&st);
                     self.message = Some(msg!("ui.copied", count = text.chars().count()));
+                    self.last_copy = Some(text.clone());
                     out.push(Effect::Copy(text));
                 }
                 stay = false;
@@ -813,63 +847,276 @@ impl Ui {
 
     // ---- mouse ---------------------------------------------------------------
 
-    /// The outer terminal reports in SGR form with screen coordinates. A pane
-    /// that asked for the mouse gets it, in pane coordinates and its own
-    /// encoding; otherwise, with `mouse` on, clicks select and the wheel
-    /// scrolls history.
+    fn leave_copy(&mut self) {
+        if matches!(self.mode, Mode::Copy(_)) {
+            self.set_scroll(0);
+        }
+        self.mode = Mode::Normal;
+    }
+
+    /// Input for a pane on screen: the focused one as keys are, another by
+    /// name, which only a server that knows the request is sent.
+    fn input_to(&self, pane: PaneId, bytes: &[u8], out: &mut Vec<Effect>) {
+        if pane == self.view.focus {
+            forward(out, bytes);
+        } else if self.server_level >= SERVER_LEVEL {
+            out.push(Effect::Send(C2S::InputTo { pane, data: bytes.to_vec() }));
+        }
+    }
+
+    /// A mouse report as the program in pane `p` asked to get it: in pane
+    /// coordinates and its own encoding. Nothing if it did not ask; empty
+    /// for a report it did not ask for or that its encoding cannot carry.
+    fn report(&self, p: &PaneInfo, m: Mouse, x: u16, y: u16) -> Option<Vec<u8>> {
+        let screen = self.parsers.get(&p.id)?.screen();
+        let mode = screen.mouse_protocol_mode();
+        if mode == MouseProtocolMode::None {
+            return None;
+        }
+        // The outer terminal reports motion for peermux's own dragging.
+        let motion = m.b & 32 != 0 && m.b & 64 == 0;
+        if motion && matches!(mode, MouseProtocolMode::Press | MouseProtocolMode::PressRelease) {
+            return Some(vec![]);
+        }
+        let (lx, ly) = (x - p.x + 1, y - p.y + 1);
+        Some(match screen.mouse_protocol_encoding() {
+            MouseProtocolEncoding::Sgr => format!("\x1b[<{};{};{}{}", m.b, lx, ly, if m.release { 'm' } else { 'M' }).into_bytes(),
+            _ if lx > 223 || ly > 223 || m.b > 223 => vec![],
+            _ => {
+                let b = if m.release { (m.b & !3) | 3 } else { m.b };
+                vec![0x1b, b'[', b'M', 32 + b as u8, 32 + lx as u8, 32 + ly as u8]
+            }
+        })
+    }
+
+    /// The outer terminal reports in SGR form with screen coordinates. The
+    /// focused pane's program gets the mouse if it asked for it. Otherwise,
+    /// with `mouse` on: a press focuses, a drag selects or moves the line
+    /// between panes, the wheel scrolls what is under it, the middle
+    /// button pastes, and the bar takes clicks.
     fn mouse(&mut self, m: Mouse, out: &mut Vec<Effect>) {
         let (x, y) = (m.x.wrapping_sub(1), m.y.wrapping_sub(1));
-        let wheel = m.b & 64 != 0;
-        let click = !m.release && !wheel && m.b & 32 == 0 && m.b & 3 == 0;
-        if self.mouse_on && click && y + 1 == self.view.rows {
-            if let Some((_, _, index)) = status_left(&self.view).1.into_iter().find(|(a, b, _)| x >= *a && x < *b) {
-                out.push(Effect::Send(C2S::Command(Command::SelectWindow(index))));
+        let (wheel, motion) = (m.b & 64 != 0, m.b & 32 != 0);
+        let under = self.view.panes.iter().find(|p| x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h).cloned();
+        if self.press.is_none()
+            && !matches!(self.mode, Mode::Copy(_))
+            && let Some(p) = under.as_ref().filter(|p| p.id == self.view.focus)
+            && let Some(bytes) = self.report(p, m, x, y)
+        {
+            if !bytes.is_empty() {
+                forward(out, &bytes);
             }
             return;
         }
-        let Some(p) = self.view.panes.iter().find(|p| x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h).cloned() else { return };
-        if p.id != self.view.focus {
-            if self.mouse_on && click {
-                if matches!(self.mode, Mode::Copy(_)) {
-                    self.set_scroll(0);
+        if !self.mouse_on {
+            return;
+        }
+        if wheel {
+            return self.wheel(m, x, y, under, out);
+        }
+        if m.release {
+            return self.released(x, y);
+        }
+        if motion {
+            return self.dragged(x, y, out);
+        }
+        // A button went down: as a key, it ends what the bar was saying.
+        self.message = None;
+        self.press = None;
+        self.pending_wheel = None;
+        match m.b & 3 {
+            0 => self.pressed(x, y, under, out),
+            1 => self.middle(under, out),
+            _ => {}
+        }
+    }
+
+    fn pressed(&mut self, x: u16, y: u16, under: Option<PaneInfo>, out: &mut Vec<Effect>) {
+        if y.checked_add(1) == Some(self.view.rows) {
+            let tabs = status_left(&self.view).1;
+            if let Some((_, _, index)) = tabs.iter().find(|(a, b, _)| x >= *a && x < *b) {
+                out.push(Effect::Send(C2S::Command(Command::SelectWindow(*index))));
+            } else if tabs.first().is_none_or(|t| x < t.0) {
+                // The session's name: the sessions and their tabs.
+                self.leave_copy();
+                self.exec(Command::ChooseTree, out);
+            }
+            return;
+        }
+        let Some(p) = under else {
+            // The line between panes: right of one, or below one.
+            let panes = &self.view.panes;
+            let right = panes.iter().find(|p| p.x + p.w == x && y >= p.y && y < p.y + p.h);
+            let below = panes.iter().find(|p| p.y + p.h == y && x >= p.x && x < p.x + p.w);
+            self.press = match (right, below) {
+                (Some(p), _) => Some(Press::Divider { pane: p.id, horizontal: true }),
+                (_, Some(p)) => Some(Press::Divider { pane: p.id, horizontal: false }),
+                _ => None,
+            };
+            return;
+        };
+        let focused = p.id == self.view.focus;
+        if !focused {
+            self.leave_copy();
+            out.push(Effect::Send(C2S::Command(Command::SelectPane(PaneSel::Id(p.id)))));
+        }
+        let Some(s) = self.parsers.get(&p.id).map(|q| q.screen()) else { return };
+        // A program that has the mouse: the press only brought it forward.
+        if s.mouse_protocol_mode() != MouseProtocolMode::None && !(focused && matches!(self.mode, Mode::Copy(_))) {
+            return;
+        }
+        let top = s.scrollback_len() - s.scrollback();
+        self.press = Some(Press::Pane { id: p.id, row: top + (y - p.y) as usize, col: x - p.x, moved: false });
+    }
+
+    fn dragged(&mut self, x: u16, y: u16, out: &mut Vec<Effect>) {
+        match self.press {
+            Some(Press::Divider { pane, horizontal }) => {
+                if self.server_level >= SERVER_LEVEL {
+                    out.push(Effect::Send(C2S::MoveDivider { pane, horizontal, to: if horizontal { x } else { y } }));
                 }
-                self.mode = Mode::Normal;
+            }
+            // Selecting: from where the button went down to the pointer.
+            // Once the pane is the focused one, if the press focused it.
+            Some(Press::Pane { id, row, col, moved }) if id == self.view.focus => {
+                let Some(p) = self.focused().cloned() else { return };
+                let mut st = match self.mode {
+                    Mode::Copy(st) if moved => st,
+                    _ => CopyState { row, col, sel: Some((row, col)) },
+                };
+                let (_, top, h, w) = self.copy_geom();
+                if y < p.y {
+                    st.row = top;
+                    self.copy_move(&mut st, 1);
+                } else if y >= p.y + p.h {
+                    st.row = top + h - 1;
+                    self.copy_move(&mut st, -1);
+                } else {
+                    st.row = top + (y - p.y) as usize;
+                }
+                st.col = x.saturating_sub(p.x).min(w - 1);
+                self.mode = Mode::Copy(st);
+                self.press = Some(Press::Pane { id, row, col, moved: true });
+            }
+            _ => {}
+        }
+    }
+
+    /// The button came up. After a drag the selection stands; without one
+    /// it was a click: one places the copy-mode cursor, two select the
+    /// word, three the line.
+    fn released(&mut self, x: u16, y: u16) {
+        let Some(Press::Pane { id, row, col, moved: false }) = self.press.take() else { return };
+        let now = Instant::now();
+        let count = match self.last_click {
+            Some((cx, cy, at, n)) if (cx, cy) == (x, y) && now.duration_since(at) < DOUBLE_CLICK => n % 3 + 1,
+            _ => 1,
+        };
+        self.last_click = Some((x, y, now, count));
+        let (_, top, h, w) = self.copy_geom();
+        if id != self.view.focus || row < top || row >= top + h || col >= w {
+            return;
+        }
+        let at = CopyState { row, col, sel: None };
+        match count {
+            1 => {
+                if matches!(self.mode, Mode::Copy(_)) {
+                    self.mode = Mode::Copy(at);
+                }
+            }
+            2 => {
+                let cells = self.copy_row(&at);
+                let blank = |c: usize| cells[c].trim().is_empty();
+                let c = col as usize;
+                if !blank(c) {
+                    let start = (0..c).rev().find(|i| blank(*i)).map_or(0, |i| i + 1);
+                    let end = (c..cells.len()).find(|i| blank(*i)).unwrap_or(cells.len()) - 1;
+                    self.mode = Mode::Copy(CopyState { row, col: end as u16, sel: Some((row, start as u16)) });
+                }
+            }
+            _ => self.mode = Mode::Copy(CopyState { row, col: w - 1, sel: Some((row, 0)) }),
+        }
+    }
+
+    fn wheel(&mut self, m: Mouse, x: u16, y: u16, under: Option<PaneInfo>, out: &mut Vec<Effect>) {
+        let up = match m.b & 3 {
+            0 => true,
+            1 => false,
+            _ => return,
+        };
+        if y.checked_add(1) == Some(self.view.rows) {
+            out.push(Effect::Send(C2S::Command(if up { Command::PreviousWindow } else { Command::NextWindow })));
+            return;
+        }
+        let Some(p) = under else { return };
+        let focused = p.id == self.view.focus;
+        if !(focused && matches!(self.mode, Mode::Copy(_))) {
+            // To the program, if it takes the wheel: as a report if it
+            // asked for the mouse, as arrow keys on the alternate screen
+            // (a pager, an editor), which has no history to scroll.
+            let Some(s) = self.parsers.get(&p.id).map(|q| q.screen()) else { return };
+            let keys = match (self.report(&p, m, x, y), s.alternate_screen()) {
+                (Some(bytes), _) => Some(bytes),
+                (None, true) => Some(match (s.application_cursor(), up) {
+                    (true, true) => b"\x1bOA".repeat(3),
+                    (true, false) => b"\x1bOB".repeat(3),
+                    (false, true) => b"\x1b[A".repeat(3),
+                    (false, false) => b"\x1b[B".repeat(3),
+                }),
+                (None, false) => None,
+            };
+            if let Some(bytes) = keys {
+                if !bytes.is_empty() {
+                    self.input_to(p.id, &bytes, out);
+                }
+                return;
+            }
+        }
+        if !focused {
+            // Its history is read in copy mode, which is the focused
+            // pane's: scroll once it is that.
+            if up {
+                self.leave_copy();
+                self.pending_wheel = Some(p.id);
                 out.push(Effect::Send(C2S::Command(Command::SelectPane(PaneSel::Id(p.id)))));
             }
             return;
         }
-        let Some(screen) = self.focused_screen() else { return };
-        if screen.mouse_protocol_mode() != MouseProtocolMode::None && !matches!(self.mode, Mode::Copy(_)) {
-            let (lx, ly) = (x - p.x + 1, y - p.y + 1);
-            let bytes = match screen.mouse_protocol_encoding() {
-                MouseProtocolEncoding::Sgr => format!("\x1b[<{};{};{}{}", m.b, lx, ly, if m.release { 'm' } else { 'M' }).into_bytes(),
-                _ => {
-                    if lx > 223 || ly > 223 || m.b > 223 {
-                        return;
-                    }
-                    let b = if m.release { (m.b & !3) | 3 } else { m.b };
-                    vec![0x1b, b'[', b'M', 32 + b as u8, 32 + lx as u8, 32 + ly as u8]
-                }
-            };
-            return forward(out, &bytes);
+        let state = match self.mode {
+            Mode::Copy(st) => Some(st),
+            _ if up => self.copy_start(),
+            _ => None,
+        };
+        if let Some(mut st) = state {
+            self.copy_scroll(&mut st, if up { 3 } else { -3 });
+            self.mode = Mode::Copy(st);
         }
-        if self.mouse_on && wheel {
-            let up = m.b & 3 == 0;
-            let state = match self.mode {
-                Mode::Copy(st) => Some(st),
-                _ if up => self.copy_start(),
-                _ => None,
-            };
-            if let Some(mut st) = state {
-                self.copy_scroll(&mut st, if up { 3 } else { -3 });
-                self.mode = Mode::Copy(st);
+    }
+
+    /// The middle button: what was last copied here, into the pane under
+    /// the pointer, as text and nothing else.
+    fn middle(&mut self, under: Option<PaneInfo>, out: &mut Vec<Effect>) {
+        let (Some(p), Some(text)) = (under, &self.last_copy) else { return };
+        let Some(s) = self.parsers.get(&p.id).map(|q| q.screen()) else { return };
+        if s.mouse_protocol_mode() != MouseProtocolMode::None {
+            return;
+        }
+        let clean: String = text.chars().filter(|c| !c.is_control() || matches!(c, '\n' | '\t')).map(|c| if c == '\n' { '\r' } else { c }).collect();
+        let bytes = if s.bracketed_paste() { [PASTE_START, clean.as_bytes(), PASTE_END].concat() } else { clean.into_bytes() };
+        if p.id != self.view.focus {
+            if self.server_level < SERVER_LEVEL {
+                return;
             }
+            out.push(Effect::Send(C2S::Command(Command::SelectPane(PaneSel::Id(p.id)))));
         }
+        self.leave_copy();
+        self.input_to(p.id, &bytes, out);
     }
 
     pub fn on_server(&mut self, msg: S2C, out: &mut Vec<Effect>) {
         match msg {
-            S2C::Hello { .. } | S2C::OpenResult(_) | S2C::Sessions(_) | S2C::Tree(_) | S2C::Opened(_) | S2C::Controlled(_) => {}
+            S2C::Hello { proto } => self.server_level = proto,
+            S2C::OpenResult(_) | S2C::Sessions(_) | S2C::Tree(_) | S2C::Opened(_) | S2C::Controlled(_) => {}
             S2C::View(v) => {
                 self.parsers.retain(|id, _| v.panes.iter().any(|p| p.id == *id));
                 for p in &v.panes {
@@ -885,6 +1132,14 @@ impl Ui {
                     self.mode = Mode::Normal;
                 }
                 self.view = v;
+                // The wheel was turned over this pane before it had the focus.
+                if self.pending_wheel == Some(self.view.focus) {
+                    self.pending_wheel = None;
+                    if let Some(mut st) = self.copy_start() {
+                        self.copy_scroll(&mut st, 3);
+                        self.mode = Mode::Copy(st);
+                    }
+                }
             }
             S2C::Output { pane, data } => {
                 if let Some(p) = self.parsers.get_mut(&pane) {
@@ -952,6 +1207,7 @@ fn describe(shown: &str) -> Option<String> {
         "switch-client -n" => msg!("keys.do.next_session"),
         "save-alias …" => msg!("keys.do.save_alias"),
         "send-prefix" => msg!("keys.do.send_prefix"),
+        "set-option mouse" => msg!("keys.do.mouse"),
         other => match (other.strip_prefix("select-window -t "), other.strip_prefix("select-layout ")) {
             (Some(n), _) if n.parse::<u32>().is_ok() => msg!("keys.do.tab", n = n),
             (_, Some(name)) => msg!("keys.do.layout", name = name),
@@ -969,6 +1225,7 @@ mod tests {
     fn ui_with(cfg: &str) -> Ui {
         let mut ui = Ui::new(&Config::parse(cfg).unwrap());
         let mut out = vec![];
+        ui.on_server(S2C::Hello { proto: SERVER_LEVEL }, &mut out);
         ui.on_server(S2C::Snapshot { pane: 1, rows: 10, cols: 40, data: vec![] }, &mut out);
         ui.on_server(S2C::Snapshot { pane: 2, rows: 10, cols: 40, data: vec![] }, &mut out);
         ui.on_server(
@@ -1193,9 +1450,12 @@ mod tests {
 
     #[test]
     fn mouse_is_translated_into_the_focused_pane() {
-        let mut ui = ui();
+        let mut ui = ui_with("mouse = false");
         // Not requested by the pane: dropped.
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;50;3M"]), []);
+        // Nor does a report from nowhere on the screen do anything.
+        let mut on = ui_with("");
+        assert_eq!(feed(&mut on, &[b"\x1b[<0;0;0M\x1b[<64;0;0M\x1b[<32;0;0M\x1b[<0;0;0m\x1b[<1;9999;9999M"]), []);
         output(&mut ui, 1, b"\x1b[?1000h\x1b[?1006h");
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;50;3M"]), [input(b"\x1b[<0;9;3M")]);
         // Outside the focused pane: dropped.
@@ -1206,14 +1466,18 @@ mod tests {
 
     #[test]
     fn mouse_option_selects_and_scrolls() {
-        let mut ui = ui_with("mouse = true");
+        let mut ui = ui();
         // A click in the other pane focuses it; on a window name, selects it.
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M\x1b[<0;5;3m"]), [cmd(Command::SelectPane(PaneSel::Id(2)))]);
         assert_eq!(status_left(&ui.view).0, " 0 ·0 sh ▸1 db ");
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;6;11M"]), [cmd(Command::SelectWindow(0))]);
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;11;11M"]), [cmd(Command::SelectWindow(1))]);
-        // The session name is not a tab.
-        assert_eq!(feed(&mut ui, &[b"\x1b[<0;2;11M"]), []);
+        // The session name opens the list of sessions and tabs.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;2;11M\x1b[<0;2;11m"]), []);
+        assert!(matches!(ui.mode, Mode::Tree { .. }));
+        feed(&mut ui, &[b"q"]);
+        // The wheel on the bar goes through the tabs.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<64;30;11M\x1b[<65;30;11M"]), [cmd(Command::PreviousWindow), cmd(Command::NextWindow)]);
         // The wheel scrolls history in copy mode and back out of it.
         let lines: Vec<u8> = (0..50).flat_map(|i| format!("l{i}\r\n").into_bytes()).collect();
         output(&mut ui, 1, &lines);
@@ -1226,6 +1490,169 @@ mod tests {
         feed(&mut ui, &[b"q"]);
         output(&mut ui, 1, b"\x1b[?1000h\x1b[?1006h");
         assert_eq!(feed(&mut ui, &[b"\x1b[<64;50;3M"]), [input(b"\x1b[<64;9;3M")]);
+    }
+
+    /// Pane 1 (focused, columns 41 to 80) showing "line 41 here" to
+    /// "line 49 here" and a prompt.
+    fn ui_with_lines() -> Ui {
+        let mut ui = ui();
+        let lines: Vec<u8> = (0..50).flat_map(|i| format!("line {i} here\r\n").into_bytes()).collect();
+        output(&mut ui, 1, &lines);
+        output(&mut ui, 1, b"$ ");
+        ui
+    }
+
+    /// As if the last click was long ago.
+    fn wait(ui: &mut Ui) {
+        ui.last_click = ui.last_click.map(|(x, y, at, n)| (x, y, at - Duration::from_secs(1), n));
+    }
+
+    #[test]
+    fn dragging_selects_and_keys_copy() {
+        let mut ui = ui_with_lines();
+        // Down on the "4" of "line 43 here": nothing yet.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;47;3M"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        // Dragged to the next line: a selection, which stays on release.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<32;51;4M\x1b[<0;51;4m"]), []);
+        assert!(matches!(ui.mode, Mode::Copy(CopyState { col: 9, sel: Some((_, 5)), .. })), "{:?}", ui.mode);
+        // Nothing is copied until asked.
+        assert_eq!(feed(&mut ui, &[b"\r"]), [Effect::Copy("43 here\nline 44 he".into())]);
+        assert_eq!(ui.mode, Mode::Normal);
+        // Dragging past the bottom scrolls towards the present, a row for
+        // each report; past the pane's sides the column stops at its edge.
+        feed(&mut ui, &[b"\x1b[<64;50;3M\x1b[<64;50;3M"]);
+        assert_eq!(ui.focused_screen().unwrap().scrollback(), 6);
+        feed(&mut ui, &[b"\x1b[<0;47;3M\x1b[<32;10;11M"]);
+        assert_eq!(ui.focused_screen().unwrap().scrollback(), 5);
+        assert!(matches!(ui.mode, Mode::Copy(CopyState { col: 0, sel: Some(_), .. })));
+        feed(&mut ui, &[b"\x1b[<0;10;11m", b"q"]);
+        assert_eq!((ui.focused_screen().unwrap().scrollback(), &ui.mode), (0, &Mode::Normal));
+    }
+
+    #[test]
+    fn clicks_place_the_cursor_and_select_words_and_lines() {
+        let mut ui = ui_with_lines();
+        let click: &[u8] = b"\x1b[<0;51;3M\x1b[<0;51;3m";
+        // One click outside copy mode is only a click.
+        assert_eq!(feed(&mut ui, &[click]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        // The second on the same cell selects the word under it.
+        feed(&mut ui, &[click]);
+        assert!(matches!(ui.mode, Mode::Copy(CopyState { col: 11, sel: Some((_, 8)), .. })), "{:?}", ui.mode);
+        assert_eq!(feed(&mut ui, &[b"y"]), [Effect::Copy("here".into())]);
+        // The third, the line.
+        feed(&mut ui, &[click]);
+        assert_eq!(feed(&mut ui, &[b"y"]), [Effect::Copy("line 43 here".into())]);
+        // Then it starts over; so it does on another cell or after a pause.
+        feed(&mut ui, &[click]);
+        assert_eq!(ui.mode, Mode::Normal);
+        feed(&mut ui, &[b"\x1b[<0;52;3M\x1b[<0;52;3m"]);
+        assert_eq!(ui.mode, Mode::Normal);
+        wait(&mut ui);
+        feed(&mut ui, &[b"\x1b[<0;52;3M\x1b[<0;52;3m"]);
+        assert_eq!(ui.mode, Mode::Normal);
+        // Between words there is nothing to select.
+        wait(&mut ui);
+        feed(&mut ui, &[b"\x1b[<0;49;3M\x1b[<0;49;3m\x1b[<0;49;3M\x1b[<0;49;3m"]);
+        assert_eq!(ui.mode, Mode::Normal);
+        // In copy mode a click puts the cursor there and drops a selection.
+        wait(&mut ui);
+        feed(&mut ui, &[b"\x02[v", click]);
+        assert!(matches!(ui.mode, Mode::Copy(CopyState { col: 9, sel: None, .. })), "{:?}", ui.mode);
+    }
+
+    #[test]
+    fn dragging_the_line_between_panes_moves_it() {
+        let mut ui = ui();
+        // Column 40 is the line right of pane 2.
+        let moved = |to| Effect::Send(C2S::MoveDivider { pane: 2, horizontal: true, to });
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;41;3M\x1b[<32;31;3M\x1b[<32;25;4M\x1b[<0;25;4m"]), [moved(30), moved(24)]);
+        // Let go: motion means nothing any more.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<32;20;4M"]), []);
+        assert_eq!(ui.mode, Mode::Normal);
+        // A server from before the request is not sent it.
+        ui.on_server(S2C::Hello { proto: PROTO_VERSION }, &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;41;3M\x1b[<32;31;3M\x1b[<0;31;3m"]), []);
+    }
+
+    #[test]
+    fn the_wheel_works_on_the_pane_under_it() {
+        let mut ui = ui();
+        let lines: Vec<u8> = (0..50).flat_map(|i| format!("l{i}\r\n").into_bytes()).collect();
+        output(&mut ui, 2, &lines);
+        let to = |data: &[u8]| Effect::Send(C2S::InputTo { pane: 2, data: data.to_vec() });
+        // Over the other pane: it is focused, and scrolls once it is.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<64;5;3M"]), [cmd(Command::SelectPane(PaneSel::Id(2)))]);
+        assert_eq!(ui.mode, Mode::Normal);
+        let mut view = ui.view.clone();
+        view.focus = 2;
+        ui.on_server(S2C::View(view.clone()), &mut vec![]);
+        assert!(matches!(ui.mode, Mode::Copy(_)));
+        assert_eq!(ui.focused_screen().unwrap().scrollback(), 3);
+        // Down, where there is nothing below, asks for nothing.
+        feed(&mut ui, &[b"q"]);
+        view.focus = 1;
+        ui.on_server(S2C::View(view), &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<65;5;3M"]), []);
+        // A program there that asked for the mouse gets the wheel, where
+        // the pointer is in its pane, without the focus moving.
+        output(&mut ui, 2, b"\x1b[?1000h\x1b[?1006h");
+        assert_eq!(feed(&mut ui, &[b"\x1b[<64;5;3M"]), [to(b"\x1b[<64;5;3M")]);
+        // One on the alternate screen that did not: arrow keys.
+        output(&mut ui, 2, b"\x1b[?1000l\x1b[?1049h");
+        assert_eq!(feed(&mut ui, &[b"\x1b[<65;5;3M"]), [to(b"\x1b[B\x1b[B\x1b[B")]);
+        output(&mut ui, 1, b"\x1b[?1049h\x1b[?1h");
+        assert_eq!(feed(&mut ui, &[b"\x1b[<64;50;3M"]), [input(b"\x1bOA\x1bOA\x1bOA")]);
+        // Not to a server from before the request.
+        ui.on_server(S2C::Hello { proto: PROTO_VERSION }, &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<65;5;3M"]), []);
+    }
+
+    #[test]
+    fn the_middle_button_pastes_what_was_copied() {
+        let mut ui = ui_with_lines();
+        // Nothing copied yet.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<1;50;3M\x1b[<1;50;3m"]), []);
+        let click: &[u8] = b"\x1b[<0;51;3M\x1b[<0;51;3m";
+        feed(&mut ui, &[click, click, b"y"]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<1;50;3M\x1b[<1;50;3m"]), [input(b"here")]);
+        // Into another pane: focused, and marked as a paste if its program
+        // asked. Only text arrives: nothing in it can end the paste.
+        output(&mut ui, 2, b"\x1b[?2004h");
+        ui.last_copy = Some("a\x1b[201~b\nc\x07\u{9b}d\te".into());
+        assert_eq!(
+            feed(&mut ui, &[b"\x1b[<1;5;3M"]),
+            [cmd(Command::SelectPane(PaneSel::Id(2))), Effect::Send(C2S::InputTo { pane: 2, data: b"\x1b[200~a[201~b\rcd\te\x1b[201~".to_vec() })]
+        );
+        // A program that has the mouse is not pasted into.
+        output(&mut ui, 2, b"\x1b[?1000h");
+        assert_eq!(feed(&mut ui, &[b"\x1b[<1;5;3M"]), []);
+    }
+
+    #[test]
+    fn a_program_that_asked_for_the_mouse_keeps_it() {
+        let mut ui = ui_with_lines();
+        // Press, drag and release are its own, in its coordinates.
+        output(&mut ui, 1, b"\x1b[?1002h\x1b[?1006h");
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;47;3M\x1b[<32;51;4M\x1b[<0;51;4m"]), [input(b"\x1b[<0;6;3M\x1b[<32;10;4M\x1b[<0;10;4m")]);
+        assert_eq!(ui.mode, Mode::Normal);
+        // One that asked for presses only is not sent the dragging.
+        output(&mut ui, 1, b"\x1b[?1002l\x1b[?1000h");
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;47;3M\x1b[<32;51;4M\x1b[<0;51;4m"]), [input(b"\x1b[<0;6;3M\x1b[<0;10;4m")]);
+        assert_eq!(ui.mode, Mode::Normal);
+    }
+
+    #[test]
+    fn the_mouse_is_turned_off_and_on() {
+        let mut ui = ui();
+        assert_eq!(feed(&mut ui, &[b"\x02M"]), []);
+        assert_eq!((ui.mouse_on, ui.message.as_deref()), (false, Some("mouse off: your terminal has it")));
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M\x1b[<0;5;3m\x1b[<64;5;3M"]), []);
+        feed(&mut ui, &[b"\x02M"]);
+        assert_eq!((ui.mouse_on, ui.message.as_deref()), (true, Some("mouse on")));
+        assert_eq!(feed(&mut ui, &[b"\x02:set -g mouse off\r"]), []);
+        assert!(!ui.mouse_on);
     }
 
     #[test]

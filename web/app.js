@@ -14,6 +14,7 @@
   let pending = null; // a command to say once attached
   let sticky = { ctrl: false, alt: false };
   let watching = null; // the timer of the programs' view
+  let offerCopy = () => {}; // show or hide the button that copies a selection
 
   // An element: tag, properties, children. Text only, never markup.
   function el(tag, props, ...kids) {
@@ -212,6 +213,7 @@
       }
       bytes(d);
     });
+    touchMouse($("screen"));
     term.onBinary((d) => send(Uint8Array.from(d, (c) => c.charCodeAt(0))));
     term.onResize(({ rows, cols }) => send(JSON.stringify({ type: "resize", rows, cols })));
     new ResizeObserver(() => { if (!$("term").hidden) fit.fit(); }).observe($("screen"));
@@ -225,6 +227,110 @@
       },
       true,
     );
+  }
+
+  // ---- a finger as a mouse ----------------------------------------------
+
+  // xterm.js gives a finger no mouse. While the client asks for the mouse,
+  // a tap is a click, a swipe up or down the wheel, and a press held and
+  // then dragged a selection: sent as the reports a terminal's mouse makes.
+  function touchMouse(box) {
+    const HOLD = 500; // ms a finger rests before it drags a selection
+    const SLOP = 8; // px a finger may wander and still be a tap
+    let t = null;
+    let dragged = false; // the last touch was a press held and dragged
+    const button = el("button", { id: "copysel", type: "button", hidden: true });
+    // Offered only while the client says text is selected: the same key
+    // anywhere else would be typed into the program.
+    offerCopy = () => {
+      button.textContent = S.copy_selection;
+      button.hidden = !(dragged && view && view.selecting);
+    };
+    button.addEventListener("click", () => {
+      if (view && view.selecting) bytes("y");
+      dragged = false;
+      offerCopy();
+      term.focus();
+    });
+    $("term").append(button);
+
+    const wanted = () => term.modes.mouseTrackingMode !== "none";
+    const grid = () => (box.querySelector(".xterm-screen") || box).getBoundingClientRect();
+    const cell = (touch) => {
+      const r = grid();
+      const at = (px, size, n) => Math.min(n, Math.max(1, Math.floor((px / size) * n) + 1));
+      return { x: at(touch.clientX - r.left, r.width, term.cols), y: at(touch.clientY - r.top, r.height, term.rows) };
+    };
+    const report = (b, c, up) => bytes(`\x1b[<${b};${c.x};${c.y}${up ? "m" : "M"}`);
+    const mine = (e) => t && Array.from(e.changedTouches).find((f) => f.identifier === t.id);
+    const end = () => {
+      if (!t) return;
+      clearTimeout(t.timer);
+      if (t.mode === "drag") report(0, t.cell, true);
+      t = null;
+    };
+
+    box.addEventListener("touchstart", (e) => {
+      dragged = false;
+      offerCopy();
+      // A second finger: not a gesture of ours.
+      if (t || e.touches.length !== 1 || !wanted()) return end();
+      const f = e.changedTouches[0];
+      const now = { id: f.identifier, x: f.clientX, y: f.clientY, cell: cell(f), mode: null, timer: 0 };
+      now.timer = setTimeout(() => {
+        if (t !== now) return;
+        now.mode = "drag";
+        report(0, now.cell, false);
+        if (navigator.vibrate) navigator.vibrate(10);
+      }, HOLD);
+      t = now;
+    }, { passive: true });
+
+    box.addEventListener("touchmove", (e) => {
+      const f = mine(e);
+      if (!f) return;
+      e.preventDefault();
+      if (!t.mode && Math.hypot(f.clientX - t.x, f.clientY - t.y) > SLOP) {
+        clearTimeout(t.timer);
+        t.mode = "swipe";
+      }
+      if (t.mode === "swipe") {
+        // The text follows the finger: a turn of the wheel is three
+        // rows, so one for each three the finger travels. Down shows
+        // what is above, as the screen under a finger does.
+        const step = (grid().height / term.rows) * 3;
+        while (Math.abs(f.clientY - t.y) >= step) {
+          const down = f.clientY > t.y;
+          report(down ? 64 : 65, t.cell, false);
+          t.y += down ? step : -step;
+        }
+      } else if (t.mode === "drag") {
+        const c = cell(f);
+        if (c.x !== t.cell.x || c.y !== t.cell.y) {
+          t.cell = c;
+          report(32, c, false);
+        }
+      }
+    }, { passive: false });
+
+    box.addEventListener("touchend", (e) => {
+      if (!mine(e)) return;
+      // No mouse events made up from this touch: xterm.js would report
+      // them a second time.
+      e.preventDefault();
+      const was = t;
+      end();
+      if (!was.mode) {
+        report(0, was.cell, false);
+        report(0, was.cell, true);
+      } else if (was.mode === "drag") {
+        dragged = true;
+        offerCopy();
+      }
+      term.focus();
+    }, { passive: false });
+
+    box.addEventListener("touchcancel", end, { passive: true });
   }
 
   // Attach: to a session by name, to a new one, or to the first of the
@@ -261,6 +367,7 @@
       }
       else if (m.type === "view") {
         view = m.view;
+        offerCopy();
         // Attached, once the client knows its session.
         if (pending && view.session) {
           command(pending);

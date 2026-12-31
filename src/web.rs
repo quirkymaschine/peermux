@@ -506,6 +506,7 @@ fn strings() -> Value {
         ("hosts", msg!("web.ui.hosts")),
         ("keys", msg!("web.ui.keys")),
         ("key_copy", msg!("web.ui.key_copy")),
+        ("copy_selection", msg!("web.ui.copy_selection")),
         ("key_paste", msg!("web.ui.key_paste")),
         ("key_prefix", msg!("web.ui.key_prefix")),
         ("key_split", msg!("web.ui.key_split")),

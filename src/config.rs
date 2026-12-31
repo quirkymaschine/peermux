@@ -110,7 +110,7 @@ impl Default for Config {
             prefix: "C-b".into(),
             scrollback: 2000,
             split_inherits_route: true,
-            mouse: false,
+            mouse: true,
             repeat: ["C-Up", "C-Down", "C-Left", "C-Right", "M-Up", "M-Down", "M-Left", "M-Right"].map(String::from).to_vec(),
             repeat_time: 500,
             copy_command: cfg!(target_os = "macos").then(|| "pbcopy".to_string()),

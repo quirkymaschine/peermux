@@ -509,7 +509,7 @@ impl Server {
                             c.attached = true;
                             c.session = sid;
                         }
-                        self.send(id, S2C::Hello { proto: PROTO_VERSION });
+                        self.send(id, S2C::Hello { proto: SERVER_LEVEL });
                     }
                     Err(e) => {
                         self.send(id, S2C::Exit(e.to_string()));
@@ -585,6 +585,22 @@ impl Server {
                     let s = &self.sessions[self.cur];
                     let focus = s.windows[s.active].focus;
                     self.pane_input(focus, &data);
+                }
+            }
+            // Only into a pane this client is looking at.
+            C2S::InputTo { pane, data } => {
+                if self.enter_client(id) && self.rects().iter().any(|(p, _)| *p == pane) {
+                    self.pane_input(pane, &data);
+                }
+            }
+            C2S::MoveDivider { pane, horizontal, to } => {
+                if self.enter_client(id) {
+                    let area = self.area();
+                    let w = self.win();
+                    if !w.zoomed {
+                        w.root.move_divider(area, pane, horizontal, to);
+                    }
+                    self.sync();
                 }
             }
             C2S::Resize { rows, cols } => {

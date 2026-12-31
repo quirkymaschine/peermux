@@ -58,6 +58,7 @@ The defaults are tmux's. Prefix `C-b`, then:
 | `{` `}` `!` | swap panes, break pane into a tab |
 | `[`, `PgUp` | copy mode (below) |
 | `A` | save the focused pane's route as an alias (below) |
+| **`M`** | turn the mouse on or off for now |
 | `,` `$` | rename tab, rename session |
 | `w`, `s` | choose a session or tab from a list |
 | `(` `)` | previous, next session |
@@ -68,7 +69,8 @@ The defaults are tmux's. Prefix `C-b`, then:
 | **`S`** | open an SSH target in a new tab |
 | **`F`** | open an SSH target *from here*: reached through the focused pane's host |
 
-`S` and `F` are Peermux's own, on keys tmux leaves unbound. Everything that is
+`S`, `F` and `M` are Peermux's own, on keys tmux leaves unbound or that do
+something here it has no use for. Everything that is
 not the prefix goes to the pane byte for byte.
 
 After a resize key the same keys work again without the prefix for half a
@@ -82,10 +84,24 @@ selection, `Enter` or `y` copies it and leaves, `Escape` drops the selection,
 works when Peermux itself runs over SSH) and to `copy_command` (`pbcopy` on
 macOS by default).
 
-**Mouse** (`mouse = true`, off by default as in tmux): click a pane to focus
-it, click a tab in the status bar to select it, wheel to scroll history.
-A program that asks for the mouse itself still gets it. With the option off
-your terminal's own selection works as usual.
+**Mouse** (on by default; `mouse = false` in the config, or `prefix M` for
+now, leaves it to your terminal):
+
+| With the mouse | What it does |
+|---|---|
+| click a pane | focus it |
+| drag in a pane | select text, scrolling when dragged past the top or bottom; `Enter` or `y` then copies, `Escape` drops the selection |
+| double-click, triple-click | select the word, the line |
+| click in copy mode | put the cursor there |
+| drag the line between two panes | resize them |
+| wheel over a pane | scroll its history; a pager or editor gets the wheel itself |
+| middle button | paste what was last copied in this Peermux window |
+| click a tab on the status bar, wheel on the bar | select a tab, go through the tabs |
+| click the session name on the bar | list sessions and tabs |
+
+A program that asks for the mouse (vim, htop) gets clicks and drags in its
+pane itself. While the mouse is on, your terminal's own selection needs
+Shift held (Option in Terminal.app, and in iTerm2 where set so).
 
 **Kitty keyboard protocol**: when your terminal supports it, a program in a
 pane that turns it on (at any SSH depth) gets it: the terminal is switched
@@ -287,6 +303,10 @@ Open the address and type the passphrase. Around the terminal the page has:
   esc, tab, ctrl and alt for the next key, arrows, the prefix, zoom,
   previous and next tab, split, copy mode, paste.
 
+The mouse works as in a terminal. On a touch screen: tap a pane or a tab on
+the bar to pick it, swipe up and down to scroll, press and hold then drag to
+select, and tap `Copy` to copy what is selected.
+
 Text copied in copy mode goes to the browser's clipboard. A browser is one
 more client: a session has one size for everyone attached to it, so a phone
 attaching to a session that is also open in a terminal shrinks it there.
@@ -407,7 +427,12 @@ are in English only.
 ## Known limitations
 
 - Copy mode has no search and no rectangle selection.
-- Mouse dragging does not select text or resize panes.
+- A selection made with the mouse scrolls only while the pointer moves, is
+  never a rectangle and stays within one pane. The middle button pastes what
+  was copied in the same Peermux window, not the system clipboard.
+- A server started by an older version keeps running after an upgrade. Until
+  it is restarted, dragging the line between panes, and the wheel and middle
+  button over a pane that is not the focused one, do nothing.
 - Layouts are tmux's five presets; a layout is not kept when a pane is added.
 - A persistent pane whose host cannot be reached when the server restarts shows
   `reconnecting` until it can.

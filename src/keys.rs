@@ -364,6 +364,7 @@ pub fn default_bindings() -> BTreeMap<String, String> {
     b("S", &format!("command-prompt -p '{}' \"new-window '%%'\"", label(msg!("prompt.ssh"))));
     b("F", &format!("command-prompt -p '{}' \"new-window -r '%%'\"", label(msg!("prompt.ssh_here"))));
     b("A", "save-alias");
+    b("M", "set-option mouse");
     m
 }
 

@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PROTO_VERSION: u32 = 2;
+/// What a server says of itself in its `Hello`. A client sends the requests
+/// added since `PROTO_VERSION` (`InputTo`, `MoveDivider`) only to a server
+/// that says at least this: an older one would hang up on them.
+pub const SERVER_LEVEL: u32 = 3;
 const MAX_FRAME: usize = 64 << 20;
 
 pub type PaneId = u64;
@@ -142,6 +146,19 @@ pub enum C2S {
     Notice {
         proto: u32,
         text: String,
+    },
+    /// Input for a pane of the tab being shown that is not the focused one
+    /// (the wheel, a paste with the mouse).
+    InputTo {
+        pane: PaneId,
+        data: Vec<u8>,
+    },
+    /// Move the divider at the right edge (`horizontal`) or the bottom edge
+    /// of a pane to this column or row of the screen.
+    MoveDivider {
+        pane: PaneId,
+        horizontal: bool,
+        to: u16,
     },
 }
 

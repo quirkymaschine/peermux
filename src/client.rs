@@ -184,8 +184,10 @@ impl Outer {
         // Always: what is pasted comes marked, so it is never read as
         // keys. The pane sees the markers only if it asked for them.
         want.paste = true;
-        if ui.mouse_on && want.mouse == MouseProtocolMode::None {
-            want.mouse = MouseProtocolMode::PressRelease;
+        // With the mouse on, dragging is peermux's own: motion while a
+        // button is down is always asked for.
+        if ui.mouse_on && matches!(want.mouse, MouseProtocolMode::None | MouseProtocolMode::Press | MouseProtocolMode::PressRelease) {
+            want.mouse = MouseProtocolMode::ButtonMotion;
         }
         // Only while keys go straight to the pane: peermux's own modes read
         // keys in the plain encoding.
@@ -532,7 +534,10 @@ pub async fn drive(
             let v = &ui.view;
             let windows: Vec<_> = v.windows.iter().map(|w| serde_json::json!({ "index": w.index, "name": w.name, "active": w.active })).collect();
             let sessions: Vec<_> = v.sessions.iter().map(|s| &s.name).collect();
-            let now = serde_json::json!({ "session": v.session, "sessions": sessions, "windows": windows, "zoomed": v.zoomed });
+            // Whether text is selected: a touch screen offers to copy it.
+            let selecting = matches!(ui.mode, Mode::Copy(crate::ui::CopyState { sel: Some(_), .. }));
+            let now =
+                serde_json::json!({ "session": v.session, "sessions": sessions, "windows": windows, "zoomed": v.zoomed, "selecting": selecting });
             if now != summary {
                 summary = now.clone();
                 sink(Out::View(now))?;
@@ -913,6 +918,14 @@ fn welcome(ui: &Ui, input: &str, sel: usize, w: u16, body: u16, buf: &mut Buffer
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_outer_terminal_reports_dragging_while_the_mouse_is_on() {
+        let mut ui = Ui::new(&Config::parse("").unwrap());
+        assert!(Outer::wanted(&ui, false).mouse == MouseProtocolMode::ButtonMotion);
+        ui.mouse_on = false;
+        assert!(Outer::wanted(&ui, false).mouse == MouseProtocolMode::None);
+    }
 
     #[test]
     fn draws_panes_separator_and_status() {

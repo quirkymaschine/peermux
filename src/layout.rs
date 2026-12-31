@@ -185,6 +185,35 @@ impl Node {
         true
     }
 
+    /// Move the divider at the right edge (`horiz`) or the bottom edge of
+    /// `pane` to column or row `to` of the screen. Each side keeps a cell.
+    pub fn move_divider(&mut self, area: Rect, pane: PaneId, horiz: bool, to: u16) -> bool {
+        let Node::Split { horizontal, ratio, a, b } = self else {
+            return false;
+        };
+        let (ra, rb) = divide(area, *horizontal, *ratio);
+        let in_a = a.contains(pane);
+        if !in_a && !b.contains(pane) {
+            return false;
+        }
+        if if in_a { a.move_divider(ra, pane, horiz, to) } else { b.move_divider(rb, pane, horiz, to) } {
+            return true;
+        }
+        // The nearest split of that direction with the pane on its first
+        // side: the pane reaches that divider.
+        if *horizontal != horiz || !in_a {
+            return false;
+        }
+        let (total, start) = if horiz { (area.w, area.x) } else { (area.h, area.y) };
+        if total < 3 {
+            return true;
+        }
+        let avail = (total - 1) as i32;
+        let new = (to as i32 - start as i32).clamp(1, avail - 1);
+        *ratio = new as f32 / avail as f32;
+        true
+    }
+
     pub fn resize(&mut self, area: Rect, target: PaneId, dir: Dir, n: u16) {
         let (horiz, delta) = match dir {
             Dir::Left => (true, -(n as i32)),
@@ -241,6 +270,35 @@ mod tests {
         assert_eq!(r[0], (1, Rect { x: 0, y: 0, w: 40, h: 25 }));
         assert_eq!(r[1], (2, Rect { x: 41, y: 0, w: 40, h: 12 }));
         assert_eq!(r[2], (3, Rect { x: 41, y: 13, w: 40, h: 12 }));
+    }
+
+    #[test]
+    fn a_divider_moves_to_where_it_is_put() {
+        // 1 | (2 over 3): 1 is 40 wide, the line is column 40.
+        let mut n = tree();
+        assert!(n.move_divider(AREA, 1, true, 30));
+        let r = n.rects(AREA);
+        assert_eq!((r[0].1.w, r[1].1.x, r[1].1.w), (30, 31, 50));
+        // The line under 2, to row 5.
+        assert!(n.move_divider(AREA, 2, false, 5));
+        let r = n.rects(AREA);
+        assert_eq!((r[1].1.h, r[2].1.y, r[2].1.h), (5, 6, 19));
+        // Never past the edges: each side keeps a cell.
+        assert!(n.move_divider(AREA, 1, true, 500));
+        assert_eq!(n.rects(AREA)[1].1.w, 1);
+        assert!(n.move_divider(AREA, 1, true, 0));
+        assert_eq!(n.rects(AREA)[0].1.w, 1);
+        // No such line: nothing below 1 or 3, nothing right of 2, no pane 9.
+        let before = n.clone();
+        assert!(!n.move_divider(AREA, 1, false, 5) && !n.move_divider(AREA, 3, false, 5));
+        assert!(!n.move_divider(AREA, 2, true, 5) && !n.move_divider(AREA, 9, true, 5));
+        assert_eq!(n, before);
+        // In a row of three the middle pane's right edge is the inner line.
+        let mut n = Node::preset("even-horizontal", &[1, 2, 3]).unwrap();
+        let area = Rect { x: 0, y: 0, w: 92, h: 10 };
+        assert!(n.move_divider(area, 2, true, 70));
+        let r = n.rects(area);
+        assert_eq!((r[0].1.w, r[1].1.x + r[1].1.w, r[2].1.x), (30, 70, 71));
     }
 
     #[test]

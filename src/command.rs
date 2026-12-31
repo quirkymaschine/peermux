@@ -88,6 +88,12 @@ pub enum Command {
     },
     DeleteAlias(String),
     RenameAlias(String, String),
+    /// Handled by the client, for itself: turn something on or off, or the
+    /// other way round when no value is given.
+    SetOption {
+        name: String,
+        value: Option<bool>,
+    },
 }
 
 /// Split a command line into words; single and double quotes group, backslash
@@ -248,6 +254,19 @@ pub fn parse(words: &[String]) -> Result<Command> {
             _ => fail!("command.usage.select_layout"),
         },
         "choose-tree" => Ok(Command::ChooseTree),
+        "set-option" | "set" => {
+            let value = |v: &str| match v {
+                "on" => Ok(Some(true)),
+                "off" => Ok(Some(false)),
+                _ => Err(err!("command.usage.set_option")),
+            };
+            // -g is tmux's "everywhere"; here an option is the client's own.
+            match args.strip_prefix(&["-g"]).unwrap_or(&args) {
+                ["mouse"] => Ok(Command::SetOption { name: "mouse".into(), value: None }),
+                ["mouse", v] => Ok(Command::SetOption { name: "mouse".into(), value: value(v)? }),
+                _ => fail!("command.usage.set_option"),
+            }
+        }
         "detach-client" | "detach" => none(Command::DetachClient),
         "copy-mode" => match args.as_slice() {
             [] => Ok(Command::CopyMode { page_up: false }),
@@ -325,6 +344,9 @@ mod tests {
         assert_eq!(parse_str("select-pane -t :.+").unwrap(), Command::SelectPane(PaneSel::Next));
         assert_eq!(parse_str("select-window -t 3").unwrap(), Command::SelectWindow(3));
         assert_eq!(parse_str("resize-pane -L 5").unwrap(), Command::ResizePane(Dir::Left, 5));
+        assert_eq!(parse_str("set -g mouse off").unwrap(), Command::SetOption { name: "mouse".into(), value: Some(false) });
+        assert_eq!(parse_str("set-option mouse").unwrap(), Command::SetOption { name: "mouse".into(), value: None });
+        assert!(parse_str("set mouse maybe").is_err() && parse_str("set status off").is_err());
         assert_eq!(parse_str("resize-pane -Z").unwrap(), Command::Zoom);
         assert_eq!(
             parse_str("confirm-before -p 'kill? (y/n)' kill-pane").unwrap(),

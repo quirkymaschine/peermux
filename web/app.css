@@ -39,8 +39,9 @@ input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accen
 code { font-family: var(--mono); font-size: 0.95em; color: var(--fg); }
 
 main { flex: 1; min-height: 0; }
-#term { display: flex; flex-direction: column; }
-#screen { flex: 1; min-height: 0; padding: 2px; }
+#term { display: flex; flex-direction: column; position: relative; }
+#screen { flex: 1; min-height: 0; padding: 2px; touch-action: none; }
+#copysel { position: absolute; right: 0.8em; bottom: 4em; z-index: 5; padding: 0.7em 1.2em; background: var(--accent); color: #111; box-shadow: 0 2px 8px #000a; }
 #screen .xterm { height: 100%; }
 #keys { display: flex; gap: 0.25em; overflow-x: auto; padding: 0.3em; background: var(--bar); scrollbar-width: none; }
 #keys button { flex: none; min-width: 2.6em; padding: 0.55em 0.6em; font-family: var(--mono); font-size: 13px; }
