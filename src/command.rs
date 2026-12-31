@@ -103,6 +103,15 @@ pub enum Command {
     /// detaches, or without a key, say which it is. (Last, as new commands
     /// are: the server knows them by their place.)
     SetPrefix(Option<String>),
+    /// Handled by the client: copy between this machine and the focused
+    /// pane's host. `up` is from here to there.
+    Transfer {
+        up: bool,
+        recursive: bool,
+        force: bool,
+        from: String,
+        to: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -330,6 +339,24 @@ pub fn parse(words: &[String]) -> Result<Command> {
         }
         "list-keys" | "lsk" => none(Command::ListKeys),
         "send-prefix" => none(Command::SendPrefix),
+        "upload" | "download" => {
+            let (mut recursive, mut force, mut paths) = (false, false, Vec::new());
+            for a in &args {
+                match *a {
+                    "-r" => recursive = true,
+                    "-f" => force = true,
+                    "-rf" | "-fr" => (recursive, force) = (true, true),
+                    a => paths.push(a.to_string()),
+                }
+            }
+            let up = name == "upload";
+            let mut paths = paths.into_iter();
+            match (paths.next().filter(|p| !p.is_empty()), paths.next(), paths.next()) {
+                (Some(from), to, None) => Ok(Command::Transfer { up, recursive, force, from, to }),
+                _ if up => fail!("command.usage.upload"),
+                _ => fail!("command.usage.download"),
+            }
+        }
         "save-alias" => match args.as_slice() {
             [] => Ok(Command::SaveAlias { name: None, force: false }),
             ["-f"] => Ok(Command::SaveAlias { name: None, force: true }),
@@ -380,6 +407,16 @@ mod tests {
         assert_eq!(parse_str("set -g prefix C-a").unwrap(), Command::SetPrefix(Some("C-a".into())));
         assert_eq!(parse_str("set-option prefix '`'").unwrap(), Command::SetPrefix(Some("`".into())));
         assert_eq!(parse_str("set prefix").unwrap(), Command::SetPrefix(None));
+        assert_eq!(
+            parse_str("upload 'my notes.txt'").unwrap(),
+            Command::Transfer { up: true, recursive: false, force: false, from: "my notes.txt".into(), to: None }
+        );
+        assert_eq!(
+            parse_str("download -r -f /var/log logs").unwrap(),
+            Command::Transfer { up: false, recursive: true, force: true, from: "/var/log".into(), to: Some("logs".into()) }
+        );
+        assert_eq!(parse_str("upload -rf a").unwrap(), Command::Transfer { up: true, recursive: true, force: true, from: "a".into(), to: None });
+        assert!(parse_str("upload").is_err() && parse_str("download ''").is_err() && parse_str("upload a b c").is_err());
         assert!(parse_str("set prefix Up").is_err() && parse_str("set prefix C-a C-b").is_err());
         assert_eq!(parse_str("kill-window").unwrap(), Command::KillWindow);
         assert_eq!(parse_str("kill-window -t 2").unwrap(), Command::KillWindowAt(2));

@@ -806,6 +806,102 @@ fn run_a_command_on_a_target() {
 }
 
 #[test]
+fn copying_files_between_machines() {
+    let env = Env::new("");
+    let dir = env.dir.join("files");
+    std::fs::create_dir_all(dir.join("here/tree/sub")).unwrap();
+    std::fs::create_dir_all(dir.join("there")).unwrap();
+    let at = |p: &str| dir.join(p).to_string_lossy().into_owned();
+    // More than one read's worth, and not text.
+    let big: Vec<u8> = (0..300_000u32).flat_map(|i| i.to_le_bytes()).collect();
+    std::fs::write(dir.join("here/big.bin"), &big).unwrap();
+    std::fs::write(dir.join("here/tree/a.txt"), "a").unwrap();
+    std::fs::write(dir.join("here/tree/sub/b.txt"), "b").unwrap();
+
+    // Nothing can be asked: a host that wants a password is not reached.
+    let (code, _, err) = run_plain(&env, &["cp", &at("here/big.bin"), &format!("alpha:{}", at("there"))]);
+    assert!(code == 255 && err.contains("could not connect to alpha. If it needs a password"), "{err}");
+    assert!(!dir.join("there/big.bin").exists());
+    for known in ["known.alpha", "known.db", "known.beta"] {
+        env.touch(known);
+    }
+
+    // Up to a host, into a directory; nothing is said when it goes well.
+    let (code, out, err) = run_plain(&env, &["cp", &at("here/big.bin"), &format!("alpha:{}", at("there"))]);
+    assert_eq!((code, out.as_str(), err.as_str()), (0, "", ""));
+    assert!(std::fs::read(dir.join("there/big.bin")).unwrap() == big);
+    // Down from a host behind a bastion, to a new name.
+    let (code, _, err) = run_plain(&env, &["cp", &format!("alpha>db:{}", at("there/big.bin")), &at("here/back.bin")]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert!(std::fs::read(dir.join("here/back.bin")).unwrap() == big);
+    let log = env.ssh_log();
+    assert!(log.lines().any(|l| l.contains("ProxyCommand=") && l.contains("BatchMode=yes -T -- db ")), "{log}");
+    // From one host to another, by alias, and what was copied as JSON.
+    assert!(env.output(&["alias", "add", "work", "alpha>db"]).contains("saved +work"));
+    let (code, out, err) = run_plain(&env, &["cp", "--json", &format!("+work:{}", at("there/big.bin")), &format!("beta:{}", at("there/third.bin"))]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    let said: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(said["copied"][0]["bytes"], 1_200_000);
+    assert_eq!(said["copied"][0]["to"], format!("beta:{}", at("there/third.bin")));
+    assert!(std::fs::read(dir.join("there/third.bin")).unwrap() == big);
+
+    // What is there is not replaced unless asked, and the host is named.
+    let (code, _, err) = run_plain(&env, &["cp", &at("here/tree/a.txt"), &format!("alpha:{}", at("there/big.bin"))]);
+    assert_eq!((code, err.as_str()), (1, format!("peermux: alpha:{} is already there: add -f to replace it\n", at("there/big.bin")).as_str()));
+    let (code, _, _) = run_plain(&env, &["cp", "-f", &at("here/tree/a.txt"), &format!("alpha:{}", at("there/big.bin"))]);
+    assert_eq!((code, std::fs::read(dir.join("there/big.bin")).unwrap()), (0, b"a".to_vec()));
+
+    // A directory needs -r; several things go into a directory.
+    let (code, _, err) = run_plain(&env, &["cp", &at("here/tree"), &format!("alpha:{}", at("there"))]);
+    assert!(code == 1 && err.contains("is a directory: add -r to copy it"), "{err}");
+    let (code, _, err) = run_plain(&env, &["cp", "-r", &at("here/tree"), &at("here/back.bin"), &format!("alpha>db:{}", at("there"))]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    assert_eq!(std::fs::read_to_string(dir.join("there/tree/sub/b.txt")).unwrap(), "b");
+    assert!(std::fs::read(dir.join("there/back.bin")).unwrap() == big);
+    let (code, _, _) = run_plain(&env, &["cp", "-r", &format!("db:{}", at("there/tree")), &at("here/tree2")]);
+    assert_eq!((code, std::fs::read_to_string(dir.join("here/tree2/a.txt")).unwrap().as_str()), (0, "a"));
+
+    // Nothing of any of it is left lying about, and no server was needed.
+    for d in ["here", "there"] {
+        assert!(std::fs::read_dir(dir.join(d)).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".peermux-")));
+    }
+    assert!(!env.dir.join("rt/default.sock").exists());
+    // Bad targets and too few paths are refused before anything runs.
+    let (code, _, err) = run_plain(&env, &["cp", "a;b:x", &at("here")]);
+    assert!(code == 1 && err.contains("invalid host"), "{err}");
+    assert_ne!(run_plain(&env, &["cp", &at("here/big.bin")]).0, 0);
+}
+
+#[test]
+fn files_are_sent_and_got_from_inside() {
+    let env = Env::new("");
+    env.touch("known.alpha");
+    let dir = env.dir.join("files");
+    std::fs::create_dir_all(dir.join("there")).unwrap();
+    std::fs::write(dir.join("notes.txt"), "notes\n").unwrap();
+    let at = |p: &str| dir.join(p).to_string_lossy().into_owned();
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // In a pane on this machine there is nothing to send.
+    c.send(&format!("{PREFIX}U{} {}\r", at("notes.txt"), at("there")));
+    c.wait_for("this pane is on this machine");
+    // To the host of the focused pane, and back under another name.
+    c.send(&format!("{PREFIX}:new-window alpha\r"));
+    c.wait_for("▸1 alpha");
+    c.send(&format!("{PREFIX}U{} {}\r", at("notes.txt"), at("there")));
+    c.wait_for(&format!("copied to alpha:{} (6 B)", at("there/notes.txt")));
+    assert_eq!(std::fs::read_to_string(dir.join("there/notes.txt")).unwrap(), "notes\n");
+    c.send(&format!("{PREFIX}D{} {}\r", at("there/notes.txt"), at("back.txt")));
+    c.wait_for(&format!("copied to {} (6 B)", at("back.txt")));
+    assert_eq!(std::fs::read_to_string(dir.join("back.txt")).unwrap(), "notes\n");
+    // Why not is said the same way.
+    c.send(&format!("{PREFIX}D{} {}\r", at("there/notes.txt"), at("back.txt")));
+    c.wait_for("is already there: add -f to replace it");
+    c.send(&format!("{PREFIX}D{}\r", at("there/none")));
+    c.wait_for("no such file or directory");
+}
+
+#[test]
 fn tabs_opened_and_driven_from_outside() {
     let env = Env::new("");
     env.touch("known.alpha");
@@ -1042,7 +1138,7 @@ fn mcp_server_over_pipes() {
         serde_json::json!({ "protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": { "name": "test", "version": "0" } }),
     );
     assert_eq!((a["result"]["protocolVersion"].as_str(), a["result"]["serverInfo"]["name"].as_str()), (Some("2025-11-25"), Some("peermux")));
-    assert_eq!(ask("tools/list", serde_json::json!({}))["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(ask("tools/list", serde_json::json!({}))["result"]["tools"].as_array().unwrap().len(), 9);
     let mut tool = |name: &str, args: serde_json::Value| -> (bool, String) {
         let a = ask("tools/call", serde_json::json!({ "name": name, "arguments": args }));
         (a["result"]["isError"].as_bool().unwrap(), a["result"]["content"][0]["text"].as_str().unwrap().to_string())
@@ -1393,6 +1489,61 @@ fn web_ui() {
     ws.send(tungstenite::Message::binary(b"stty size\r".to_vec())).unwrap();
     until(&mut ws, &mut screen, &mut views, &|text, _| text.contains("29 100"));
 
+    // A file to the machine a pane is on, and back: the page's own.
+    let pane = views.last().unwrap()["view"]["pane"].as_u64().unwrap();
+    let files = env.dir.join("web-files");
+    std::fs::create_dir_all(&files).unwrap();
+    let folder = files.to_string_lossy().replace('/', "%2F");
+    let body: String = (0..20_000).map(|i| format!("line {i}\n")).collect();
+    let put = format!("/api/pane/{pane}/file?path={folder}&name=up%20load.txt");
+    let (status, _, said) = http(addr, "POST", &put, &signed_ours, &body);
+    assert!(status == 200 && parsed(&said)["bytes"] == body.len(), "{status} {said}");
+    assert_eq!(std::fs::read_to_string(files.join("up load.txt")).unwrap(), body);
+    // What is there is not replaced unless the page says so.
+    let (status, _, said) = http(addr, "POST", &put, &signed_ours, "other");
+    assert!(status == 409 && said.contains("is already there"), "{status} {said}");
+    assert_eq!(http(addr, "POST", &format!("{put}&force=1"), &signed_ours, "other").0, 200);
+    assert_eq!(std::fs::read_to_string(files.join("up load.txt")).unwrap(), "other");
+    let (status, _, said) = http(addr, "GET", &format!("/api/pane/{pane}/file?path={folder}%2Fup%20load.txt&look=1"), &signed, "");
+    assert!(status == 200 && parsed(&said)["found"]["size"] == 5, "{status} {said}");
+    let (_, _, said) = http(addr, "GET", &format!("/api/pane/{pane}/file?path={folder}%2Fnone&look=1"), &signed, "");
+    assert_eq!(parsed(&said)["found"], serde_json::Value::Null);
+    std::fs::write(files.join("down.txt"), &body).unwrap();
+    let (status, head, got) = http(addr, "GET", &format!("/api/pane/{pane}/file?path={folder}%2Fdown.txt"), &signed, "");
+    assert!(status == 200 && got == body, "{status} {head}");
+    assert!(
+        head.contains("content-disposition: attachment; filename=\"down.txt\"") && head.contains(&format!("content-length: {}", body.len())),
+        "{head}"
+    );
+    let (status, head, _) = http(addr, "GET", &format!("/api/pane/{pane}/file?path={folder}"), &signed, "");
+    assert!(status == 200 && head.contains("content-type: application/x-tar") && head.contains("filename=\"web-files.tar\""), "{head}");
+    // For the browser to save a download by itself the page gets a ticket:
+    // it says what is there, works once, and only from where it was asked.
+    let ask = format!("/api/pane/{pane}/file?path={folder}%2Fdown.txt&ticket=1");
+    let (status, _, said) = http(addr, "POST", &ask, &signed_ours, "");
+    assert!(status == 200 && parsed(&said)["name"] == "down.txt" && parsed(&said)["size"] == body.len(), "{status} {said}");
+    let by = format!("/api/file/{}", parsed(&said)["ticket"].as_str().unwrap());
+    let (status, head, got) = http(addr, "GET", &by, &[("Host", addr)], "");
+    assert!(status == 200 && got == body && head.contains("content-disposition: attachment; filename=\"down.txt\""), "{status} {head}");
+    assert_eq!(http(addr, "GET", &by, &[("Host", addr)], "").0, 404);
+    assert_eq!(http(addr, "GET", &format!("/api/file/{}", "0".repeat(64)), &[("Host", addr)], "").0, 404);
+    let (status, _, said) = http(addr, "POST", &format!("/api/pane/{pane}/file?path={folder}%2Fnone&ticket=1"), &signed_ours, "");
+    assert!(status == 400 && said.contains("no such file or directory"), "{status} {said}");
+    assert_eq!(http(addr, "POST", &ask, &[("Host", addr), ("Origin", origin.as_str())], "").0, 401);
+    // Not a name that leads elsewhere, not a folder that is not there, not
+    // for anyone who is not signed in, not from another site's page.
+    for bad in ["..", "a%2Fb", ""] {
+        assert_eq!(http(addr, "POST", &format!("/api/pane/{pane}/file?path={folder}&name={bad}"), &signed_ours, "x").0, 400, "{bad}");
+    }
+    assert_eq!(http(addr, "POST", &format!("/api/pane/{pane}/file?path={folder}%2Fnone&name=x"), &signed_ours, "x").0, 400);
+    assert_eq!(http(addr, "GET", &format!("/api/pane/{pane}/file?path={folder}%2Fnone"), &signed, "").0, 400);
+    assert_eq!(http(addr, "GET", &format!("/api/pane/99999/file?path={folder}"), &signed, "").0, 404);
+    assert_eq!(http(addr, "GET", &format!("/api/pane/{pane}/file?path={folder}%2Fdown.txt"), &[("Host", addr)], "").0, 401);
+    assert_eq!(http(addr, "POST", &put, &[("Host", addr), ("Origin", origin.as_str())], "x").0, 401);
+    assert_eq!(http(addr, "POST", &put, &[("Host", addr), ("Authorization", bearer.as_str()), ("Origin", "http://evil.example")], "x").0, 403);
+    assert_eq!(http(addr, "POST", &put, &signed, "x").0, 403);
+    assert!(std::fs::read_dir(&files).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with(".peermux-")));
+
     // Panes of outside programs can be read and closed from the page; the
     // user's own cannot, this way.
     let (code, out, err) = run_plain(&env, &["open", "--detached", "alpha"]);
@@ -1636,7 +1787,7 @@ fn list_keys() {
     assert!(!c.text().contains("before-2"), "{}", c.text());
     // Every binding can be read in full, a page at a time.
     let mut seen = c.text();
-    for page in ["rows 23–44 of", "rows 39–60 of"] {
+    for page in ["rows 23–44 of", "rows 41–62 of"] {
         c.send(" ");
         c.wait("the next page", |t| t.contains(page));
         seen = format!("{seen}\n{}", c.text());
@@ -1660,6 +1811,7 @@ fn list_keys() {
         "rename-session …",
         "send-prefix",
         "set-option mouse",
+        "upload …",
         "web",
     ] {
         assert!(seen.lines().any(|l| l.contains(&format!("  {cmd} ")) || l.trim_end().ends_with(&format!("  {cmd}"))), "missing {cmd}:\n{seen}");

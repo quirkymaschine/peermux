@@ -17,6 +17,7 @@ mod run;
 mod server;
 mod ssh;
 mod term;
+mod transfer;
 mod ui;
 mod util;
 mod web;
@@ -172,6 +173,35 @@ enum Cmd {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
+    /// Copy files between this machine and hosts, or from host to host.
+    ///
+    /// A path on a host is written TARGET:PATH, where the target is
+    /// anything a tab accepts (db, user@db:2200, 'bastion>db', +alias); a
+    /// path without a host is on this machine (./a:b for a name with a
+    /// colon). On a host a path that does not start with / is in the home
+    /// directory. If the last path is a directory the copies go into it;
+    /// otherwise it is the new name. What arrives takes its place only
+    /// when all of it is there. Never asks for a password: see --wait-auth.
+    /// Exits 255 if a host could not be reached.
+    Cp {
+        /// Copy directories, with all that is in them (needs tar on both ends).
+        #[arg(short = 'r', long)]
+        recursive: bool,
+        /// Replace a file that is already there; copy into a directory
+        /// that is already there.
+        #[arg(short = 'f', long)]
+        force: bool,
+        /// When a host wants a password or another answer: open it as a
+        /// tab in the running peermux and wait for you to sign in there.
+        #[arg(long)]
+        wait_auth: bool,
+        /// Print one JSON object saying what was copied.
+        #[arg(long)]
+        json: bool,
+        /// What to copy, then where to.
+        #[arg(required = true, num_args = 2.., value_name = "PATH")]
+        paths: Vec<String>,
+    },
     /// List the hosts and aliases you can open.
     ///
     /// The aliases you saved and the hosts of your SSH config.
@@ -305,6 +335,10 @@ async fn main() {
             Err(e) => Err(e),
         },
         Cmd::Run { target, command, timeout, wait_auth, json } => match run::cli(&cli.name, &target, &command, timeout, wait_auth, json).await {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
+        Cmd::Cp { recursive, force, wait_auth, json, paths } => match transfer::cli(&cli.name, &paths, recursive, force, wait_auth, json).await {
             Ok(code) => std::process::exit(code),
             Err(e) => Err(e),
         },

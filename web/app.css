@@ -81,6 +81,7 @@ main { flex: 1; min-height: 0; }
 #ask { max-width: min(28em, calc(100vw - 2em)); padding: 1em 1.2em; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; }
 #ask::backdrop { background: #0008; }
 #ask p { margin: 0 0 1em; }
+#ask input { width: 100%; box-sizing: border-box; margin: 0 0 1em; }
 #ask .row { display: flex; justify-content: flex-end; gap: 0.5em; padding: 0; border: 0; }
 #ask button { padding: 0.5em 1em; }
 #keys { display: flex; gap: 0.25em; overflow-x: auto; padding: 0.3em; background: var(--bar); scrollbar-width: none; }

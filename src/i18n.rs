@@ -522,6 +522,7 @@ mod tests {
             include_str!("server.rs"),
             include_str!("ssh.rs"),
             include_str!("term.rs"),
+            include_str!("transfer.rs"),
             include_str!("ui.rs"),
             include_str!("util.rs"),
         ];

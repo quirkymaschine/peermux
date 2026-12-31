@@ -220,6 +220,7 @@
     });
     touchMouse($("screen"));
     paneMenu($("screen"));
+    filesDrop($("screen"));
     term.onBinary((d) => send(Uint8Array.from(d, (c) => c.charCodeAt(0))));
     term.onResize(({ rows, cols }) => send(JSON.stringify({ type: "resize", rows, cols })));
     // Once the room has stopped changing: every new size is a resize for
@@ -450,11 +451,14 @@
   }
 
   // A question in a box of its own: `label` does it, Cancel and Esc do not.
-  function ask(text, label, act) {
+  function ask(text, label, act, otherwise) {
     const box = $("ask");
+    // Esc closes it as Cancel does.
+    box.oncancel = () => { if (otherwise) otherwise(); };
     const done = (yes) => {
       box.close();
       if (yes) act();
+      else if (otherwise) otherwise();
     };
     box.replaceChildren(
       el("p", { textContent: text }),
@@ -465,6 +469,119 @@
     );
     if (box.open) box.close();
     box.showModal();
+  }
+
+  // ---- files -------------------------------------------------------------
+
+  const fill = (text, vars) => String(text).replace(/\{(\w+)\}/g, (all, k) => (k in vars ? vars[k] : all));
+  const enc = encodeURIComponent;
+  const fileUrl = (pane, path, more) => `/api/pane/${pane}/file?path=${enc(path)}${more || ""}`;
+  let lastFolder = "";
+
+  // A question with a line to type the answer on.
+  function askText(text, value, label, act) {
+    const box = $("ask");
+    box.oncancel = null;
+    const done = (yes) => {
+      box.close();
+      if (yes) act(input.value);
+    };
+    const input = el("input", {
+      type: "text", value, autocapitalize: "off", spellcheck: false,
+      on: { keydown: (e) => { if (e.key === "Enter") { e.preventDefault(); done(true); } } },
+    });
+    input.setAttribute("aria-label", text);
+    box.replaceChildren(
+      el("p", { textContent: text }),
+      input,
+      el("div", { class: "row" },
+        el("button", { type: "button", textContent: S.cancel, on: { click: () => done(false) } }),
+        el("button", { type: "button", textContent: label, on: { click: () => done(true) } }),
+      ),
+    );
+    if (box.open) box.close();
+    box.showModal();
+    input.focus();
+  }
+
+  // One file into a folder on the machine the pane is on. The browser
+  // sends it as it is read, and says how far it is.
+  function sendFile(pane, file, folder, force) {
+    return new Promise((resolve) => {
+      const x = new XMLHttpRequest();
+      x.open("POST", fileUrl(pane, folder, `&name=${enc(file.name)}${force ? "&force=1" : ""}`));
+      x.setRequestHeader("authorization", `Bearer ${who()}`);
+      x.upload.onprogress = (e) => {
+        if (e.lengthComputable && e.total) notice(fill(S.sending, { name: file.name, percent: Math.floor((e.loaded * 100) / e.total) }), "info");
+      };
+      x.onload = () => {
+        let data = {};
+        try { data = JSON.parse(x.responseText); } catch (_) { /* not ours */ }
+        if (x.status === 200) notice(fill(S.sent, { to: data.to }), "info");
+        else if (x.status === 401) { localStorage.removeItem(KEY); signInForm(S.ran_out); }
+        else if (x.status === 409 && !force) return ask(fill(S.replace_ask, { name: file.name }), S.replace, () => sendFile(pane, file, folder, true).then(resolve));
+        else notice(data.error || fill(S.send_failed, { name: file.name }));
+        resolve();
+      };
+      x.onerror = () => { notice(fill(S.send_failed, { name: file.name })); resolve(); };
+      x.send(file);
+    });
+  }
+
+  // Files the user chose or dropped: asked where to, then one after another.
+  function sendFiles(files) {
+    if (!files.length || !view || view.pane == null) return;
+    const pane = view.pane;
+    askText(fill(S.send_ask, { host: view.host }), lastFolder, S.send, async (folder) => {
+      lastFolder = folder.trim();
+      for (const file of files) {
+        // What is there is not replaced without a word.
+        const at = lastFolder ? `${lastFolder.replace(/\/+$/, "")}/${file.name}` : file.name;
+        let there = false;
+        try { there = !!(await api("GET", fileUrl(pane, at, "&look=1"))).found; } catch (e) {
+          if (e.status === 401) return signInForm(S.ran_out);
+        }
+        if (there) await new Promise((next) => ask(fill(S.replace_ask, { name: file.name }), S.replace, () => sendFile(pane, file, lastFolder, true).then(next), next));
+        else await sendFile(pane, file, lastFolder, false);
+      }
+      term.focus();
+    });
+  }
+
+  // Files dropped on the terminal go to the pane that has the focus.
+  function filesDrop(box) {
+    const files = (e) => e.dataTransfer && [...e.dataTransfer.types].includes("Files");
+    box.addEventListener("dragover", (e) => { if (files(e)) e.preventDefault(); });
+    box.addEventListener("drop", (e) => {
+      if (!files(e)) return;
+      e.preventDefault();
+      sendFiles([...e.dataTransfer.files]);
+    });
+  }
+
+  function pickFiles() {
+    const input = el("input", { type: "file", multiple: true, on: { change: () => sendFiles([...input.files]) } });
+    input.click();
+  }
+
+  // A file from the machine the pane is on, saved by the browser as it
+  // comes: the page asks for a ticket, and the browser fetches by it. A
+  // folder comes as a tar.
+  async function getFile(path) {
+    path = path.trim();
+    if (!path || !view || view.pane == null) return;
+    try {
+      const got = await api("POST", fileUrl(view.pane, path, "&ticket=1"));
+      const a = el("a", { href: `/api/file/${got.ticket}`, download: got.name, hidden: true });
+      document.body.append(a);
+      a.click();
+      a.remove();
+      notice(fill(S.got, { name: got.name }), "info");
+    } catch (e) {
+      if (e.status === 401) return signInForm(S.ran_out);
+      notice(e.message || fill(S.get_failed, { name: path }));
+    }
+    term.focus();
   }
 
   // The menu of a pane: on a right-click, or a finger held still. Shift
@@ -498,6 +615,9 @@
           term.focus();
           try { paste(await navigator.clipboard.readText()); } catch (_) { notice(S.no_paste); }
         }),
+        el("hr"),
+        item(S.menu_send, pickFiles),
+        item(S.menu_get, () => askText(fill(S.get_ask, { host: view.host }), "", S.get, getFile)),
         el("hr"),
         item(S.menu_close, () => ask(S.close_pane_ask, S.close, () => { command("kill-pane"); term.focus(); }), "danger"),
       );

@@ -39,6 +39,7 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
 }
 
 /// Waiting for the user: which server to ask, and for how long.
+#[derive(Clone, Copy)]
 pub struct WaitAuth<'a> {
     pub server: &'a str,
     pub patience: Duration,
@@ -67,6 +68,27 @@ async fn signed_in_by_user(route: &Route, hop: &Route, wait: &WaitAuth<'_>) -> R
     }
 }
 
+/// Bring up the shared connections of a route on another machine, without
+/// asking anything unless `wait` says who to ask. Err holds what to tell
+/// the user when a hop cannot be reached without them.
+pub async fn reach(route: &Route, wait: Option<&WaitAuth<'_>>) -> Result<Result<Ssh, String>> {
+    let cfg = Config::load()?;
+    let ssh = Ssh::new(&cfg, &crate::config::runtime_dir()?);
+    if let Err(hop) = ensure_masters(&ssh, route).await {
+        let Some(wait) = wait else {
+            return Ok(Err(msg!("run.unreachable", hop = hop.label())));
+        };
+        if let Err(why) = signed_in_by_user(route, &hop, wait).await {
+            return Ok(Err(why));
+        }
+        // The tab made the shared connections; they are what is used now.
+        if let Err(hop) = ensure_masters(&ssh, route).await {
+            return Ok(Err(msg!("run.unreachable", hop = hop.label())));
+        }
+    }
+    Ok(Ok(ssh))
+}
+
 /// The process that runs `words` on `target`, not yet started. Err holds
 /// what to tell the user when the target cannot be reached without them.
 pub async fn prepare(target: &str, words: &[String], wait: Option<WaitAuth<'_>>) -> Result<Result<tokio::process::Command, String>> {
@@ -77,20 +99,10 @@ pub async fn prepare(target: &str, words: &[String], wait: Option<WaitAuth<'_>>)
         cmd.args(&words[1..]);
         return Ok(Ok(cmd));
     }
-    let cfg = Config::load()?;
-    let ssh = Ssh::new(&cfg, &crate::config::runtime_dir()?);
-    if let Err(hop) = ensure_masters(&ssh, &route).await {
-        let Some(wait) = wait else {
-            return Ok(Err(msg!("run.unreachable", hop = hop.label())));
-        };
-        if let Err(why) = signed_in_by_user(&route, &hop, &wait).await {
-            return Ok(Err(why));
-        }
-        // The tab made the shared connections; they are what is used now.
-        if let Err(hop) = ensure_masters(&ssh, &route).await {
-            return Ok(Err(msg!("run.unreachable", hop = hop.label())));
-        }
-    }
+    let ssh = match reach(&route, wait.as_ref()).await? {
+        Ok(ssh) => ssh,
+        Err(why) => return Ok(Err(why)),
+    };
     let argv = ssh.exec(&route, &remote_line(words));
     let mut cmd = tokio::process::Command::new(&argv[0]);
     cmd.args(&argv[1..]);

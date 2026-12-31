@@ -319,6 +319,51 @@ pub struct Opts {
     /// web` for it: one at a terminal of this machine. None for the web
     /// page's own clients, over SSH, and inside a pane.
     pub web: Option<String>,
+    /// The server's name, for looking up where a pane is.
+    pub server: String,
+}
+
+/// News of a copy asked for in this client.
+enum XferNews {
+    At(String, u64, Option<u64>),
+    Done(Result<String, String>),
+}
+
+/// Where a download goes when it is not said: the user's downloads, if
+/// they have such a directory.
+fn downloads() -> String {
+    let there = std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join("Downloads")).is_some_and(|d| d.is_dir());
+    if there { "~/Downloads".into() } else { "~".into() }
+}
+
+/// Copy between this machine and a pane's host, saying how far it is.
+async fn transfer(server: String, x: crate::ui::Xfer, news: mpsc::UnboundedSender<XferNews>) {
+    use crate::transfer::{Endpoint, Opts, copy, size};
+    let said = news.clone();
+    let mut last = std::time::Instant::now() - Duration::from_secs(1);
+    let mut progress = move |name: &str, done: u64, total: Option<u64>| {
+        if last.elapsed() >= Duration::from_millis(200) || total == Some(done) {
+            last = std::time::Instant::now();
+            let _ = said.send(XferNews::At(name.to_string(), done, total));
+        }
+    };
+    let result = async {
+        let tree = crate::control::tree(&server).await?;
+        let pane = tree.iter().flat_map(|s| &s.windows).flat_map(|w| &w.panes).find(|p| p.id == x.pane);
+        let Some(route) = pane.map(|p| crate::route::Route(p.route.clone())).filter(|r| !r.is_local()) else { fail!("ui.transfer.local") };
+        let here = |path: String| Endpoint { route: crate::route::Route::local(), path };
+        let there = |path: String| Endpoint { route: route.clone(), path };
+        let (from, to) = match x.up {
+            true => (here(x.from), there(x.to.unwrap_or_default())),
+            false => (there(x.from), here(x.to.unwrap_or_else(downloads))),
+        };
+        let opts = Opts { recursive: x.recursive, force: x.force, ..Default::default() };
+        let copied = copy(&[from], &to, &opts, &mut progress).await?;
+        let done = copied.first().ok_or_else(|| err!("cp.usage"))?;
+        Ok(msg!("ui.transfer.done", to = &done.to, size = size(done.bytes)))
+    }
+    .await;
+    let _ = news.send(XferNews::Done(result.map_err(|e: anyhow::Error| e.to_string())));
 }
 
 /// Do what the panel asked of `peermux web`, and say how it stands then.
@@ -525,7 +570,17 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
     // in from yet another place.
     let far = info.peermux || ["SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"].iter().any(|v| std::env::var_os(v).is_some());
     let web = (!far).then(|| name.to_string());
-    let opts = Opts { kitty: info.kitty, welcome: welcome && cfg.welcome, hints: cfg.hints, summary: false, rows, cols, session, web };
+    let opts = Opts {
+        kitty: info.kitty,
+        welcome: welcome && cfg.welcome,
+        hints: cfg.hints,
+        summary: false,
+        rows,
+        cols,
+        session,
+        web,
+        server: name.to_string(),
+    };
     let bye = drive(&cfg, stream, in_rx, &mut sink, opts).await;
     drop(restore);
     println!("{}", bye?);
@@ -586,6 +641,8 @@ pub async fn drive(
     let mut summary = serde_json::Value::Null;
     let mut scanner = Scanner::default();
     let mut effects = Vec::new();
+    let (xfer_tx, mut xfer_rx) = mpsc::unbounded_channel::<XferNews>();
+    let mut xfer_up = true;
     let mut repeat_seq = ui.repeat_seq;
     let mut repeat_until = tokio::time::Instant::now();
     let mut bye;
@@ -629,6 +686,10 @@ pub async fn drive(
                     }
                 }
             }
+            Some(news) = xfer_rx.recv() => match news {
+                XferNews::At(name, done, total) => ui.transfer_at(xfer_up, &name, done, total),
+                XferNews::Done(result) => ui.transfer_done(result),
+            },
             _ = tokio::time::sleep_until(repeat_until), if ui.mode == Mode::Repeat => ui.end_repeat(),
             // The passphrase changes with each sign-in, and browsers come
             // and go: the open panel follows; without it, a look now and
@@ -648,6 +709,10 @@ pub async fn drive(
             match e {
                 Effect::Send(m) => write_frame(&mut wr, &m).await?,
                 Effect::Copy(text) => sink(Out::Copy(text))?,
+                Effect::Transfer(x) => {
+                    xfer_up = x.up;
+                    tokio::spawn(transfer(opts.server.clone(), x, xfer_tx.clone()));
+                }
                 Effect::Web(did) => {
                     if let Some(server) = &opts.web {
                         ui.web_result(did, web_do(server, did).await);
@@ -703,7 +768,13 @@ pub async fn drive(
             // Whether the focused pane's program has the mouse: then a
             // right-click is its own, not a menu's.
             let grabbed = ui.focused_screen().is_some_and(|s| s.mouse_protocol_mode() != MouseProtocolMode::None);
-            let now = serde_json::json!({ "session": v.session, "sessions": sessions, "windows": windows, "zoomed": v.zoomed, "selecting": selecting, "grabbed": grabbed });
+            // Which pane has the focus and where it is: files go there.
+            let host = match ui.focused() {
+                Some(p) if p.state == "local" => msg!("web.ui.host_local"),
+                Some(p) => p.label.clone(),
+                None => String::new(),
+            };
+            let now = serde_json::json!({ "session": v.session, "sessions": sessions, "windows": windows, "zoomed": v.zoomed, "selecting": selecting, "grabbed": grabbed, "pane": v.focus, "host": host });
             if now != summary {
                 summary = now.clone();
                 sink(Out::View(now))?;
@@ -999,6 +1070,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 (Mode::Prefix, _) => Some((format!(" {} ", ui.prefix_name), chip)),
                 (Mode::Repeat, _) => Some((format!(" {}… ", ui.prefix_name), chip)),
                 (Mode::Copy(_), Some(s)) => Some((format!(" {} ", msg!("bar.copy", offset = s.scrollback(), total = s.scrollback_len())), warn)),
+                _ if ui.transfer.is_some() => Some((format!(" {} ", ui.transfer.as_deref().unwrap_or("")), warn)),
                 _ if ui.view.zoomed => Some((format!(" {} ", msg!("bar.zoom")), warn)),
                 _ => None,
             };

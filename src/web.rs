@@ -22,8 +22,8 @@ use crate::proto::SessionReq;
 use crate::server::socket_path;
 use anyhow::{Context, Result, anyhow};
 use futures_util::{SinkExt, StreamExt};
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::body::{Bytes, Incoming};
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
+use hyper::body::{Bytes, Frame, Incoming};
 use hyper::header::{self, HeaderName, HeaderValue};
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
@@ -95,6 +95,19 @@ struct Signed {
     alive: tokio::sync::watch::Sender<()>,
 }
 
+/// A download the page asked for, for the browser to fetch by itself.
+struct Ticket {
+    id: String,
+    /// Only for the address that asked.
+    from: IpAddr,
+    made: Instant,
+    end: crate::transfer::Endpoint,
+}
+
+/// How long a ticket is good for, and how many may wait.
+const TICKET_LIFE: Duration = Duration::from_secs(60);
+const TICKETS_MAX: usize = 32;
+
 struct State {
     /// The peermux server's name (`-L`).
     server: String,
@@ -105,6 +118,8 @@ struct State {
     /// How long a passphrase and a sign-in last, in seconds; None for ever.
     life: Option<u64>,
     sessions: Mutex<Vec<Signed>>,
+    /// Downloads asked for and not yet fetched.
+    tickets: Mutex<Vec<Ticket>>,
     next: Mutex<u64>,
     fails: Mutex<VecDeque<(Instant, IpAddr)>>,
     /// The passphrase last printed, so each is printed once.
@@ -268,7 +283,13 @@ fn pass_line(pass: &Pass, life: Option<u64>) -> String {
 
 /// A request turned down: the status and why.
 struct Refuse(StatusCode, String);
-type Reply = Result<Response<Full<Bytes>>, Refuse>;
+/// What is sent back: all at hand, or a file as it comes.
+type Body = http_body_util::combinators::UnsyncBoxBody<Bytes, std::io::Error>;
+type Reply = Result<Response<Body>, Refuse>;
+
+fn whole(body: impl Into<Bytes>) -> Body {
+    Full::new(body.into()).map_err(|never| match never {}).boxed_unsync()
+}
 
 fn refuse<T>(code: StatusCode, why: String) -> Result<T, Refuse> {
     Err(Refuse(code, why))
@@ -278,14 +299,14 @@ fn bad(e: anyhow::Error) -> Refuse {
     Refuse(StatusCode::BAD_REQUEST, e.to_string())
 }
 
-fn reply(code: StatusCode, kind: &'static str, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
-    let mut r = Response::new(Full::new(body.into()));
+fn reply(code: StatusCode, kind: &'static str, body: impl Into<Bytes>) -> Response<Body> {
+    let mut r = Response::new(whole(body));
     *r.status_mut() = code;
     r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
     r
 }
 
-fn json_reply(code: StatusCode, v: &Value) -> Response<Full<Bytes>> {
+fn json_reply(code: StatusCode, v: &Value) -> Response<Body> {
     reply(code, "application/json", v.to_string())
 }
 
@@ -506,6 +527,15 @@ impl State {
         Ok(json_reply(StatusCode::OK, &signed_json(&new, until, self.life)))
     }
 
+    /// Use up a ticket: where its download is, if it is one this address
+    /// was given not long ago. It works once.
+    fn ticket_used(&self, id: &str, from: IpAddr) -> Option<crate::transfer::Endpoint> {
+        let mut tickets = self.tickets.lock().unwrap();
+        tickets.retain(|t| t.made.elapsed() < TICKET_LIFE);
+        let at = tickets.iter().position(|t| same(&t.id, id) && t.from == from)?;
+        Some(tickets.remove(at).end)
+    }
+
     /// End sign-ins: one by its number, or all. How many ended.
     fn sign_out(&self, which: Option<u64>) -> usize {
         let mut sessions = self.sessions.lock().unwrap();
@@ -558,6 +588,20 @@ fn strings() -> Value {
         ("menu_copy", msg!("web.ui.menu_copy")),
         ("menu_paste", msg!("web.ui.menu_paste")),
         ("menu_close", msg!("web.ui.menu_close")),
+        ("menu_send", msg!("web.ui.menu_send")),
+        ("menu_get", msg!("web.ui.menu_get")),
+        // The page puts the names where the braces are.
+        ("send_ask", msg!("web.ui.send_ask", host = "{host}")),
+        ("get_ask", msg!("web.ui.get_ask", host = "{host}")),
+        ("send", msg!("web.ui.send")),
+        ("get", msg!("web.ui.get")),
+        ("sending", msg!("web.ui.sending", name = "{name}", percent = "{percent}")),
+        ("sent", msg!("web.ui.sent", to = "{to}")),
+        ("send_failed", msg!("web.ui.send_failed", name = "{name}")),
+        ("got", msg!("web.ui.got", name = "{name}")),
+        ("get_failed", msg!("web.ui.get_failed", name = "{name}")),
+        ("replace_ask", msg!("web.ui.replace_ask", name = "{name}")),
+        ("replace", msg!("web.ui.replace")),
         ("key_paste", msg!("web.ui.key_paste")),
         ("key_prefix", msg!("web.ui.key_prefix")),
         ("key_split", msg!("web.ui.key_split")),
@@ -682,8 +726,26 @@ async fn route(st: &Arc<State>, from: IpAddr, req: Request<Incoming>) -> Reply {
     if method == Method::GET && path == "/ws" {
         return upgrade(st, from, req);
     }
+    // A download the page asked for a moment ago: the browser fetches it
+    // itself, and cannot say who it is other than by the ticket.
+    if let (&Method::GET, Some(ticket)) = (&method, path.strip_prefix("/api/file/")) {
+        let Some(end) = st.ticket_used(ticket, from) else { return refuse(StatusCode::NOT_FOUND, msg!("web.not_found")) };
+        return send(&end).await;
+    }
     if !st.signed_in(&req, from) {
         return refuse(StatusCode::UNAUTHORIZED, msg!("web.needs_login"));
+    }
+    // A file on the machine a pane is on: sent there, or got from there.
+    if let Some(pane) = path.strip_prefix("/api/pane/").and_then(|p| p.strip_suffix("/file")) {
+        let pane = crate::control::parse_pane(pane).map_err(bad)?;
+        return match method {
+            Method::GET => download(st, pane, req.uri().query().unwrap_or("")).await,
+            Method::POST if query_value(req.uri().query().unwrap_or(""), "ticket").is_some() => {
+                ticket(st, from, pane, req.uri().query().unwrap_or("")).await
+            }
+            Method::POST => upload(st, pane, req).await,
+            _ => refuse(StatusCode::NOT_FOUND, msg!("web.not_found")),
+        };
     }
     let pane = path.strip_prefix("/api/pane/").map(crate::control::parse_pane);
     match (method, path.as_str(), pane) {
@@ -704,7 +766,136 @@ async fn route(st: &Arc<State>, from: IpAddr, req: Request<Incoming>) -> Reply {
     }
 }
 
-async fn handle(st: Arc<State>, from: IpAddr, req: Request<Incoming>) -> Response<Full<Bytes>> {
+/// A path the page names: nothing in it that is not a path's.
+fn path_ok(path: &str) -> bool {
+    path.len() <= 4096 && !path.chars().any(char::is_control)
+}
+
+/// A file's name the page gives: one name, not a way to somewhere else.
+fn name_ok(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 255 && name != "." && name != ".." && !name.contains('/') && !name.chars().any(char::is_control)
+}
+
+/// `path` on the machine a pane is on. There, and here too, a path that
+/// does not say otherwise starts from the home directory.
+async fn place(st: &State, pane: crate::proto::PaneId, path: &str) -> Result<crate::transfer::Endpoint, Refuse> {
+    if !path_ok(path) {
+        return refuse(StatusCode::BAD_REQUEST, msg!("web.bad_request"));
+    }
+    let tree = crate::control::tree(&st.server).await.map_err(bad)?;
+    let Some(found) = tree.iter().flat_map(|s| &s.windows).flat_map(|w| &w.panes).find(|p| p.id == pane) else {
+        return refuse(StatusCode::NOT_FOUND, msg!("web.not_found"));
+    };
+    let route = crate::route::Route(found.route.clone());
+    let path = if route.is_local() && !path.starts_with(['/', '~']) { format!("~/{path}") } else { path.to_string() };
+    Ok(crate::transfer::Endpoint { route, path })
+}
+
+/// A name for the header that says what a download is called: what a
+/// header can hold, and nothing that ends the quotes around it.
+fn header_name(name: &str) -> String {
+    name.chars().map(|c| if c.is_ascii_graphic() && c != '"' && c != '\\' || c == ' ' { c } else { '_' }).collect()
+}
+
+/// What is at a place, as the page is told it.
+fn found_json(f: &crate::transfer::Found) -> Value {
+    json!({ "directory": f.directory, "size": f.size, "name": if f.directory { format!("{}.tar", f.name) } else { f.name.clone() } })
+}
+
+/// A file from the machine a pane is on, as it comes; a directory as a
+/// tar. With `look`, only what is there.
+async fn download(st: &State, pane: crate::proto::PaneId, query: &str) -> Reply {
+    let end = place(st, pane, &query_value(query, "path").unwrap_or_default()).await?;
+    if query_value(query, "look").is_some() {
+        let found = crate::transfer::look(&end, None).await.map_err(bad)?;
+        return Ok(json_reply(StatusCode::OK, &json!({ "found": found.as_ref().map(found_json) })));
+    }
+    send(&end).await
+}
+
+/// A ticket for one download of what is at a place, for the browser to
+/// fetch by itself and save as it comes. Why not, if there is nothing to
+/// download, is said here, where the page can show it.
+async fn ticket(st: &State, from: IpAddr, pane: crate::proto::PaneId, query: &str) -> Reply {
+    let end = place(st, pane, &query_value(query, "path").unwrap_or_default()).await?;
+    let Some(found) = crate::transfer::look(&end, None).await.map_err(bad)? else {
+        return refuse(StatusCode::BAD_REQUEST, msg!("cp.no_such", path = end.shown()));
+    };
+    let id = random_hex().map_err(inner)?;
+    let mut tickets = st.tickets.lock().unwrap();
+    let now = Instant::now();
+    tickets.retain(|t| now.duration_since(t.made) < TICKET_LIFE);
+    if tickets.len() >= TICKETS_MAX {
+        tickets.remove(0);
+    }
+    tickets.push(Ticket { id: id.clone(), from, made: now, end });
+    let mut said = found_json(&found);
+    said["ticket"] = json!(id);
+    Ok(json_reply(StatusCode::OK, &said))
+}
+
+/// What is at a place, sent as it comes; a directory as a tar.
+async fn send(end: &crate::transfer::Endpoint) -> Reply {
+    use tokio::io::AsyncReadExt;
+    let crate::transfer::Opened { found, bytes, sender } = crate::transfer::open(end, true, None).await.map_err(bad)?;
+    // What ends early is an error to the browser, not a shorter file.
+    let stream = futures_util::stream::unfold(Some((bytes, sender)), |state| async move {
+        let (mut bytes, sender) = state?;
+        let mut buf = vec![0u8; 64 * 1024];
+        match bytes.read(&mut buf).await {
+            Ok(0) => match sender.ended().await {
+                Ok(()) => None,
+                Err(e) => Some((Err(std::io::Error::other(e.to_string())), None)),
+            },
+            Ok(n) => {
+                buf.truncate(n);
+                Some((Ok(Frame::data(Bytes::from(buf))), Some((bytes, sender))))
+            }
+            Err(e) => Some((Err(e), None)),
+        }
+    });
+    let mut r = Response::new(StreamBody::new(stream).boxed_unsync());
+    let (kind, name) =
+        if found.directory { ("application/x-tar", format!("{}.tar", found.name)) } else { ("application/octet-stream", found.name.clone()) };
+    r.headers_mut().insert(header::CONTENT_TYPE, HeaderValue::from_static(kind));
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{}\"", header_name(&name))) {
+        r.headers_mut().insert(header::CONTENT_DISPOSITION, v);
+    }
+    if let Some(size) = found.size {
+        r.headers_mut().insert(header::CONTENT_LENGTH, HeaderValue::from(size));
+    }
+    Ok(r)
+}
+
+/// The request's body becomes a file in a directory on the machine a pane
+/// is on. It is not kept here on the way: as much as the other end takes.
+async fn upload(st: &State, pane: crate::proto::PaneId, req: Request<Incoming>) -> Reply {
+    let query = req.uri().query().unwrap_or("").to_string();
+    let Some(name) = query_value(&query, "name").filter(|n| name_ok(n)) else { return refuse(StatusCode::BAD_REQUEST, msg!("web.bad_request")) };
+    let end = place(st, pane, &query_value(&query, "path").unwrap_or_default()).await?;
+    let total = header_str(&req, header::CONTENT_LENGTH).and_then(|l| l.parse().ok());
+    let opts = crate::transfer::Opts { force: query_value(&query, "force").as_deref() == Some("1"), ..Default::default() };
+    let (mut pipe, bytes) = tokio::io::duplex(64 * 1024);
+    let mut body = req.into_body();
+    let feed = tokio::spawn(async move {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| anyhow!(msg!("web.upload_cut")))?;
+            if let Ok(data) = frame.into_data() {
+                pipe.write_all(&data).await?;
+            }
+        }
+        pipe.shutdown().await?;
+        Ok::<_, anyhow::Error>(())
+    });
+    let sent = async { feed.await.map_err(|_| anyhow!(msg!("web.upload_cut")))? };
+    match crate::transfer::put(bytes, sent, &name, total, &end, &opts, &mut |_, _, _| {}).await {
+        Ok((bytes, to)) => Ok(json_reply(StatusCode::OK, &json!({ "to": to, "bytes": bytes }))),
+        Err(e) if e.is::<crate::transfer::Exists>() => refuse(StatusCode::CONFLICT, e.to_string()),
+        Err(e) => Err(bad(e)),
+    }
+}
+
+async fn handle(st: Arc<State>, from: IpAddr, req: Request<Incoming>) -> Response<Body> {
     let mut r = match route(&st, from, req).await {
         Ok(r) => r,
         Err(Refuse(code, why)) => json_reply(code, &json!({ "error": why })),
@@ -739,7 +930,7 @@ fn upgrade(st: &Arc<State>, from: IpAddr, req: Request<Incoming>) -> Reply {
         let ws = WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(limits)).await;
         terminal(&st, from, ws, &query).await;
     });
-    let mut r = Response::new(Full::new(Bytes::new()));
+    let mut r = Response::new(whole(Bytes::new()));
     *r.status_mut() = StatusCode::SWITCHING_PROTOCOLS;
     r.headers_mut().insert(header::CONNECTION, HeaderValue::from_static("Upgrade"));
     r.headers_mut().insert(header::UPGRADE, HeaderValue::from_static("websocket"));
@@ -854,7 +1045,7 @@ where
         };
         // The page has its own start page for what the welcome screen offers.
         // Not a client that may start or steer this very server.
-        let opts = Opts { kitty: false, welcome: false, hints, summary: true, rows, cols, session, web: None };
+        let opts = Opts { kitty: false, welcome: false, hints, summary: true, rows, cols, session, web: None, server: st.server.clone() };
         client::drive(&cfg, stream, in_rx, &mut sink, opts).await
     };
     let last = tokio::select! {
@@ -1165,6 +1356,7 @@ pub async fn serve(server: &str, listen: Option<String>, background: bool) -> Re
         words: cfg.web.passphrase_words,
         life,
         sessions: Mutex::default(),
+        tickets: Mutex::default(),
         next: Mutex::default(),
         fails: Mutex::default(),
         shown: Mutex::default(),
@@ -1310,6 +1502,7 @@ mod tests {
             words: 8,
             life,
             sessions: Mutex::default(),
+            tickets: Mutex::default(),
             next: Mutex::default(),
             fails: Mutex::default(),
             shown: Mutex::default(),

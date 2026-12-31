@@ -197,6 +197,19 @@ pub enum Effect {
     /// Text for the clipboard.
     Copy(String),
     Web(WebDo),
+    Transfer(Xfer),
+}
+
+/// A copy between this machine and a pane's host, asked for in the client.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Xfer {
+    pub pane: PaneId,
+    /// From here to there.
+    pub up: bool,
+    pub recursive: bool,
+    pub force: bool,
+    pub from: String,
+    pub to: Option<String>,
 }
 
 pub struct Ui {
@@ -235,6 +248,8 @@ pub struct Ui {
     pub view: View,
     pub parsers: HashMap<PaneId, Mirror>,
     pub message: Option<String>,
+    /// A copy that is going, as the status bar says it.
+    pub transfer: Option<String>,
     confirms: VecDeque<(u64, String)>,
     /// This client sits at a terminal of this machine: not the web page's,
     /// not reached over SSH, not inside a pane. Only such a one may start
@@ -313,6 +328,7 @@ impl Ui {
             view: View::default(),
             parsers: HashMap::new(),
             message: None,
+            transfer: None,
             confirms: VecDeque::new(),
             local: true,
             web_running: None,
@@ -357,6 +373,7 @@ impl Ui {
                     self.hint_for(&["S"], "", msg!("hint.ssh")),
                     self.hint_for(&["F"], "", msg!("hint.ssh_here")),
                     self.hint_for(&["A"], "", msg!("hint.save_alias")).filter(|_| remote),
+                    self.hint_for(&["U", "D"], " ", msg!("hint.files")).filter(|_| remote),
                     self.hint_for(&["%", "\""], " ", msg!("hint.split")),
                     self.hint_for(&["Left", "Up", "Down", "Right"], "", msg!("hint.pane")),
                     self.hint_for(&["n", "p"], " ", msg!("hint.next_prev")),
@@ -494,6 +511,8 @@ impl Ui {
     pub fn key_list(&self) -> Vec<(String, String, String)> {
         let show = |cmd: &String| match command::parse_str(cmd) {
             Ok(Command::CommandPrompt { template: Some(t), .. }) => t.replace("'%%'", "…").replace("%%", "…"),
+            // A command that is typed as far as its name.
+            Ok(Command::CommandPrompt { template: None, initial: Some(typed), .. }) => format!("{} …", typed.trim()),
             Ok(Command::ConfirmBefore { command, .. }) => format!("{} ?", command.join(" ")),
             Ok(Command::SaveAlias { name: None, .. }) => format!("{cmd} …"),
             _ => cmd.clone(),
@@ -855,6 +874,22 @@ impl Ui {
         Some(msg!("ui.ask_notice", question = question, prefix = &self.prefix_name))
     }
 
+    /// How far the copy is that was asked for with `Effect::Transfer`.
+    pub fn transfer_at(&mut self, up: bool, name: &str, done: u64, total: Option<u64>) {
+        let arrow = if up { "↑" } else { "↓" };
+        let name: String = name.chars().filter(|c| !c.is_control()).take(24).collect();
+        self.transfer = Some(match total {
+            Some(t) if t > 0 => format!("{arrow} {name} {}%", done.min(t) * 100 / t),
+            _ => format!("{arrow} {name} {}", crate::transfer::size(done)),
+        });
+    }
+
+    /// What came of it: where the copy is now, or why there is none.
+    pub fn transfer_done(&mut self, result: Result<String, String>) {
+        self.transfer = None;
+        self.message = Some(result.unwrap_or_else(|why| why));
+    }
+
     /// Press the prefix, whichever key it is now.
     pub fn press_prefix(&mut self, out: &mut Vec<Effect>) {
         let prefix = self.prefix.clone();
@@ -945,6 +980,17 @@ impl Ui {
                 self.mouse_on = value.unwrap_or(!self.mouse_on);
                 self.press = None;
                 self.message = Some(if self.mouse_on { msg!("ui.mouse_on") } else { msg!("ui.mouse_off") });
+            }
+            Command::Transfer { up, recursive, force, from, to } => {
+                // Between this machine and itself there is `cp`.
+                if self.focused().is_none_or(|p| p.state == "local") {
+                    self.message = Some(msg!("ui.transfer.local"));
+                } else if self.transfer.is_some() {
+                    self.message = Some(msg!("ui.transfer.busy"));
+                } else {
+                    self.transfer = Some(if up { "↑".into() } else { "↓".into() });
+                    out.push(Effect::Transfer(Xfer { pane: self.view.focus, up, recursive, force, from, to }));
+                }
             }
             Command::SetPrefix(Some(key)) => self.set_prefix(&key),
             Command::SetPrefix(None) => self.message = Some(msg!("ui.prefix_is", key = &self.prefix_name)),
@@ -1540,6 +1586,8 @@ fn describe(shown: &str) -> Option<String> {
         "switch-client -n" => msg!("keys.do.next_session"),
         "save-alias …" => msg!("keys.do.save_alias"),
         "send-prefix" => msg!("keys.do.send_prefix"),
+        "upload …" => msg!("keys.do.upload"),
+        "download …" => msg!("keys.do.download"),
         "set-option mouse" => msg!("keys.do.mouse"),
         other if other.strip_prefix("set-option prefix ").or(other.strip_prefix("set prefix ")).is_some_and(|k| !k.contains(' ')) => {
             msg!("keys.do.prefix", key = other.rsplit(' ').next().unwrap_or(""))
@@ -1675,6 +1723,39 @@ mod tests {
         ui.run("set-option prefix C-b", &mut vec![]);
         assert_eq!(ui.bindings, before);
         assert_eq!(feed(&mut ui, &[b"\x02\x02\x01"]), [input(b"\x02\x01")]);
+    }
+
+    #[test]
+    fn files_are_sent_to_and_got_from_the_focused_panes_host() {
+        let mut ui = ui();
+        // The key types the command's name; the path is the user's.
+        assert_eq!(feed(&mut ui, &[b"\x02U"]), []);
+        let Mode::Prompt { input, .. } = &ui.mode else { panic!("{:?}", ui.mode) };
+        assert_eq!(input, "upload ");
+        let asked = Xfer { pane: 1, up: true, recursive: false, force: false, from: "notes.txt".into(), to: None };
+        assert_eq!(feed(&mut ui, &[b"notes.txt\r"]), [Effect::Transfer(asked)]);
+        // How far it is shows on the bar; a name from another machine is
+        // cut short and has nothing in it that moves the cursor.
+        assert_eq!(ui.transfer.as_deref(), Some("↑"));
+        ui.transfer_at(true, "notes.txt", 50, Some(200));
+        assert_eq!(ui.transfer.as_deref(), Some("↑ notes.txt 25%"));
+        ui.transfer_at(false, "a\x1b[2Jb", 3 << 20, None);
+        assert_eq!(ui.transfer.as_deref(), Some("↓ a[2Jb 3.0 MiB"));
+        // One at a time.
+        let mut out = vec![];
+        ui.run("download -r /var/log logs", &mut out);
+        assert_eq!((out.len(), ui.message.take().as_deref()), (0, Some("another copy is still going: wait for it to end")));
+        ui.transfer_done(Ok("copied to a›b:notes.txt (4 B)".into()));
+        assert_eq!((ui.transfer.take(), ui.message.take().as_deref()), (None, Some("copied to a›b:notes.txt (4 B)")));
+        feed(&mut ui, &[b"\x02D"]);
+        let asked = Xfer { pane: 1, up: false, recursive: true, force: true, from: "/var/log".into(), to: Some("logs".into()) };
+        assert_eq!(feed(&mut ui, &[b"-rf /var/log logs\r"]), [Effect::Transfer(asked)]);
+        ui.transfer_done(Err("a›b:/var/log: no such file or directory".into()));
+        assert_eq!(ui.message.take().as_deref(), Some("a›b:/var/log: no such file or directory"));
+        // Not in a pane on this machine.
+        ui.view.focus = 2;
+        ui.run("upload notes.txt", &mut out);
+        assert!(out.is_empty() && ui.transfer.is_none() && ui.message.take().is_some_and(|m| m.starts_with("this pane is on this machine")));
     }
 
     #[test]
@@ -2289,7 +2370,7 @@ mod tests {
         assert_eq!(ui.hints().lead.as_deref(), Some("C-b"));
         assert_eq!(
             keys(&ui),
-            "c new tab | S ssh host | F ssh via this host | A save alias | % \" split | ←↑↓→ switch pane | n p next/previous tab | z zoom | [ scroll and copy | w sessions and tabs | d detach | ? all keys"
+            "c new tab | S ssh host | F ssh via this host | A save alias | U D send/get a file | % \" split | ←↑↓→ switch pane | n p next/previous tab | z zoom | [ scroll and copy | w sessions and tabs | d detach | ? all keys"
         );
         // Only a pane on another host has a route to save.
         ui.view.focus = 2;
@@ -2306,7 +2387,7 @@ mod tests {
         // A key that was moved shows where it is now; one that was removed
         // is not offered.
         let ui = ui_with("[keys]\n\"c\" = \"\"\n\"t\" = \"new-window\"\n\"S\" = \"\"\n\"%\" = \"\"");
-        assert!(keys(&ui).starts_with("t new tab | F ssh via this host | A save alias | \" split | "), "{}", keys(&ui));
+        assert!(keys(&ui).starts_with("t new tab | F ssh via this host | A save alias | U D send/get a file | \" split | "), "{}", keys(&ui));
     }
 
     #[test]
@@ -2355,6 +2436,7 @@ mod tests {
         assert_eq!(find("c"), ("new local tab", "new-window"));
         assert_eq!(find("S"), ("open a host", "new-window …"));
         assert_eq!(find("A"), ("save this pane’s route as an alias", "save-alias …"));
+        assert_eq!((find("U"), find("D")), (("send a file to this pane’s host", "upload …"), ("get a file from this pane’s host", "download …")));
         assert_eq!(find("$"), ("rename the session", "rename-session …"));
         assert_eq!(find("x"), ("close this pane (asks)", "kill-pane ?"));
         assert_eq!(find("←"), ("pane to the left", "select-pane -L"));
