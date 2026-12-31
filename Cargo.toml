@@ -1,6 +1,6 @@
 [package]
 name = "peermux"
-version = "0.7.2"
+version = "0.7.2+1"
 edition = "2024"
 license = "MIT"
 
