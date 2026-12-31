@@ -1,11 +1,11 @@
-# Peermux reads only this file: ~/.config/peermux/config.toml
+# Peermux reads its settings from one file: ~/.config/peermux/config.toml
 # (or $XDG_CONFIG_HOME/peermux/config.toml, or the path in $PEERMUX_CONFIG).
 # Every setting is optional; these are the defaults.
 
 prefix = "C-b"               # tmux notation: C-a, M-a, `
 scrollback = 2000            # lines of history per pane
 split_inherits_route = true  # a split opens on the focused pane's host
-mouse = false                # click to focus a pane or select a window, wheel scrolls history
+mouse = false                # click to focus a pane or select a tab, wheel scrolls history
 hints = true                 # a second bar that says what the keys do right now
 welcome = true               # start on a screen listing sessions and hosts to open
 # Keys that work again without the prefix, for repeat_time milliseconds
@@ -18,42 +18,44 @@ repeat_time = 500
 # copy_command = "wl-copy"
 
 [ssh]
-command = "ssh"              # the ssh binary; your ~/.ssh/config applies as usual
+command = "ssh"              # the ssh binary; your SSH config applies as usual
 control_persist = "10m"      # how long an idle shared connection is kept
-agent = true                 # use the remote agent on hosts that have peermux
-reconnect = true             # a plain ssh pane that loses its connection tries again by itself
+agent = true                 # use the peermux agent on hosts that have peermux installed
+reconnect = true             # a plain SSH pane that loses its connection tries again by itself
 retry_first = 1              # seconds before the first retry; the wait doubles each time...
-retry_max = 30               # ...up to this many seconds (agent panes use the same timing)
+retry_max = 30               # ...up to this many seconds (persistent panes use the same timing)
 
 [osc]
-# Panes on these routes (as shown in the status line, e.g. "bastion›db",
-# or "*") may open tabs with `peermux open` without the y/n question.
+# Requests from panes on other hosts to open a tab (`peermux open` run
+# there). Panes on these routes (as shown in the status bar, e.g.
+# "bastion›db", or "*") may open tabs without the y/n question.
 allow = []
 
 [web]
-# `peermux web` serves peermux to a browser. It listens on this machine only
-# unless you say otherwise; whoever has its passphrase has your shells.
+# `peermux web` serves Peermux to a browser. It listens on this machine only
+# unless you say otherwise. Anyone with the passphrase can run commands as
+# you, on this machine and on every host you can reach.
 listen = "127.0.0.1:7717"
-# Names it is reached under besides that address, such as the name of a
+# Other host names that browsers use to reach it, such as the name of a
 # proxy that puts TLS in front of it.
 hosts = []
 # A font for the terminal in the page, tried before the browser's monospace
 # fonts; it has to be installed where the browser runs.
 font = ""
-# A browser signs in with a passphrase that `peermux web` prints: this many
-# words (4 to 12). It works once and is replaced after this many hours, which
-# is also how long a browser stays signed in before it has to renew (0: never
-# replaced, never signed out).
+# Words in the passphrase that `peermux web` prints (4 to 12). A browser
+# signs in with it, and it works once.
 passphrase_words = 8
+# Hours until an unused passphrase is replaced, and until a signed-in browser
+# has to renew. 0: never.
 passphrase_hours = 24
 
 [control]
-# For scripts and AI agents: `peermux open --detached` opens a tab in this
-# session, apart from your own, and send-keys, capture-pane, wait-for and
-# kill-pane then work on that pane.
-session = "agent"
-# They work only on panes opened that way. true lets them type into and read
-# every pane, your own included.
+# For scripts and AI agents: `peermux open --detached` opens a program tab
+# in this session, apart from your own, and send-keys, capture-pane, wait-for
+# and kill-pane then work on that pane.
+session = "programs"
+# By default those commands work only on panes opened that way. Set this to
+# true to let them type into and read every pane, including your own.
 all_panes = false
 
 [keys]

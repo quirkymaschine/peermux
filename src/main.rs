@@ -32,10 +32,10 @@ use proto::SessionReq;
 #[command(version)]
 struct Cli {
     /// Server name (its socket is <runtime dir>/<name>.sock).
-    #[arg(short = 'L', default_value = "default", global = true)]
+    #[arg(short = 'L', default_value = "default", global = true, help_heading = "Global options")]
     name: String,
     /// Attach even though this terminal is already a peermux pane.
-    #[arg(long, global = true)]
+    #[arg(long)]
     nest: bool,
     #[command(subcommand)]
     cmd: Option<Cmd>,
@@ -46,24 +46,32 @@ enum Cmd {
     /// Attach to the server, starting it if needed (the default).
     Attach {
         /// The session to attach to (default: the first).
-        #[arg(short = 't')]
+        #[arg(short = 't', value_name = "SESSION")]
         target: Option<String>,
+        /// Attach even though this terminal is already a peermux pane.
+        #[arg(long)]
+        nest: bool,
     },
     /// Start a new session and attach to it.
     New {
-        /// Its name (default: the lowest free number).
+        /// Name for the session (default: the lowest free number).
         #[arg(short = 's', value_name = "NAME")]
         session: Option<String>,
+        /// Attach even though this terminal is already a peermux pane.
+        #[arg(long)]
+        nest: bool,
     },
     /// List sessions.
     Ls {
-        /// Everything as JSON: sessions, their windows and panes.
+        /// Print sessions, tabs and panes as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Open a target as a new tab: `host`, `user@host:port`, `bastion>host`.
+    /// Open a host as a new tab.
+    ///
     /// Inside a pane the target is reached from that pane's host.
     Open {
+        /// A host, user@host, a bastion>host chain, +alias or local.
         target: String,
         /// Reach the target from this machine, not from the pane's host.
         #[arg(long)]
@@ -73,65 +81,79 @@ enum Cmd {
         /// send-keys, capture-pane, wait-for and kill-pane.
         #[arg(long)]
         detached: bool,
-        /// With --detached: the session to open it in (default: agent).
+        /// With --detached: the session to open the tab in (default:
+        /// programs).
         #[arg(long, value_name = "NAME", requires = "detached")]
         session: Option<String>,
-        /// With --detached: print the pane, session and window as JSON.
+        /// With --detached: print the pane, session and tab as JSON.
         #[arg(long, requires = "detached")]
         json: bool,
     },
-    /// Type into a pane that was opened with `open --detached`. Each word is
-    /// a key (Enter, Tab, Escape, Up, C-c, M-x…) or text.
+    /// Type into a pane opened with `open --detached`.
+    ///
+    /// Each word is a key (Enter, Tab, Escape, Up, C-c, M-x…) or text.
     SendKeys {
+        /// The pane id that `open --detached` printed, such as %12.
         #[arg(short = 't', value_name = "PANE")]
         pane: String,
-        /// Every word is text, never a key.
+        /// Treat every word as text, never as a key.
         #[arg(short = 'l')]
         literal: bool,
+        /// Key names (Enter, C-c) or text to type.
         #[arg(required = true, allow_hyphen_values = true)]
         keys: Vec<String>,
     },
     /// Print what a pane opened with `open --detached` shows.
     CapturePane {
+        /// The pane id that `open --detached` printed, such as %12.
         #[arg(short = 't', value_name = "PANE")]
         pane: String,
-        /// Accepted for tmux's sake: the text is always printed.
+        /// Ignored; accepted for compatibility with tmux (the text is
+        /// always printed).
         #[arg(short = 'p')]
         print: bool,
-        /// Also this many lines of what scrolled off the top.
+        /// Also print this many lines of scrollback.
         #[arg(short = 'S', value_name = "LINES", default_value_t = 0)]
         history: u32,
-        /// With the cursor, the size and the pane's state, as JSON.
+        /// Print JSON that includes the cursor position, size and state.
         #[arg(long)]
         json: bool,
     },
     /// Close a pane opened with `open --detached`.
     KillPane {
+        /// The pane id that `open --detached` printed, such as %12.
         #[arg(short = 't', value_name = "PANE")]
         pane: String,
     },
-    /// Wait for a pane opened with `open --detached`. Exit status 0: it
-    /// happened; 124: it did not in time.
+    /// Wait until a pane shows text, goes quiet or changes state.
+    ///
+    /// For a pane opened with `open --detached`. Give exactly one of
+    /// --text, --quiet and --state. Exits 0 when the condition is met, 124
+    /// on timeout.
     WaitFor {
+        /// The pane id that `open --detached` printed, such as %12.
         #[arg(short = 't', value_name = "PANE")]
         pane: String,
-        /// Until the screen shows this text.
+        /// Wait until the screen shows this text.
         #[arg(long)]
         text: Option<String>,
-        /// Until nothing has been printed for this many milliseconds.
+        /// Wait until nothing has been printed for this many milliseconds.
         #[arg(long, value_name = "MILLISECONDS")]
         quiet: Option<u64>,
-        /// Until the pane is in this state: connecting, local, ssh, agent,
-        /// reconnecting or dead.
+        /// Wait until the pane is in this state: connecting, local, ssh,
+        /// agent, reconnecting or dead.
         #[arg(long)]
         state: Option<String>,
+        /// Give up after this many seconds.
         #[arg(long, value_name = "SECONDS", default_value_t = 60)]
         timeout: u64,
     },
-    /// Run a command on a target and return its output and exit status,
-    /// without a terminal: `peermux run 'bastion>db' -- uptime`. Nothing is
-    /// ever asked: a host that wants a password has to be opened in peermux
-    /// first. Exit status 124: timed out; 255: could not connect.
+    /// Run a command on a host and print its output.
+    ///
+    /// Without a terminal: `peermux run 'bastion>db' -- uptime`. It never
+    /// prompts. If a host needs a password, open it in peermux first, or
+    /// pass --wait-auth. Exits with the command's status; 124 on timeout,
+    /// 255 if it could not connect.
     Run {
         /// Give up after this many seconds.
         #[arg(long, value_name = "SECONDS")]
@@ -144,48 +166,57 @@ enum Cmd {
         /// Print one JSON object with the exit status and what was printed.
         #[arg(long)]
         json: bool,
+        /// A host, user@host, a bastion>host chain, +alias or local.
         target: String,
+        /// The command and its arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true, required = true, value_name = "COMMAND")]
         command: Vec<String>,
     },
-    /// List what can be named as a target: aliases and the hosts of the ssh
-    /// configuration.
+    /// List the hosts and aliases you can open.
+    ///
+    /// The aliases you saved and the hosts of your SSH config.
     Hosts {
+        /// Print the list as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Saved names for routes: `+name` then stands for the route. Without
-    /// a subcommand, lists them.
+    /// List, save, rename or delete aliases.
+    ///
+    /// An alias is a saved name for a route, used as +name. With no
+    /// subcommand, lists them.
     Alias {
-        /// List them as JSON.
+        /// Print the list as JSON.
         #[arg(long)]
         json: bool,
         #[command(subcommand)]
         cmd: Option<AliasCmd>,
     },
-    /// Serve the commands for programs (run, hosts, ls, open --detached,
-    /// send-keys, capture-pane, wait-for, kill-pane) as tools of a Model
-    /// Context Protocol server on standard input and output, for AI
-    /// clients.
+    /// Serve these commands to AI clients as an MCP server.
+    ///
+    /// The commands for programs (run, hosts, ls, open --detached,
+    /// send-keys, capture-pane, wait-for, kill-pane) become tools of a
+    /// Model Context Protocol server on standard input and output.
     Mcp,
-    /// Serve peermux to a browser: the same sessions, tabs and keys. It
-    /// prints its address and the passphrase to sign in with; whoever has
-    /// the passphrase has your shells.
+    /// Serve peermux to a browser.
+    ///
+    /// The same sessions, tabs and keys. It prints its address and the
+    /// passphrase to sign in with. Anyone with the passphrase can run
+    /// commands as you, on this machine and on every host you can reach.
     Web {
         /// The address and port to listen on, instead of `[web] listen`
         /// (127.0.0.1:7717).
         #[arg(long, value_name = "ADDR:PORT")]
         listen: Option<String>,
         /// Print the passphrase a browser can sign in with now, and exit.
-        #[arg(long, conflicts_with_all = ["listen", "new_passphrase", "sessions", "sign_out"])]
+        #[arg(long, conflicts_with_all = ["listen", "new_passphrase", "browsers", "sign_out"])]
         passphrase: bool,
-        /// Make a new passphrase now, end every browser's sign-in, and exit.
-        #[arg(long, conflicts_with_all = ["listen", "sessions", "sign_out"])]
+        /// Make a new passphrase now, sign every browser out, and exit.
+        #[arg(long, conflicts_with_all = ["listen", "browsers", "sign_out"])]
         new_passphrase: bool,
         /// List the browsers signed in to the running `peermux web`, and exit.
-        #[arg(long, conflicts_with_all = ["listen", "sign_out"])]
-        sessions: bool,
-        /// End a browser's sign-in, by its number in `--sessions`, or `all`.
+        #[arg(long, alias = "sessions", conflicts_with_all = ["listen", "sign_out"])]
+        browsers: bool,
+        /// Sign a browser out, by its number in the --browsers list, or all.
         #[arg(long, value_name = "N|all", conflicts_with = "listen")]
         sign_out: Option<String>,
     },
@@ -193,6 +224,7 @@ enum Cmd {
     KillServer,
     /// Copy peermux to a host so its panes survive disconnects.
     Install {
+        /// A host, user@host, a bastion>host chain or +alias.
         target: String,
         /// The peermux binary for that host, if it is not this one.
         #[arg(long)]
@@ -217,30 +249,40 @@ enum Cmd {
 enum AliasCmd {
     /// List the aliases.
     Ls {
-        /// As JSON.
+        /// Print the list as JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Save ROUTE (`host`, `bastion>host`, or with aliases in it) as ALIAS.
+    /// Save a route (host, bastion>host or +alias>host) under a name.
     Add {
         /// Replace an alias of that name.
         #[arg(short = 'f')]
         force: bool,
+        /// The name to save it under, used later as +name.
         alias: String,
+        /// A host, user@host, or a chain such as bastion>host.
         route: String,
     },
     /// Delete an alias.
-    Rm { alias: String },
+    Rm {
+        /// The alias to delete, without the +.
+        alias: String,
+    },
     /// Rename an alias.
-    Mv { old: String, new: String },
+    Mv {
+        /// The alias as it is named now.
+        old: String,
+        /// Its new name.
+        new: String,
+    },
 }
 
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
-    let res = match cli.cmd.unwrap_or(Cmd::Attach { target: None }) {
-        Cmd::Attach { target } => client::attach(&cli.name, cli.nest, target.map_or(SessionReq::Default, SessionReq::Named)).await,
-        Cmd::New { session } => client::attach(&cli.name, cli.nest, SessionReq::New(session)).await,
+    let res = match cli.cmd.unwrap_or(Cmd::Attach { target: None, nest: false }) {
+        Cmd::Attach { target, nest } => client::attach(&cli.name, cli.nest || nest, target.map_or(SessionReq::Default, SessionReq::Named)).await,
+        Cmd::New { session, nest } => client::attach(&cli.name, cli.nest || nest, SessionReq::New(session)).await,
         Cmd::Ls { json: false } => client::list(&cli.name).await,
         Cmd::Ls { json: true } => control::cli_tree(&cli.name).await,
         Cmd::Open { target, detached: true, session, json, .. } => control::cli_open(&cli.name, &target, session, json).await,
@@ -267,7 +309,7 @@ async fn main() {
         Cmd::Mcp => mcp::serve(&cli.name).await,
         Cmd::Web { passphrase: true, .. } => web::admin(&cli.name, web::Admin::Show).await,
         Cmd::Web { new_passphrase: true, .. } => web::admin(&cli.name, web::Admin::Renew).await,
-        Cmd::Web { sessions: true, .. } => web::admin(&cli.name, web::Admin::Sessions).await,
+        Cmd::Web { browsers: true, .. } => web::admin(&cli.name, web::Admin::Sessions).await,
         Cmd::Web { sign_out: Some(which), .. } => web::admin(&cli.name, web::Admin::SignOut(which)).await,
         Cmd::Web { listen, .. } => web::serve(&cli.name, listen).await,
         Cmd::KillServer => client::kill_server(&cli.name).await,

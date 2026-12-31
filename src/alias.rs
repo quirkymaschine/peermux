@@ -277,7 +277,7 @@ mod tests {
         all.add("work", route("a>b"), false).unwrap();
         // The same again is nothing new; another route needs -f.
         all.add("work", route("a>b"), false).unwrap();
-        assert_eq!(all.add("work", route("c"), false).unwrap_err().to_string(), "+work is already a›b; -f replaces it");
+        assert_eq!(all.add("work", route("c"), false).unwrap_err().to_string(), "+work already exists (it leads to a›b); use -f to replace it");
         all.add("work", route("c"), true).unwrap();
         assert_eq!(all.0["work"], route("c"));
         assert!(all.add("-bad", route("c"), false).is_err());

@@ -27,9 +27,24 @@
     return e;
   }
 
-  function notice(text) {
-    $("notice").textContent = text || "";
-    $("notice").hidden = !text;
+  // Text with `commands` in it: the commands set apart as code.
+  function rich(text) {
+    return String(text || "").split("`").map((part, i) => (i % 2 ? el("code", { textContent: part }) : part));
+  }
+
+  // A line above the page: something that went wrong, or ("info") news.
+  function notice(text, kind) {
+    const n = $("notice");
+    n.className = kind === "info" ? "info" : "error";
+    n.setAttribute("role", kind === "info" ? "status" : "alert");
+    n.replaceChildren(...rich(text));
+    n.hidden = !text;
+  }
+
+  // The terminal client's last words, "[detached]", as a sentence.
+  function sentence(text) {
+    const t = String(text || "").replace(/^\[(.*)\]$/, "$1");
+    return t ? t[0].toUpperCase() + t.slice(1) + (/[.!?]$/.test(t) ? "" : ".") : "";
   }
 
   // Who this browser is to the server, since signing in: an id, when it
@@ -73,8 +88,8 @@
     show("login");
     $("top").hidden = true;
     drawFoot();
-    notice(note || "");
-    const box = el("input", { type: "password", placeholder: S.passphrase, autocomplete: "off", autocapitalize: "off", spellcheck: false });
+    notice(note || "", "info");
+    const box = el("input", { type: "password", id: "passphrase", autocomplete: "off", autocapitalize: "off", spellcheck: false });
     box.setAttribute("autocorrect", "off");
     const seen = el("input", { type: "checkbox", on: { change: () => { box.type = seen.checked ? "text" : "password"; } } });
     const form = el(
@@ -93,11 +108,12 @@
           },
         },
       },
+      el("label", { htmlFor: "passphrase", class: "over", textContent: S.passphrase }),
       box,
       el("label", null, seen, S.show),
       el("button", { type: "submit", class: "main", textContent: S.sign_in }),
     );
-    $("login").replaceChildren(el("section", null, el("h1", { textContent: "peermux" }), el("p", { textContent: S.sign_in_what }), form));
+    $("login").replaceChildren(el("section", null, el("h1", { textContent: "Peermux" }), el("p", null, ...rich(S.sign_in_what)), form));
     box.focus();
   }
 
@@ -108,8 +124,8 @@
     const due = !!s && !!s.renew_from && Date.now() / 1000 >= s.renew_from && $("login").hidden;
     $("foot").hidden = !due;
     if (!due) return;
-    const stay = el("a", { textContent: S.stay, on: { click: renew } });
-    $("foot").replaceChildren(`${S.until} ${time(s.expires)} — `, stay);
+    const stay = el("button", { type: "button", class: "link", textContent: S.stay, on: { click: renew } });
+    $("foot").replaceChildren(`${S.until} ${time(s.expires)} · `, stay);
   }
 
   // Trade the sign-in for a new one and load the page again, into the
@@ -270,7 +286,7 @@
       }
       await home();
       // The client's last words: detached, or the session ended.
-      notice(said);
+      notice(sentence(said), "info");
     };
     notice("");
     term.focus();
@@ -297,6 +313,10 @@
     $("keyboard").hidden = !attached;
     $("agents").textContent = S.programs || "";
     $("keyboard").textContent = S.keys || "";
+    for (const [id, name] of [["add", S.new_tab], ["sessions", S.session]]) {
+      $(id).setAttribute("aria-label", name || "");
+      $(id).title = name || "";
+    }
   }
 
   // ---- keys for a touch screen -------------------------------------------
@@ -306,21 +326,27 @@
   }
 
   function drawKeys() {
-    const key = (label, act, on) => el("button", { type: "button", textContent: label, class: on ? "on" : "", on: { click: () => { act(); term.focus(); } } });
+    // `on` is given for the keys that hold: said to a screen reader too.
+    const key = (label, act, on, name) => {
+      const b = el("button", { type: "button", textContent: label, class: on ? "on" : "", on: { click: () => { act(); term.focus(); } } });
+      if (on !== undefined) b.setAttribute("aria-pressed", String(!!on));
+      if (name) b.setAttribute("aria-label", name);
+      return b;
+    };
     const hold = (name) => () => { sticky[name] = !sticky[name]; drawKeys(); };
     $("keys").replaceChildren(
-      key("esc", () => bytes("\x1b")),
-      key("tab", () => bytes("\t")),
-      key("ctrl", hold("ctrl"), sticky.ctrl),
-      key("alt", hold("alt"), sticky.alt),
-      key("←", () => bytes(arrow("D"))),
-      key("↓", () => bytes(arrow("B"))),
-      key("↑", () => bytes(arrow("A"))),
-      key("→", () => bytes(arrow("C"))),
+      key(S.key_esc, () => bytes("\x1b")),
+      key(S.key_tab, () => bytes("\t")),
+      key(S.key_ctrl, hold("ctrl"), sticky.ctrl),
+      key(S.key_alt, hold("alt"), sticky.alt),
+      key("←", () => bytes(arrow("D")), undefined, S.key_left),
+      key("↑", () => bytes(arrow("A")), undefined, S.key_up),
+      key("↓", () => bytes(arrow("B")), undefined, S.key_down),
+      key("→", () => bytes(arrow("C")), undefined, S.key_right),
       key(S.key_prefix, () => send(new Uint8Array(state.prefix))),
       key(S.key_zoom, () => command("resize-pane -Z")),
-      key("‹", () => command("previous-window")),
-      key("›", () => command("next-window")),
+      key("‹", () => command("previous-window"), undefined, S.prev_tab),
+      key("›", () => command("next-window"), undefined, S.next_tab),
       key(S.key_split, () => command("split-window")),
       key(S.key_copy, () => command("copy-mode")),
       key(S.key_paste, async () => {
@@ -338,18 +364,30 @@
       watching = null;
     }
     $("top").hidden = false;
+    // The name on top leads to the start page, or back from it.
+    const where = which === "start" && ws ? S.to_terminal : S.to_start;
+    $("home").setAttribute("aria-label", where || "");
+    $("home").title = where || "";
   }
 
   // A button that asks once more before it acts.
-  function sure(label, act) {
+  // A button that asks once more before it acts, saying what it will do.
+  function sure(label, ask, act) {
     const b = el("button", { type: "button", textContent: label });
+    // Wide enough for the question, so that nothing beside it moves.
+    b.style.minWidth = `${Math.max(label.length, ask.length) + 3}ch`;
     b.addEventListener("click", () => {
       if (b.classList.contains("danger")) return act();
       b.classList.add("danger");
-      b.textContent = S.sure;
+      b.textContent = ask;
       setTimeout(() => { b.classList.remove("danger"); b.textContent = label; }, 3000);
     });
     return b;
+  }
+
+  // A field with its name above it.
+  function field(label, input) {
+    return el("label", { class: "field" }, el("span", { textContent: label }), input);
   }
 
   async function act(f) {
@@ -388,6 +426,7 @@
     const rename = el("button", { type: "button", textContent: S.rename });
     rename.addEventListener("click", () => {
       const box = el("input", { value: a.name, spellcheck: false, autocapitalize: "off" });
+      box.setAttribute("aria-label", S.alias_name);
       const save = () => act(async () => {
         if (box.value !== a.name) await api("POST", "/api/alias", { op: "rename", name: a.name, to: box.value });
         await home();
@@ -399,7 +438,7 @@
     row.append(
       el("button", { type: "button", class: "main", textContent: S.open, on: { click: () => open(a.target) } }),
       rename,
-      sure(S.delete, () => act(async () => { await api("POST", "/api/alias", { op: "delete", name: a.name }); await home(); })),
+      sure(S.delete, S.delete_sure, () => act(async () => { await api("POST", "/api/alias", { op: "delete", name: a.name }); await home(); })),
     );
     return row;
   }
@@ -415,6 +454,7 @@
     drawTop();
     const own = state.sessions.filter((s) => !s.outside);
     const target = el("input", { placeholder: S.target_hint, spellcheck: false, autocapitalize: "off", autocomplete: "off" });
+    target.setAttribute("aria-label", S.target_label);
     target.addEventListener("keydown", (e) => { if (e.key === "Enter") open(target.value); });
     const name = el("input", { value: state.suggest, spellcheck: false, autocapitalize: "off" });
     const route = el("input", { placeholder: S.target_hint, spellcheck: false, autocapitalize: "off" });
@@ -445,7 +485,8 @@
       section(
         S.aliases,
         rows(state.aliases.map(aliasRow), S.no_aliases),
-        el("div", { class: "row" }, name, route, el("button", { type: "button", textContent: S.save, on: { click: add } })),
+        el("h3", { textContent: S.add_alias }),
+        el("div", { class: "rows" }, el("div", { class: "row end" }, field(S.name, name), field(S.route, route), el("button", { type: "button", class: "main", textContent: S.add_alias_do, on: { click: add } }))),
       ),
       section(
         S.hosts,
@@ -482,9 +523,9 @@
             { class: "row" },
             el("span", { class: `dot ${p.state}` }),
             el("span", { class: "name", textContent: p.label }),
-            el("span", { class: "what", textContent: `${p.state} · ${s.name}:${w.index} · %${p.id}` }),
+            el("span", { class: "what", textContent: `${S[`state_${p.state}`] || p.state} · ${S.word_session} ${s.name}, ${S.word_tab} ${w.index} · ${S.word_pane} %${p.id}` }),
             el("button", { type: "button", textContent: S.attach, on: { click: () => connect({ session: s.name }, `select-window -t ${w.index}`) } }),
-            sure(S.close, () => act(async () => { await api("DELETE", `/api/pane/${p.id}`); await draw(); })),
+            sure(S.close, S.close_sure, () => act(async () => { await api("DELETE", `/api/pane/${p.id}`); await draw(); })),
           ),
           pre,
         );

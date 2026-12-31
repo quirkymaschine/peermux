@@ -100,7 +100,7 @@ impl Default for Web {
 
 impl Default for Control {
     fn default() -> Self {
-        Control { all_panes: false, session: "agent".into() }
+        Control { all_panes: false, session: "programs".into() }
     }
 }
 

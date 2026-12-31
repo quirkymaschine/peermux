@@ -721,7 +721,7 @@ impl Server {
         match op {
             ControlOp::Keys(bytes) => {
                 if bytes.len() > MAX_KEYS {
-                    fail!("control.too_much");
+                    fail!("control.too_much", limit = MAX_KEYS);
                 }
                 self.pane_input(pane, &bytes);
             }

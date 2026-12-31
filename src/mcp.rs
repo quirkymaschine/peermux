@@ -434,7 +434,7 @@ mod tests {
             assert!(failed(&a).0 == Some(true) && failed(&a).1.contains(said), "{args}: {a}");
         }
         let a = ask(r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"capture","arguments":{"pane":"x"}}}"#).await.unwrap();
-        assert!(failed(&a).0 == Some(true) && failed(&a).1.contains("x is not a pane"), "{a}");
+        assert!(failed(&a).0 == Some(true) && failed(&a).1.contains("\"x\" is not a valid pane id"), "{a}");
         let a = ask(r#"{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"wait","arguments":{"pane":1,"text":"a","state":"ssh"}}}"#)
             .await
             .unwrap();

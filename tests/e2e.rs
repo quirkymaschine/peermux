@@ -298,7 +298,7 @@ fn ssh_tab_and_tab_from_there() {
 
     // Open a host: its password prompt shows up in the new tab.
     c.send(&format!("{PREFIX}S"));
-    c.wait_for("(ssh)");
+    c.wait_for("Host:");
     c.send("alpha\r");
     c.wait_for("alpha password:");
     c.wait_for("▸1 alpha ");
@@ -410,7 +410,7 @@ fn agent_pane_survives_a_dropped_link() {
     c.send(&format!("{PREFIX}Somega\r"));
     c.wait_for("omega password:");
     c.send("secret\r");
-    c.wait_for("omega ● agent");
+    c.wait_for("omega ● persistent");
     c.send("KEEP=kept; echo on-$FAKE_HOST-$((1+1))\r");
     c.wait_for("on-omega-2");
 
@@ -425,7 +425,7 @@ fn agent_pane_survives_a_dropped_link() {
 
     // Back up: the same shell is there, screen and state intact.
     std::fs::remove_file(env.dir.join("ssh/down")).unwrap();
-    c.wait_for("omega ● agent");
+    c.wait_for("omega ● persistent");
     c.wait_for("on-omega-2");
     c.send("echo still-$KEEP\r");
     c.wait_for("still-kept");
@@ -497,10 +497,10 @@ fn plain_ssh_pane_waits_for_enter_when_told_to() {
     let pid = env.read_when_written("ssh/shell.plain.pid");
     std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
     std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
-    c.wait_for("plain ● dead");
-    c.wait_for("connection lost — press Enter to reconnect");
+    c.wait_for("plain ● disconnected");
+    c.wait_for("connection lost; press Enter to reconnect");
     std::thread::sleep(Duration::from_millis(2500));
-    assert!(c.status().contains("dead"), "{}", c.status());
+    assert!(c.status().contains("disconnected"), "{}", c.status());
     c.send("\r");
     c.wait_for("plain ● ssh");
     c.send("echo back-$((1+1))\r");
@@ -528,10 +528,10 @@ fn welcome_screen_and_hints_bar() {
     // into the field.
     c.send(&format!("{PREFIX}?"));
     c.wait("the key list from the welcome screen", |t| {
-        t.contains("after C-b:") && t.contains("break-pane") && !t.contains("Local shells and SSH hosts")
+        t.contains("Keys after the prefix (C-b)") && t.contains("break-pane") && !t.contains("Local shells and SSH hosts")
     });
     c.send("q");
-    c.wait("the key list closed", |t| !t.contains("after C-b:"));
+    c.wait("the key list closed", |t| !t.contains("Keys after the prefix (C-b)"));
     c.send(&format!("{PREFIX}d"));
     c.wait_exit();
     let mut c = env.attach();
@@ -564,7 +564,7 @@ fn welcome_screen_and_hints_bar() {
     c.wait_exit();
     let mut c = env.attach();
     c.wait_for("Continue in session 0");
-    assert!(c.text().contains("2 windows"), "{}", c.text());
+    assert!(c.text().contains("2 tabs"), "{}", c.text());
     c.send("\x1b");
     c.wait("the panes again", |t| !t.contains("Local shells and SSH hosts") && t.contains("22 100"));
     // Naming a session skips it.
@@ -596,9 +596,9 @@ fn saved_aliases() {
 
     // Saving offers a name of four words; Enter keeps it.
     c.send(&format!("{PREFIX}A"));
-    c.wait_for("(alias) ");
+    c.wait_for("Alias name: ");
     let status = c.status();
-    let name = status.split("(alias) ").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
+    let name = status.split("Alias name: ").nth(1).unwrap().split_whitespace().next().unwrap().to_string();
     assert!(name.split('-').count() == 4 && name.chars().all(|ch| ch.is_ascii_lowercase() || ch == '-'), "{status}");
     c.send("\r");
     c.wait_for(&format!("saved +{name} = alpha›db"));
@@ -608,7 +608,7 @@ fn saved_aliases() {
 
     // Or the name is changed before it is saved.
     c.send(&format!("{PREFIX}A"));
-    c.wait_for("(alias) ");
+    c.wait_for("Alias name: ");
     c.send("\x15work\r");
     c.wait_for("saved +work = alpha›db");
 
@@ -617,13 +617,13 @@ fn saved_aliases() {
     c.send(&format!("{PREFIX}1"));
     c.wait_for("▸1 alpha ");
     c.send(&format!("{PREFIX}:save-alias work\r"));
-    c.wait_for("+work is already alpha›db; -f replaces it");
+    c.wait_for("+work already exists (it leads to alpha›db); use -f to replace it");
     c.send(&format!("{PREFIX}:save-alias +solo\r"));
     c.wait_for("saved +solo = alpha");
     c.send(&format!("{PREFIX}0"));
     c.wait_for("▸0 sh ");
     c.send(&format!("{PREFIX}:save-alias here\r"));
-    c.wait_for("there is no route to save");
+    c.wait_for("nothing to save");
     assert!(file().contains("solo = \"alpha\"\n") && file().contains("work = \"alpha>db\"\n") && !file().contains("here"), "{}", file());
 
     // An alias opens what it was saved for, alone or as part of a chain.
@@ -637,7 +637,7 @@ fn saved_aliases() {
     c.send(&format!("{PREFIX}:new-window +nope\r"));
     c.wait_for("no alias +nope");
     c.send(&format!("{PREFIX}:rename-alias work 'not ok'\r"));
-    c.wait_for("not ok is not an alias name");
+    c.wait_for("\"not ok\" is not a valid alias name");
     c.send(&format!("{PREFIX}:rename-alias work prod\r"));
     c.wait_for("+work is now +prod");
     c.send(&format!("{PREFIX}:delete-alias solo\r"));
@@ -662,7 +662,7 @@ fn saved_aliases() {
     c.send(&format!("{PREFIX}0"));
     c.wait_for("▸0 sh ");
     c.send("clear; printf '\\033]7717;open;abs;+prod\\007'; env -u PEERMUX -u PEERMUX_PANE peermux open +prod; echo rc-$?\r");
-    c.wait_for("an alias cannot be opened from here");
+    c.wait_for("an alias can only be opened from a local pane");
     c.wait_for("rc-1");
     std::thread::sleep(Duration::from_millis(300));
     assert!(!c.text().contains("asks to open") && !c.status().contains("·5 "), "{}", c.text());
@@ -675,13 +675,13 @@ fn saved_aliases() {
     assert!(listed.contains(&format!("+{name}")) && listed.contains("+prod") && listed.contains("alpha›db"), "{listed}");
     assert_eq!(env.output(&["alias", "ls"]), listed);
     assert!(env.output(&["alias", "add", "two", "+prod>x"]).contains("saved +two = alpha›db›x"));
-    assert!(env.output(&["alias", "add", "two", "y"]).contains("+two is already alpha›db›x; -f replaces it"));
+    assert!(env.output(&["alias", "add", "two", "y"]).contains("+two already exists (it leads to alpha›db›x); use -f to replace it"));
     assert!(env.output(&["alias", "add", "-f", "+two", "y"]).contains("saved +two = y"));
-    assert!(env.output(&["alias", "add", "a_b", "y"]).contains("a_b is not an alias name"));
+    assert!(env.output(&["alias", "add", "a_b", "y"]).contains("\"a_b\" is not a valid alias name"));
     assert!(env.output(&["alias", "add", "bad", "a;b"]).contains("invalid host"));
     assert!(env.output(&["alias", "add", "bad", "+nope>x"]).contains("no alias +nope"));
-    assert!(env.output(&["alias", "add", "bad", "local"]).contains("there is no route to save"));
-    assert!(env.output(&["alias", "mv", "two", "prod"]).contains("+prod is already alpha›db\n"));
+    assert!(env.output(&["alias", "add", "bad", "local"]).contains("nothing to save"));
+    assert!(env.output(&["alias", "mv", "two", "prod"]).contains("+prod already exists (it leads to alpha›db)\n"));
     assert!(env.output(&["alias", "mv", "two", "three"]).contains("+two is now +three"));
     assert!(env.output(&["alias", "rm", "+three"]).contains("deleted +three"));
     assert!(env.output(&["alias", "rm", "three"]).contains("no alias +three"));
@@ -695,7 +695,7 @@ fn saved_aliases() {
 #[test]
 fn aliases_on_the_welcome_screen() {
     let env = Env::new("welcome = true\nhints = false\n");
-    assert!(env.output(&["alias"]).contains("no aliases saved"));
+    assert!(env.output(&["alias"]).contains("no saved aliases"));
     assert!(env.output(&["alias", "add", "work", "alpha>db"]).contains("saved +work = alpha›db"));
     let mut c = env.attach();
     c.wait_for("Local shells and SSH hosts");
@@ -728,7 +728,7 @@ fn run_a_command_on_a_target() {
     // and the message names it. No server is needed or started.
     let (code, out, err) = run_plain(&env, &["run", "alpha", "--", "echo", "hi"]);
     assert_eq!((code, out.as_str()), (255, ""), "{err}");
-    assert!(err.contains("could not connect to alpha without asking you anything"), "{err}");
+    assert!(err.contains("could not connect to alpha. If it needs a password"), "{err}");
     assert!(!env.dir.join("rt/default.sock").exists());
 
     // Hosts that let this machine in without a question.
@@ -810,7 +810,7 @@ fn tabs_opened_and_driven_from_outside() {
     assert!(pane.starts_with('%') && pane[1..].parse::<u64>().is_ok(), "{out}");
     assert_eq!(run_plain(&env, &["wait-for", "-t", &pane, "--state", "ssh", "--timeout", "10"]).0, 0);
     let t = tree(&env);
-    let agent = t["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "agent").unwrap();
+    let agent = t["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "programs").unwrap();
     assert_eq!((agent["outside"].as_bool(), agent["attached"].as_bool()), (Some(true), Some(false)));
     let p = &agent["windows"][0]["panes"][0];
     assert_eq!(format!("%{}", p["id"]), pane);
@@ -846,18 +846,18 @@ fn tabs_opened_and_driven_from_outside() {
     // outside, and their session takes no tabs from outside.
     for args in [vec!["send-keys", "-t", &mine, "echo pwned", "Enter"], vec!["capture-pane", "-t", &mine], vec!["kill-pane", "-t", &mine]] {
         let (code, out, err) = run_plain(&env, &args);
-        assert!(code == 1 && out.is_empty() && err.contains("was not opened from outside"), "{args:?}: {err}");
+        assert!(code == 1 && out.is_empty() && err.contains("was not opened with `open --detached`"), "{args:?}: {err}");
     }
     assert_eq!(run_plain(&env, &["wait-for", "-t", &mine, "--quiet", "0"]).0, 1);
     let (code, _, err) = run_plain(&env, &["open", "--detached", "--session", "0", "alpha"]);
-    assert!(code == 1 && err.contains("session 0 is one of your own"), "{err}");
+    assert!(code == 1 && err.contains("session 0 is one you use yourself"), "{err}");
     std::thread::sleep(Duration::from_millis(200));
     assert!(!c.text().contains("pwned") && c.status().starts_with(" 0 ▸0 sh "), "{}", c.text());
 
     // A host that asks for a password: the question is there to read and
     // to answer.
     let opened: serde_json::Value = serde_json::from_str(&run_plain(&env, &["open", "--detached", "--json", "beta"]).1).unwrap();
-    assert_eq!((opened["session"].as_str(), opened["window"].as_u64(), opened["target"].as_str()), (Some("agent"), Some(1), Some("beta")));
+    assert_eq!((opened["session"].as_str(), opened["window"].as_u64(), opened["target"].as_str()), (Some("programs"), Some(1), Some("beta")));
     let beta = format!("%{}", opened["pane"]);
     assert_eq!(run_plain(&env, &["wait-for", "-t", &beta, "--text", "beta password:", "--timeout", "10"]).0, 0);
     assert_eq!(run_plain(&env, &["send-keys", "-t", &beta, "secret", "Enter"]).0, 0);
@@ -865,23 +865,23 @@ fn tabs_opened_and_driven_from_outside() {
 
     // The user can look in on that session and take over; a pane they
     // split off there is theirs.
-    c.send(&format!("{PREFIX}:switch-client -t agent\r"));
-    c.wait_for(" agent ·0 alpha ▸1 beta ");
+    c.send(&format!("{PREFIX}:switch-client -t programs\r"));
+    c.wait_for(" programs ·0 alpha ▸1 beta ");
 
     // Closing, and names that are no pane.
     assert_eq!(run_plain(&env, &["kill-pane", "-t", &beta]).0, 0);
-    c.wait_for(" agent ▸0 alpha ");
+    c.wait_for(" programs ▸0 alpha ");
     let (code, _, err) = run_plain(&env, &["capture-pane", "-t", &beta]);
     assert!(code == 1 && err.contains(&format!("there is no pane {beta}")), "{err}");
     let (code, _, err) = run_plain(&env, &["capture-pane", "-t", "x"]);
-    assert!(code == 1 && err.contains("x is not a pane"), "{err}");
+    assert!(code == 1 && err.contains("\"x\" is not a valid pane id"), "{err}");
     c.send(&format!("{PREFIX}%"));
     c.wait("a split in the agent session", |t| t.contains('│'));
     let t = tree(&env);
-    let agent = t["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "agent").unwrap();
+    let agent = t["sessions"].as_array().unwrap().iter().find(|s| s["name"] == "programs").unwrap();
     let split = agent["windows"][0]["panes"].as_array().unwrap().iter().find(|p| p["outside"] == false).unwrap();
     let (code, _, err) = run_plain(&env, &["send-keys", "-t", &format!("%{}", split["id"]), "x"]);
-    assert!(code == 1 && err.contains("was not opened from outside"), "{err}");
+    assert!(code == 1 && err.contains("was not opened with `open --detached`"), "{err}");
 }
 
 #[test]
@@ -932,7 +932,7 @@ fn run_waits_for_the_user_to_sign_in() {
     let env = Env::new("");
     // Nobody to ask: no server, and then a server nobody is attached to.
     let (code, _, err) = run_plain(&env, &["run", "--wait-auth", "beta", "true"]);
-    assert!(code == 255 && err.contains("could not connect to beta without asking you anything, and could not ask: no peermux server"), "{err}");
+    assert!(code == 255 && err.contains("beta needs an answer from you, and peermux could not ask: no peermux server"), "{err}");
     let mut c = env.attach();
     c.wait_for(" 0 ▸0 sh ");
 
@@ -957,7 +957,7 @@ fn run_waits_for_the_user_to_sign_in() {
     };
     // The tab does not take the keyboard: what is being typed stays where
     // it was, and the user goes to the tab themselves.
-    c.wait_for("a program is waiting for you to sign in to alpha›beta: tab 1");
+    c.wait_for("a program is waiting for you to sign in to alpha›beta, in tab 1");
     c.send("echo mine-$((5+5))\r");
     c.wait_for("mine-10");
     assert!(!c.text().contains("alpha password:"), "{}", c.text());
@@ -1046,7 +1046,7 @@ fn mcp_server_over_pipes() {
     let (failed, text) = tool("open", serde_json::json!({ "target": "alpha" }));
     assert!(!failed, "{text}");
     let pane = parsed(&text)["pane"].as_u64().unwrap();
-    assert_eq!(parsed(&text)["session"], "agent");
+    assert_eq!(parsed(&text)["session"], "programs");
     let (_, text) = tool("wait", serde_json::json!({ "pane": pane, "state": "ssh", "timeout_seconds": 10 }));
     assert_eq!(parsed(&text)["met"], true, "{text}");
     assert_eq!(tool("send_keys", serde_json::json!({ "pane": pane, "keys": ["echo typed-$((6+7))", "Enter"] })), (false, "typed".into()));
@@ -1188,7 +1188,7 @@ fn web_sign_in_runs_out() {
             Err(e) => panic!("{e}"),
         }
     };
-    assert!(said.contains("signed_out") && said.contains("sign-in has ended"), "{said}");
+    assert!(said.contains("signed_out") && said.contains("has been signed out"), "{said}");
     // Not renewed, the new one runs out too.
     std::thread::sleep(Duration::from_millis(6500));
     assert_eq!(ask("GET", "/api/state", &new, "").0, 401);
@@ -1260,7 +1260,7 @@ fn web_ui() {
     assert_eq!(http(addr, "GET", "/api/state", &[("Host", addr), ("Cookie", &format!("peermux-session={id}"))], "").0, 401);
 
     let (status, _, body) = http(addr, "POST", "/api/renew", &[("Host", addr), ("Authorization", &bearer), ("Origin", &origin)], "");
-    assert!(status == 409 && body.contains("can be renewed from"), "{status} {body}");
+    assert!(status == 409 && body.contains("can renew from"), "{status} {body}");
 
     // Signed in. No server yet: no sessions.
     let (status, _, body) = http(addr, "GET", "/api/state", &signed, "");
@@ -1388,11 +1388,11 @@ fn web_ui() {
     c.send(&format!("{PREFIX}d"));
     c.wait_exit();
     // Who is signed in, without what signing in gave them; and ending one.
-    let (code, out, _) = run_plain(&env, &["web", "--sessions"]);
+    let (code, out, _) = run_plain(&env, &["web", "--browsers"]);
     assert!(code == 0 && out.lines().count() == 2 && out.contains("2  127.0.0.1") && out.contains("Other Browser/1"), "{out:?}");
     assert!(!out.contains(&id) && !out.contains('\x1b'), "{out:?}");
     let (code, out, _) = run_plain(&env, &["web", "--sign-out", "2"]);
-    assert!(code == 0 && out.contains("1 sign-in ended"), "{out}");
+    assert!(code == 0 && out.contains("1 browser signed out"), "{out}");
     assert_eq!(http(addr, "GET", "/api/state", &[("Host", addr), ("Authorization", &other)], "").0, 401);
     assert_eq!(http(addr, "GET", "/api/state", &signed, "").0, 200);
     assert_ne!(run_plain(&env, &["web", "--sign-out", "x"]).0, 0);
@@ -1400,13 +1400,13 @@ fn web_ui() {
     // A new passphrase on request ends every sign-in, open terminals too.
     let third = web_passphrase(&lines, 3);
     let (code, out, _) = run_plain(&env, &["web", "--new-passphrase"]);
-    assert!(code == 0 && out.contains("1 sign-in ended"), "{out}");
+    assert!(code == 0 && out.contains("1 browser signed out"), "{out}");
     let fourth = out.lines().find_map(|l| l.strip_prefix("passphrase: ")).unwrap().split("   ").next().unwrap().to_string();
     until(&mut ws, &mut screen, &mut views, &|_, views| views.last().is_some_and(|v| v["type"] == "bye" && v["signed_out"] == true));
     assert_eq!(http(addr, "GET", "/api/state", &signed, "").0, 401);
     assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &pass(&third)).0, 403);
     assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &pass(&fourth)).0, 200);
-    let (code, out, _) = run_plain(&env, &["web", "--sessions"]);
+    let (code, out, _) = run_plain(&env, &["web", "--browsers"]);
     assert!(code == 0 && out.contains("3  127.0.0.1"), "{out}");
 
     // Too many wrong passphrases from one address: no more tries from there
@@ -1447,7 +1447,7 @@ fn messages_in_another_language() {
     c.send(&format!("{PREFIX}:new-session -s 0\r"));
     c.wait_for("session en double : 0");
     c.send(&format!("{PREFIX}:nope\r"));
-    c.wait_for("unknown command: nope");
+    c.wait_for("unknown command \"nope\"");
     c.send(&format!("{PREFIX}d"));
     c.wait_exit();
     assert!(c.raw().contains("[détaché]"), "{}", c.raw());
@@ -1468,14 +1468,18 @@ fn list_keys() {
     c.send("echo before-$((1+1))\r");
     c.wait_for("before-2");
     c.send(&format!("{PREFIX}?"));
-    c.wait("the key list", |t| t.contains("after C-b:") && t.contains("break-pane") && t.contains("rows 1–22 of"));
+    c.wait("the key list", |t| t.contains("Keys after the prefix (C-b)") && t.contains("break-pane") && t.contains("rows 1–22 of"));
     assert!(!c.text().contains("before-2"), "{}", c.text());
-    // Every binding can be read in full: what is not on the first screen
-    // is on the last.
-    let top = c.text();
+    // Every binding can be read in full, a page at a time.
+    let mut seen = c.text();
+    for page in ["rows 23–44 of", "rows 37–58 of"] {
+        c.send(" ");
+        c.wait("the next page", |t| t.contains(page));
+        seen = format!("{seen}\n{}", c.text());
+    }
     c.send("G");
     c.wait("the end of the list", |t| t.contains("swap-pane -D") && !t.contains("rows 1–22"));
-    let seen = format!("{top}\n{}", c.text());
+    seen = format!("{seen}\n{}", c.text());
     for cmd in [
         "new-window",
         "new-window -r …",
@@ -1498,7 +1502,7 @@ fn list_keys() {
     c.send("xg");
     c.wait("the top again", |t| t.contains("rows 1–22 of"));
     c.send("q");
-    c.wait("the pane again", |t| t.contains("before-2") && !t.contains("after C-b:"));
+    c.wait("the pane again", |t| t.contains("before-2") && !t.contains("Keys after the prefix (C-b)"));
     c.send("echo after-$((1+1))\r");
     c.wait_for("after-2");
     assert!(!c.text().contains("xecho") && !c.text().contains("gecho"), "{}", c.text());
@@ -1540,19 +1544,19 @@ fn sessions() {
     c.send("echo second-$((1+1))\r");
     c.wait_for("second-2");
     c.send(&format!("{PREFIX}:new-session -s work\r"));
-    c.wait_for("duplicate session: work");
+    c.wait_for("a session named \"work\" already exists");
 
     // Switch back and forth; the tree lists both.
     c.send(&format!("{PREFIX}("));
     c.wait_for(" 0 ▸0 sh ");
     c.wait_for("first-2");
     c.send(&format!("{PREFIX}s"));
-    c.wait_for("work: 1 window");
+    c.wait_for("work: 1 tab");
     c.send("jj\r");
     c.wait_for(" work ▸0 sh ");
     c.wait_for("second-2");
     c.send(&format!("{PREFIX}$"));
-    c.wait_for("(rename-session)");
+    c.wait_for("Rename session:");
     c.send("play\r");
     c.wait_for(" play ▸0 sh ");
 
@@ -1561,14 +1565,14 @@ fn sessions() {
     other.wait_for(" 0 ▸0 sh ");
     other.wait_for("first-2");
     let ls = env.output(&["ls"]);
-    assert_eq!(ls.trim(), "0: 1 window (attached)\nplay: 1 window (attached)");
+    assert_eq!(ls.trim(), "0: 1 tab (attached)\nplay: 1 tab (attached)");
     let missing = env.run(&["attach", "-t", "nope"]);
-    missing.wait_for("can't find session: nope");
+    missing.wait_for("cannot find session \"nope\"");
 
     // Ending a session moves its client to one that is left.
     c.send("exit\r");
     c.wait_for(" 0 ▸0 sh ");
-    assert_eq!(env.output(&["ls"]).trim(), "0: 1 window (attached)");
+    assert_eq!(env.output(&["ls"]).trim(), "0: 1 tab (attached)");
     other.send(&format!("{PREFIX}d"));
     other.wait_exit();
 
@@ -1578,7 +1582,7 @@ fn sessions() {
     let fresh = env.run(&["new", "-s", "third"]);
     fresh.wait_for(" third ▸0 sh ");
     // In the same server, next to the session that was there.
-    assert_eq!(env.output(&["ls"]).trim(), "0: 1 window\nthird: 1 window (attached)");
+    assert_eq!(env.output(&["ls"]).trim(), "0: 1 tab\nthird: 1 tab (attached)");
 }
 
 #[test]
@@ -1590,7 +1594,7 @@ fn a_new_server_picks_up_panes_held_by_agents() {
     c.send(&format!("{PREFIX}Somega\r"));
     c.wait_for("omega password:");
     c.send("secret\r");
-    c.wait_for("omega ● agent");
+    c.wait_for("omega ● persistent");
     c.send("KEEP=kept; echo on-$FAKE_HOST-$((1+1))\r");
     c.wait_for("on-omega-2");
     c.send(&format!("{PREFIX}\""));
@@ -1610,7 +1614,7 @@ fn a_new_server_picks_up_panes_held_by_agents() {
     // screens and their shells. The local window is gone with the old server.
     let mut c = env.attach();
     c.wait_for("▸1 remote ");
-    c.wait_for("omega ● agent");
+    c.wait_for("omega ● persistent");
     c.wait_for("on-omega-2");
     c.wait_for("lower-2");
     assert!(c.text().contains('─'));
@@ -1650,7 +1654,7 @@ fn layouts_copy_mode_and_mouse() {
     c.send(&format!("{PREFIX}:select-layout tiled\r"));
     c.wait("tiled", |t| t.contains('┼') || (t.contains('│') && t.contains('─')));
     c.send(&format!("{PREFIX}:select-layout nope\r"));
-    c.wait_for("unknown layout: nope");
+    c.wait_for("unknown layout \"nope\"");
 
     // Copy mode: select a word on the line above and copy it.
     c.send(&format!("{PREFIX}:select-layout even-vertical\r"));
@@ -1726,7 +1730,7 @@ fn real_ssh() {
     c.send(&format!("{PREFIX}S{host}\r"));
     c.wait("a connected pane", |t| {
         let l = t.lines().last().unwrap_or("").trim_end().to_string();
-        l.ends_with(" ssh") || l.ends_with(" agent")
+        l.ends_with(" ssh") || l.ends_with(" persistent")
     });
     c.send("echo one-$((1+1))-$SSH_CONNECTION\r");
     c.wait("a remote shell", |t| remote(t, "one"));
@@ -1799,7 +1803,7 @@ fn install_copies_the_binary_and_checks_it_runs() {
         cmd
     };
     let (ok, text) = run(&mut base());
-    assert!(!ok && text.contains("linux is Linux riscv64") && text.contains("peermux-Linux-riscv64"), "{text}");
+    assert!(!ok && text.contains("linux runs Linux riscv64") && text.contains("peermux-Linux-riscv64"), "{text}");
     // (The stand-in host is really this machine, so the "other" binary is a
     // marked copy of this one.)
     let mut marked = std::fs::read(BIN).unwrap();
@@ -1816,7 +1820,7 @@ fn install_copies_the_binary_and_checks_it_runs() {
     std::fs::write(env.dir.join("ssh/uname.linux"), "x/../../secret riscv64\n").unwrap();
     let before = std::fs::read(env.dir.join("home/.local/bin/peermux")).unwrap();
     let (ok, text) = run(&mut base());
-    assert!(!ok && text.contains("described itself in a way peermux cannot use"), "{text}");
+    assert!(!ok && text.contains("could not tell which system"), "{text}");
     assert_eq!(std::fs::read(env.dir.join("home/.local/bin/peermux")).unwrap(), before);
 
     // Not a remote target, or a bad one: refused before anything is run.
@@ -1889,7 +1893,7 @@ fn real_restore() {
     let mut c = env.attach();
     c.wait_for(" 0 ▸0 sh ");
     c.send(&format!("{PREFIX}S{host}\r"));
-    c.wait("an agent pane", |t| t.lines().last().is_some_and(|l| l.trim_end().ends_with(" agent")));
+    c.wait("an agent pane", |t| t.lines().last().is_some_and(|l| l.trim_end().ends_with(" persistent")));
     c.send("KEEP=kept; echo marker-$((20+3))\r");
     c.wait_for("marker-23");
     let pid = std::fs::read_to_string(env.dir.join("rt/default.pid")).unwrap();
@@ -1898,7 +1902,7 @@ fn real_restore() {
 
     let mut c = env.attach();
     c.wait_for("marker-23");
-    c.wait("an agent pane again", |t| t.lines().last().is_some_and(|l| l.trim_end().ends_with(" agent")));
+    c.wait("an agent pane again", |t| t.lines().last().is_some_and(|l| l.trim_end().ends_with(" persistent")));
     c.send("echo still-$KEEP\r");
     c.wait_for("still-kept");
     c.send("exit\r");

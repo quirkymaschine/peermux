@@ -732,7 +732,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             let range = format!(" {} ", msg!("keys.range", first = scroll + 1, last = (scroll + page).min(rows), total = rows));
             put(buf, w.saturating_sub(range.width() as u16), 0, &range, Style::default().fg(Color::Indexed(245)));
         }
-        for (i, (k, v)) in list.iter().enumerate() {
+        for (i, (k, v, command)) in list.iter().enumerate() {
             let (col, row) = (i / rows.max(1), i % rows.max(1));
             if row < scroll || row >= scroll + page {
                 continue;
@@ -740,6 +740,8 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             let (x, y) = ((col * colw) as u16, (row - scroll) as u16 + 1);
             put(buf, x + 1, y, &format!("{k:>keys$}"), Style::default().add_modifier(Modifier::BOLD));
             put(buf, x + keys as u16 + 3, y, v, Style::default());
+            // The command behind the words, for those who know tmux.
+            put(buf, x + (keys + 5 + v.width()) as u16, y, command, Style::default().fg(Color::Indexed(245)));
         }
     }
 
@@ -965,14 +967,14 @@ mod tests {
         assert!(all[14].starts_with(" 0 ▸0 zsh "), "{all:#?}");
         assert!(all[15].starts_with(" ↑↓ move  Enter open  a-z type a host  Esc close"), "{all:#?}");
         assert!(all.iter().any(|l| l.contains("Local shells and SSH hosts")), "{all:#?}");
-        assert!(all.iter().any(|l| l.contains("ssh") && l.contains("alpha") && l.contains("from your ssh config")), "{all:#?}");
+        assert!(all.iter().any(|l| l.contains("ssh") && l.contains("alpha") && l.contains("from your SSH config")), "{all:#?}");
         assert!(!all.iter().any(|l| l.contains("left")), "{all:#?}");
         // Nothing of the panes shows through, their colours included
         // ("right" was red), on any screen that covers them.
         let covered = |buf: &Buffer| !buf.content().iter().any(|c| c.fg == Color::Indexed(1));
         assert!(covered(&buf));
         let at = cursor.unwrap();
-        assert!(all[at.y as usize].contains("Open") && all[at.y as usize].contains("type a host, user@host"), "{all:#?}");
+        assert!(all[at.y as usize].contains("Open") && all[at.y as usize].contains("host, user@host"), "{all:#?}");
         for mode in [Mode::Keys { scroll: 0 }, Mode::Tree { items: vec![], sel: 0 }] {
             ui.mode = mode;
             let mut buf = Buffer::empty(area);
@@ -984,7 +986,7 @@ mod tests {
         draw(&ui, area, &mut buf);
         assert_eq!(buf[(6, 0)].fg, Color::Indexed(1));
         let last = (0..60).map(|x| buf[(x, 15)].symbol().to_string()).collect::<String>();
-        assert!(last.starts_with(" C-b  c new tab  S ssh host  F ssh from here  A save alias"), "{last}");
+        assert!(last.starts_with(" C-b  c new tab  S ssh host  F ssh via this host"), "{last}");
         // Smaller than the view: must not panic.
         let area = Rect::new(0, 0, 3, 2);
         draw(&ui, area, &mut Buffer::empty(area));

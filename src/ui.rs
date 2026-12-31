@@ -271,14 +271,26 @@ impl Ui {
     /// The bindings as the key list shows them: the key, and what it does
     /// with the asking left out (`…` is what a prompt will ask for, `?` a
     /// confirmation).
-    pub fn key_list(&self) -> Vec<(String, String)> {
+    ///
+    /// Each entry: the key, what it does in plain words, and the command
+    /// behind it. A binding the words do not cover has the command alone.
+    pub fn key_list(&self) -> Vec<(String, String, String)> {
         let show = |cmd: &String| match command::parse_str(cmd) {
             Ok(Command::CommandPrompt { template: Some(t), .. }) => t.replace("'%%'", "…").replace("%%", "…"),
             Ok(Command::ConfirmBefore { command, .. }) => format!("{} ?", command.join(" ")),
             Ok(Command::SaveAlias { name: None, .. }) => format!("{cmd} …"),
             _ => cmd.clone(),
         };
-        self.bindings.iter().map(|(k, v)| (pretty(k), show(v))).collect()
+        self.bindings
+            .iter()
+            .map(|(k, v)| {
+                let command = show(v);
+                match describe(&command) {
+                    Some(words) => (pretty(k), words, command),
+                    None => (pretty(k), command, String::new()),
+                }
+            })
+            .collect()
     }
 
     /// How the key list is laid out on a screen `w` wide: (columns, column
@@ -286,8 +298,8 @@ impl Ui {
     /// not fit in height is reached by scrolling.
     pub fn key_layout(&self, w: u16) -> (usize, usize, usize, usize) {
         let list = self.key_list();
-        let keys = list.iter().map(|(k, _)| k.chars().count()).max().unwrap_or(1);
-        let widest = list.iter().map(|(_, v)| v.chars().count()).max().unwrap_or(1);
+        let keys = list.iter().map(|(k, _, _)| k.chars().count()).max().unwrap_or(1);
+        let widest = list.iter().map(|(_, v, c)| v.chars().count() + if c.is_empty() { 0 } else { c.chars().count() + 2 }).max().unwrap_or(1);
         let colw = (keys + widest + 6).min((w as usize).max(1));
         let cols = ((w as usize) / colw).max(1);
         (cols, colw, list.len().div_ceil(cols), keys)
@@ -894,6 +906,60 @@ impl Ui {
     }
 }
 
+/// What a command of the key list does, in plain words: for the commands
+/// the default keys are bound to, as the key list shows them.
+fn describe(shown: &str) -> Option<String> {
+    Some(match shown {
+        "new-window" => msg!("keys.do.new_tab"),
+        "new-window …" => msg!("keys.do.open_host"),
+        "new-window -r …" => msg!("keys.do.open_host_here"),
+        "split-window -h" => msg!("keys.do.split_h"),
+        "split-window -v" => msg!("keys.do.split_v"),
+        "select-pane -t :.+" => msg!("keys.do.next_pane"),
+        "last-pane" => msg!("keys.do.last_pane"),
+        "select-pane -U" => msg!("keys.do.pane_up"),
+        "select-pane -D" => msg!("keys.do.pane_down"),
+        "select-pane -L" => msg!("keys.do.pane_left"),
+        "select-pane -R" => msg!("keys.do.pane_right"),
+        "next-window" => msg!("keys.do.next_tab"),
+        "previous-window" => msg!("keys.do.prev_tab"),
+        "last-window" => msg!("keys.do.last_tab"),
+        "select-window -t …" => msg!("keys.do.goto_tab"),
+        "kill-pane ?" => msg!("keys.do.close_pane"),
+        "kill-window ?" => msg!("keys.do.close_tab"),
+        "resize-pane -Z" => msg!("keys.do.zoom"),
+        "detach-client" => msg!("keys.do.detach"),
+        "copy-mode" => msg!("keys.do.copy_mode"),
+        "copy-mode -u" => msg!("keys.do.page_up"),
+        "command-prompt" => msg!("keys.do.command"),
+        "rename-window …" => msg!("keys.do.rename_tab"),
+        "rename-session …" => msg!("keys.do.rename_session"),
+        "resize-pane -U" => msg!("keys.do.resize_up"),
+        "resize-pane -D" => msg!("keys.do.resize_down"),
+        "resize-pane -L" => msg!("keys.do.resize_left"),
+        "resize-pane -R" => msg!("keys.do.resize_right"),
+        "resize-pane -U 5" => msg!("keys.do.resize_up_more"),
+        "resize-pane -D 5" => msg!("keys.do.resize_down_more"),
+        "resize-pane -L 5" => msg!("keys.do.resize_left_more"),
+        "resize-pane -R 5" => msg!("keys.do.resize_right_more"),
+        "swap-pane -U" => msg!("keys.do.swap_prev"),
+        "swap-pane -D" => msg!("keys.do.swap_next"),
+        "break-pane" => msg!("keys.do.break_pane"),
+        "list-keys" => msg!("keys.do.list_keys"),
+        "next-layout" => msg!("keys.do.next_layout"),
+        "choose-tree" => msg!("keys.do.tree"),
+        "switch-client -p" => msg!("keys.do.prev_session"),
+        "switch-client -n" => msg!("keys.do.next_session"),
+        "save-alias …" => msg!("keys.do.save_alias"),
+        "send-prefix" => msg!("keys.do.send_prefix"),
+        other => match (other.strip_prefix("select-window -t "), other.strip_prefix("select-layout ")) {
+            (Some(n), _) if n.parse::<u32>().is_ok() => msg!("keys.do.tab", n = n),
+            (_, Some(name)) => msg!("keys.do.layout", name = name),
+            _ => return None,
+        },
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1212,8 +1278,8 @@ mod tests {
         ui.welcome();
         let texts = |ui: &Ui, input: &str| ui.welcome_items(input).into_iter().map(|i| i.text).collect::<Vec<_>>();
         assert_eq!(texts(&ui, ""), ["Continue in session 0", "Switch to session work", "New local tab", "New session", "alpha", "alice", "db"]);
-        assert_eq!(ui.welcome_items("")[0].note, "2 windows");
-        assert_eq!(ui.welcome_items("")[1].note, "1 window");
+        assert_eq!(ui.welcome_items("")[0].note, "2 tabs");
+        assert_eq!(ui.welcome_items("")[1].note, "1 tab");
         // Typing narrows the list; what was typed is itself a host to try.
         assert_eq!(texts(&ui, "al"), ["alpha", "alice", "New local tab", "al"]);
         assert_eq!(texts(&ui, "db"), ["db"]);
@@ -1244,14 +1310,14 @@ mod tests {
         assert_eq!(ui.hints().lead.as_deref(), Some("C-b"));
         assert_eq!(
             keys(&ui),
-            "c new tab | S ssh host | F ssh from here | A save alias | % \" split | ←↑↓→ pane | n p next/previous tab | z zoom | [ scroll and copy | w sessions | d detach | ? all keys"
+            "c new tab | S ssh host | F ssh via this host | A save alias | % \" split | ←↑↓→ switch pane | n p next/previous tab | z zoom | [ scroll and copy | w sessions and tabs | d detach | ? all keys"
         );
         // Only a pane on another host has a route to save.
         ui.view.focus = 2;
-        assert!(keys(&ui).starts_with("c new tab | S ssh host | F ssh from here | % \" split | "), "{}", keys(&ui));
+        assert!(keys(&ui).starts_with("c new tab | S ssh host | F ssh via this host | % \" split | "), "{}", keys(&ui));
         ui.view.focus = 1;
         feed(&mut ui, &[b"\x02["]);
-        assert_eq!(keys(&ui), "←↑↓→ hjkl move | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q quit");
+        assert_eq!(keys(&ui), "←↑↓→ hjkl move | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave");
         feed(&mut ui, &[b"q\x02:"]);
         assert_eq!(keys(&ui), "Enter run | Esc cancel | C-u clear");
         feed(&mut ui, &[b"\x03\x02x"]);
@@ -1261,7 +1327,7 @@ mod tests {
         // A key that was moved shows where it is now; one that was removed
         // is not offered.
         let ui = ui_with("[keys]\n\"c\" = \"\"\n\"t\" = \"new-window\"\n\"S\" = \"\"\n\"%\" = \"\"");
-        assert!(keys(&ui).starts_with("t new tab | F ssh from here | A save alias | \" split | "), "{}", keys(&ui));
+        assert!(keys(&ui).starts_with("t new tab | F ssh via this host | A save alias | \" split | "), "{}", keys(&ui));
     }
 
     #[test]
@@ -1269,7 +1335,7 @@ mod tests {
         let mut ui = ui();
         feed(&mut ui, &[b"\x02A"]);
         let Mode::Prompt { label, input, template } = &ui.mode else { panic!("{:?}", ui.mode) };
-        assert_eq!((label.as_str(), template.as_deref()), ("(alias)", Some("save-alias '%%'")));
+        assert_eq!((label.as_str(), template.as_deref()), ("Alias name:", Some("save-alias '%%'")));
         let offered = input.clone();
         assert!(offered.split('-').count() == 4 && crate::alias::valid_name(&offered), "{offered}");
         // Enter keeps the name offered.
@@ -1306,17 +1372,20 @@ mod tests {
     fn key_list_fits_and_scrolls() {
         let mut ui = ui();
         let list = ui.key_list();
-        let find = |k: &str| list.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str()).unwrap();
-        assert_eq!(find("c"), "new-window");
-        assert_eq!(find("S"), "new-window …");
-        assert_eq!(find("A"), "save-alias …");
-        assert_eq!(find("$"), "rename-session …");
-        assert_eq!(find("x"), "kill-pane ?");
-        assert_eq!(find("←"), "select-pane -L");
-        // 90 columns: two whole columns.
-        let (cols, colw, rows, _) = ui.key_layout(90);
-        assert!(cols == 2 && cols * colw <= 90 && rows == list.len().div_ceil(2), "{cols} {colw} {rows}");
-        assert!(list.iter().all(|(k, v)| k.chars().count() + 2 + v.chars().count() < colw));
+        let find = |k: &str| list.iter().find(|(key, _, _)| key == k).map(|(_, v, c)| (v.as_str(), c.as_str())).unwrap();
+        assert_eq!(find("c"), ("new local tab", "new-window"));
+        assert_eq!(find("S"), ("open a host", "new-window …"));
+        assert_eq!(find("A"), ("save this pane’s route as an alias", "save-alias …"));
+        assert_eq!(find("$"), ("rename the session", "rename-session …"));
+        assert_eq!(find("x"), ("close this pane (asks)", "kill-pane ?"));
+        assert_eq!(find("←"), ("pane to the left", "select-pane -L"));
+        assert_eq!((find("3"), find("M-1").0.starts_with("layout ")), (("tab 3", "select-window -t 3"), true));
+        // Every default key says what it does.
+        assert!(list.iter().all(|(_, _, c)| !c.is_empty()), "{:?}", list.iter().filter(|(_, _, c)| c.is_empty()).collect::<Vec<_>>());
+        // 140 columns: two whole columns.
+        let (cols, colw, rows, _) = ui.key_layout(140);
+        assert!(cols == 2 && cols * colw <= 140 && rows == list.len().div_ceil(2), "{cols} {colw} {rows}");
+        assert!(list.iter().all(|(k, v, c)| k.chars().count() + 4 + v.chars().count() + c.chars().count() < colw));
         // This screen is 81 wide and shows 9 rows: one column, scrolled.
         let (cols, _, rows, _) = ui.key_layout(81);
         assert!(cols == 1 && rows == list.len() && rows > ui.key_page());
@@ -1343,10 +1412,7 @@ mod tests {
         let mut ui = ui();
         feed(&mut ui, &[b"\x02w"]);
         let Mode::Tree { items, sel } = &ui.mode else { panic!() };
-        assert_eq!(
-            items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(),
-            ["0: 2 windows", "    0: sh", "    1: db", "work: 1 window", "    0: vim"]
-        );
+        assert_eq!(items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["0: 2 tabs", "    0: sh", "    1: db", "work: 1 tab", "    0: vim"]);
         assert_eq!(*sel, 2);
         assert_eq!(feed(&mut ui, &[b"jj\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "work".into(), window: Some(0) }))]);
         assert_eq!(feed(&mut ui, &[b"\x02skkkkkk\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "0".into(), window: None }))]);
