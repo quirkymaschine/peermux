@@ -1,3 +1,5 @@
+<p align="center"><img src="web/icon.svg" width="160" height="160" alt="The Peermux logo: a prompt arrow and a cursor"></p>
+
 <h1 align="center">Peermux</h1>
 
 <h2 align="center">the *flattened* terminal multiplexer</h2>
