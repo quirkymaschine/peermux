@@ -803,14 +803,15 @@ impl Ui {
 
     /// How a level's list of keys is laid out on a screen `w` wide:
     /// (columns, column width, rows, width of the keys). Every entry fits
-    /// whole, after its tick where the list has `ticks`; what does not fit
-    /// in height is reached by scrolling.
-    pub fn key_layout(&self, level: Level, w: u16, ticks: bool) -> (usize, usize, usize, usize) {
+    /// whole, after the room for its tick: that room is there whether the
+    /// ticks are shown or not, so that nothing moves when they come and
+    /// go. What does not fit in height is reached by scrolling.
+    pub fn key_layout(&self, level: Level, w: u16) -> (usize, usize, usize, usize) {
         let list = self.rows(level);
         let keys = list.iter().map(|r| r.keys().chars().count()).max().unwrap_or(1);
         let widest =
             list.iter().map(|r| r.what.chars().count() + if r.command.is_empty() { 0 } else { r.command.chars().count() + 2 }).max().unwrap_or(1);
-        let colw = (keys + widest + if ticks { 10 } else { 6 }).min((w as usize).max(1));
+        let colw = (keys + widest + 10).min((w as usize).max(1));
         let cols = ((w as usize) / colw).max(1);
         (cols, colw, list.len().div_ceil(cols), keys)
     }
@@ -1059,7 +1060,7 @@ impl Ui {
             Mode::Copy(state) => self.copy_key(state, key_name(unit).as_deref(), out),
             Mode::Keys { level, mut scroll, sel, back } => {
                 let page = self.key_page();
-                let (count, per_col) = (self.rows(level).len(), self.key_layout(level, self.view.cols, sel.is_some()).2.max(1));
+                let (count, per_col) = (self.rows(level).len(), self.key_layout(level, self.view.cols).2.max(1));
                 let last = count.saturating_sub(1);
                 let key = key_name(unit);
                 match (key.as_deref(), sel) {
@@ -1075,9 +1076,7 @@ impl Ui {
                             _ => "",
                         };
                         let sel = self.rows(level).iter().position(|r| r.id == safe).unwrap_or(scroll.min(last));
-                        // With the ticks the list may have fewer columns, and
-                        // so more rows: the one chosen is to be on screen.
-                        let per_col = self.key_layout(level, self.view.cols, true).2.max(1);
+                        // The one chosen is to be on screen.
                         let row = sel % per_col;
                         let scroll = if row < scroll {
                             row
@@ -2831,17 +2830,16 @@ mod tests {
         // Every default key says what it does.
         assert!(list.iter().all(|r| !r.command.is_empty()), "{:?}", list.iter().filter(|r| r.command.is_empty()).map(Row::keys).collect::<Vec<_>>());
         // 140 columns: two whole columns.
-        let (cols, colw, rows, _) = ui.key_layout(Level::Prefix, 140, false);
+        let (cols, colw, rows, _) = ui.key_layout(Level::Prefix, 140);
         assert!(cols == 2 && cols * colw <= 140 && rows == list.len().div_ceil(2), "{cols} {colw} {rows}");
-        assert!(list.iter().all(|r| r.keys().chars().count() + 4 + r.what.chars().count() + r.command.chars().count() < colw));
-        // With the ticks an entry is that much wider.
-        assert_eq!(ui.key_layout(Level::Prefix, 140, true).1, colw + 4);
+        // With the room for a tick before each, shown or not.
+        assert!(list.iter().all(|r| r.keys().chars().count() + 8 + r.what.chars().count() + r.command.chars().count() < colw));
         // This screen is 81 wide and shows 9 rows: one column, scrolled.
-        let (cols, _, rows, _) = ui.key_layout(Level::Prefix, 81, false);
+        let (cols, _, rows, _) = ui.key_layout(Level::Prefix, 81);
         let page = ui.key_page();
         assert!(cols == 1 && rows == list.len() && rows > page);
         // Too narrow for one: still one column.
-        assert_eq!(ui.key_layout(Level::Prefix, 10, false).0, 1);
+        assert_eq!(ui.key_layout(Level::Prefix, 10).0, 1);
         let at = |ui: &Ui| match &ui.mode {
             Mode::Keys { level: Level::Prefix, scroll, sel, .. } => (*scroll, *sel),
             other => panic!("{other:?}"),

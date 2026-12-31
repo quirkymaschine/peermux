@@ -976,9 +976,10 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     if let Mode::Keys { level, scroll, sel, .. } = &ui.mode {
         blank(buf, w, body);
         let list = ui.rows(*level);
-        // With the ticks every entry is that much further right.
-        let ticks = if sel.is_some() { 4 } else { 0 };
-        let (_, colw, rows, keys) = ui.key_layout(*level, w, sel.is_some());
+        // The room for a tick is before every entry, shown or not, so
+        // that the list stays where it is when the ticks come and go.
+        let ticks = 4;
+        let (_, colw, rows, keys) = ui.key_layout(*level, w);
         let page = body.saturating_sub(1) as usize;
         let scroll = (*scroll).min(rows.saturating_sub(page));
         put(buf, 0, 0, &format!(" {} ", ui.keys_title(*level)), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
@@ -1348,8 +1349,18 @@ mod tests {
         // As the list is by itself there are no ticks; `t` shows them.
         let mut buf = Buffer::empty(area);
         draw(&ui, area, &mut buf);
-        assert!(!(0..area.height).any(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().contains("[ ]")));
+        let lines = |buf: &Buffer| {
+            (1..area.height - 2).map(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>()).collect::<Vec<_>>()
+        };
+        let before = lines(&buf);
+        assert!(!before.iter().any(|l| l.contains("[ ]") || l.contains("[x]")));
         keys(&mut ui, b"t");
+        // They come where room was left for them: nothing else moves.
+        let mut buf = Buffer::empty(area);
+        draw(&ui, area, &mut buf);
+        let after = lines(&buf);
+        assert!(after.iter().any(|l| l.contains("[x]")) && after.iter().any(|l| l.contains("[ ]")));
+        assert_eq!(after.iter().map(|l| l.replace("[x]", "   ").replace("[ ]", "   ")).collect::<Vec<_>>(), before);
         assert_eq!(
             click(&mut ui, area, None, "[ ]"),
             [Effect::SaveHints {
