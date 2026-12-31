@@ -20,7 +20,7 @@ Supported architectures: macOS and Linux (arm64 and x86-64), and on Windows insi
 - Connect to SSH hosts straight from the program (uses ssh configs from the n-1'th host)
 - **Chains**: Nested to the nth degree! The only thing stopping you is latency, realistically
 - Aliases for chains
-- A hints bar that shows the keys you tick in the list of keys (`prefix ?`, then Space)
+- A hints bar that shows the keys you tick in the list of keys (`prefix ?`, then `t` and Space)
 - File transfer to, from and between hosts, through any chain (`peermux cp`, or `prefix U` / `prefix D` in a pane)
 - Mouse support
 - Web UI (with authentication)

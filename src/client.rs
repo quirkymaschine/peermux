@@ -976,7 +976,9 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     if let Mode::Keys { level, scroll, sel, .. } = &ui.mode {
         blank(buf, w, body);
         let list = ui.rows(*level);
-        let (_, colw, rows, keys) = ui.key_layout(*level, w);
+        // With the ticks every entry is that much further right.
+        let ticks = if sel.is_some() { 4 } else { 0 };
+        let (_, colw, rows, keys) = ui.key_layout(*level, w, sel.is_some());
         let page = body.saturating_sub(1) as usize;
         let scroll = (*scroll).min(rows.saturating_sub(page));
         put(buf, 0, 0, &format!(" {} ", ui.keys_title(*level)), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
@@ -990,23 +992,25 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 continue;
             }
             let (x, y) = ((col * colw) as u16, (row - scroll) as u16 + 1);
-            // The one the keys act on.
-            let (plain, dim) = if i == *sel {
+            // The one the keys act on, where the ticks are.
+            let (plain, dim) = if *sel == Some(i) {
                 let lit = Style::default().fg(Color::Black).bg(ACCENT);
                 put(buf, x, y, &" ".repeat(colw.saturating_sub(1)), lit);
                 (lit, lit)
             } else {
                 (Style::default(), Style::default().fg(Color::Indexed(245)))
             };
-            // A click on the tick is the tick; on the rest, the key.
-            ui.zone(x, x + 4, y, Act::Tick(i));
-            ui.zone(x + 4, x + colw as u16, y, Act::Pick(i));
-            put(buf, x, y, if entry.on { "[x]" } else { "[ ]" }, plain);
+            // A click on an entry is its key; on its tick, the tick.
+            if sel.is_some() {
+                ui.zone(x, x + ticks, y, Act::Tick(i));
+                put(buf, x, y, if entry.on { "[x]" } else { "[ ]" }, plain);
+            }
+            ui.zone(x + ticks, x + colw as u16, y, Act::Pick(i));
             let k = entry.keys();
-            put(buf, x + 5, y, &format!("{k:>keys$}"), plain.add_modifier(Modifier::BOLD));
-            put(buf, x + keys as u16 + 7, y, &entry.what, plain);
+            put(buf, x + ticks + 1, y, &format!("{k:>keys$}"), plain.add_modifier(Modifier::BOLD));
+            put(buf, x + ticks + keys as u16 + 3, y, &entry.what, plain);
             // The command behind the words, for those who know tmux.
-            put(buf, x + (keys + 9 + entry.what.width()) as u16, y, &entry.command, dim);
+            put(buf, x + ticks + (keys + 5 + entry.what.width()) as u16, y, &entry.command, dim);
         }
     }
 
@@ -1341,6 +1345,11 @@ mod tests {
         assert_eq!(ui.mode, Mode::Normal);
         // The list of that mode's keys: the tick of an entry, and the entry.
         keys(&mut ui, b"\x02[?");
+        // As the list is by itself there are no ticks; `t` shows them.
+        let mut buf = Buffer::empty(area);
+        draw(&ui, area, &mut buf);
+        assert!(!(0..area.height).any(|y| (0..area.width).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>().contains("[ ]")));
+        keys(&mut ui, b"t");
         assert_eq!(
             click(&mut ui, area, None, "[ ]"),
             [Effect::SaveHints {
@@ -1348,7 +1357,7 @@ mod tests {
                 ids: Some(["move", "page", "word", "line_ends", "top_bottom", "select", "copy", "quit", "all_keys"].map(String::from).to_vec()),
             }]
         );
-        assert!(matches!(ui.mode, Mode::Keys { level: crate::ui::Level::Copy, sel: 1, .. }), "{:?}", ui.mode);
+        assert!(matches!(ui.mode, Mode::Keys { level: crate::ui::Level::Copy, sel: Some(1), .. }), "{:?}", ui.mode);
         assert_eq!(click(&mut ui, area, None, "leave"), []);
         assert_eq!(ui.mode, Mode::Normal);
 
@@ -1458,7 +1467,7 @@ mod tests {
         let at = cursor.unwrap();
         assert!(all[at.y as usize].contains("Open") && all[at.y as usize].contains("host, user@host"), "{all:#?}");
         for mode in
-            [Mode::Keys { level: crate::ui::Level::Prefix, scroll: 0, sel: 0, back: Box::new(Mode::Normal) }, Mode::Tree { items: vec![], sel: 0 }]
+            [Mode::Keys { level: crate::ui::Level::Prefix, scroll: 0, sel: None, back: Box::new(Mode::Normal) }, Mode::Tree { items: vec![], sel: 0 }]
         {
             ui.mode = mode;
             let mut buf = Buffer::empty(area);

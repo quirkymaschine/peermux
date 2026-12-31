@@ -64,12 +64,13 @@ pub enum Mode {
         action: Confirming,
     },
     Copy(CopyState),
-    /// The keys of a level: `sel` is the one chosen, the list is `scroll`
-    /// rows down, and `back` is what closing it returns to.
+    /// The keys of a level, `scroll` rows down; `back` is what closing it
+    /// returns to. With `sel` it shows which of them the hints bar has,
+    /// as ticks, and that is the one the keys act on.
     Keys {
         level: Level,
         scroll: usize,
-        sel: usize,
+        sel: Option<usize>,
         back: Box<Mode>,
     },
     /// The prefix was pressed over this: the key that lists the keys lists
@@ -561,7 +562,8 @@ impl Ui {
                 all(true),
             ],
             Level::Keys => vec![
-                row("move", &[("↑", up), ("↓", down), (" PgUp", b"\x1b[5~"), (" PgDn", b"\x1b[6~")], "", msg!("hint.move"), true),
+                row("move", &[("↑", up), ("↓", down), (" PgUp", b"\x1b[5~"), (" PgDn", b"\x1b[6~")], "", msg!("hint.scroll"), true),
+                row("ticks", &[("t", b"t")], "", msg!("hint.ticks"), true),
                 row("tick", &[("Space", b" ")], "", msg!("hint.tick"), true),
                 row("do", &[("Enter", b"\r")], "", msg!("hint.do"), true),
                 row("close", &[("q", b"q")], "", msg!("hint.close"), true),
@@ -643,6 +645,10 @@ impl Ui {
         }
         let level = Self::level_of(&self.mode);
         let mut rows: Vec<Row> = self.rows(level).into_iter().filter(|r| r.on && !r.hidden).collect();
+        // The keys for the ticks are for when the ticks are there.
+        if let Mode::Keys { sel: None, .. } = self.mode {
+            rows.retain(|r| r.id != "tick" && r.id != "do");
+        }
         rows.sort_by_key(|r| r.place);
         let mut items: Vec<(usize, Hint)> = Vec::new();
         for r in rows {
@@ -676,16 +682,9 @@ impl Ui {
         }
     }
 
-    /// The list of a level's keys, over `back`. At a question it starts on
-    /// the answer that does nothing, so that Enter alone is never a yes.
+    /// The list of a level's keys, over `back`.
     fn open_keys(&mut self, level: Level, back: Mode) {
-        let safe = match level {
-            Level::Confirm => "no",
-            Level::Leave => "cancel",
-            _ => "",
-        };
-        let sel = self.rows(level).iter().position(|r| r.id == safe).unwrap_or(0);
-        self.mode = Mode::Keys { level, scroll: 0, sel, back: Box::new(back) };
+        self.mode = Mode::Keys { level, scroll: 0, sel: None, back: Box::new(back) };
     }
 
     /// In copy mode, or in a list of keys that was opened over it.
@@ -716,7 +715,15 @@ impl Ui {
     /// Do what an entry of a level's list is the key for, where the list
     /// was opened from.
     fn do_row(&mut self, level: Level, i: usize, back: Mode, out: &mut Vec<Effect>) {
-        match self.rows(level).get(i).and_then(|r| r.parts.iter().find_map(|(_, act)| act.clone())) {
+        let rows = self.rows(level);
+        // The keys for the ticks, chosen in the list of a list's own keys
+        // while that list shows none: they are what it then shows.
+        let for_ticks = level == Level::Keys && rows.get(i).is_some_and(|r| r.id == "tick" || r.id == "do");
+        if for_ticks && matches!(back, Mode::Keys { sel: None, .. }) {
+            self.mode = back;
+            return self.on_unit(b"t", out);
+        }
+        match rows.get(i).and_then(|r| r.parts.iter().find_map(|(_, act)| act.clone())) {
             Some(Act::Bound(key)) => {
                 self.mode = Mode::Normal;
                 self.bound(&key, out);
@@ -759,14 +766,19 @@ impl Ui {
                 self.bound(&key, out);
             }
             Act::Pick(i) => {
-                if let Mode::Tree { sel, .. } | Mode::Welcome { sel, .. } | Mode::Keys { sel, .. } = &mut self.mode {
+                if let Mode::Tree { sel, .. } | Mode::Welcome { sel, .. } = &mut self.mode {
                     *sel = i;
                     self.on_unit(b"\r", out);
+                } else if matches!(self.mode, Mode::Keys { .. }) {
+                    // An entry of the list of keys is its key.
+                    if let Mode::Keys { level, back, .. } = std::mem::replace(&mut self.mode, Mode::Normal) {
+                        self.do_row(level, i, *back, out);
+                    }
                 }
             }
             Act::Tick(i) => {
-                if let Mode::Keys { level, sel, .. } = &mut self.mode {
-                    *sel = i;
+                if let Mode::Keys { level, sel: sel @ Some(_), .. } = &mut self.mode {
+                    *sel = Some(i);
                     let level = *level;
                     self.tick(level, i, out);
                 }
@@ -777,14 +789,14 @@ impl Ui {
 
     /// How a level's list of keys is laid out on a screen `w` wide:
     /// (columns, column width, rows, width of the keys). Every entry fits
-    /// whole, after its tick; what does not fit in height is reached by
-    /// scrolling.
-    pub fn key_layout(&self, level: Level, w: u16) -> (usize, usize, usize, usize) {
+    /// whole, after its tick where the list has `ticks`; what does not fit
+    /// in height is reached by scrolling.
+    pub fn key_layout(&self, level: Level, w: u16, ticks: bool) -> (usize, usize, usize, usize) {
         let list = self.rows(level);
         let keys = list.iter().map(|r| r.keys().chars().count()).max().unwrap_or(1);
         let widest =
             list.iter().map(|r| r.what.chars().count() + if r.command.is_empty() { 0 } else { r.command.chars().count() + 2 }).max().unwrap_or(1);
-        let colw = (keys + widest + 10).min((w as usize).max(1));
+        let colw = (keys + widest + if ticks { 10 } else { 6 }).min((w as usize).max(1));
         let cols = ((w as usize) / colw).max(1);
         (cols, colw, list.len().div_ceil(cols), keys)
     }
@@ -917,6 +929,12 @@ impl Ui {
             return;
         }
         self.message = None;
+        // A key in a list of keys may change what it shows, or which list
+        // it is: what was drawn to be clicked is not there any more, until
+        // the next frame.
+        if matches!(self.mode, Mode::Keys { .. }) {
+            self.zones.borrow_mut().clear();
+        }
         // The list of a level's keys: `?` where that is not text or an
         // answer, and where it is, the prefix first.
         let lists = match &self.mode {
@@ -1025,14 +1043,52 @@ impl Ui {
                 }
             }
             Mode::Copy(state) => self.copy_key(state, key_name(unit).as_deref(), out),
-            Mode::Keys { level, mut scroll, mut sel, back } => {
+            Mode::Keys { level, mut scroll, sel, back } => {
                 let page = self.key_page();
-                let (count, per_col) = (self.rows(level).len(), self.key_layout(level, self.view.cols).2.max(1));
+                let (count, per_col) = (self.rows(level).len(), self.key_layout(level, self.view.cols, sel.is_some()).2.max(1));
                 let last = count.saturating_sub(1);
-                match key_name(unit).as_deref() {
-                    Some("q") | Some("Escape") | Some("C-c") => self.mode = *back,
-                    Some("Enter") => self.do_row(level, sel, *back, out),
-                    key => {
+                let key = key_name(unit);
+                match (key.as_deref(), sel) {
+                    (Some("q") | Some("Escape") | Some("C-c"), _) | (Some("Enter"), None) => self.mode = *back,
+                    // The ticks: there, or not. They come with one entry
+                    // chosen: at a question the answer that does nothing,
+                    // so that Enter alone is never a yes.
+                    (Some("t"), Some(_)) => self.mode = Mode::Keys { level, scroll, sel: None, back },
+                    (Some("t"), None) => {
+                        let safe = match level {
+                            Level::Confirm => "no",
+                            Level::Leave => "cancel",
+                            _ => "",
+                        };
+                        let sel = self.rows(level).iter().position(|r| r.id == safe).unwrap_or(scroll.min(last));
+                        // With the ticks the list may have fewer columns, and
+                        // so more rows: the one chosen is to be on screen.
+                        let per_col = self.key_layout(level, self.view.cols, true).2.max(1);
+                        let row = sel % per_col;
+                        let scroll = if row < scroll {
+                            row
+                        } else if row >= scroll + page {
+                            row + 1 - page
+                        } else {
+                            scroll
+                        };
+                        self.mode = Mode::Keys { level, scroll: scroll.min(per_col.saturating_sub(page)), sel: Some(sel), back };
+                    }
+                    // As it is without them: the keys scroll.
+                    (key, None) => {
+                        match key {
+                            Some("Up") | Some("k") => scroll = scroll.saturating_sub(1),
+                            Some("Down") | Some("j") => scroll += 1,
+                            Some("PPage") | Some("C-b") => scroll = scroll.saturating_sub(page),
+                            Some("NPage") | Some("C-f") | Some("Space") => scroll += page,
+                            Some("g") | Some("Home") => scroll = 0,
+                            Some("G") | Some("End") => scroll = per_col,
+                            _ => {}
+                        }
+                        self.mode = Mode::Keys { level, scroll: scroll.min(per_col.saturating_sub(page)), sel: None, back };
+                    }
+                    (Some("Enter"), Some(sel)) => self.do_row(level, sel, *back, out),
+                    (key, Some(mut sel)) => {
                         match key {
                             Some("Up") | Some("k") => sel = sel.saturating_sub(1),
                             Some("Down") | Some("j") => sel += 1,
@@ -1055,7 +1111,7 @@ impl Ui {
                         } else if row >= scroll + page {
                             scroll = row + 1 - page;
                         }
-                        self.mode = Mode::Keys { level, scroll: scroll.min(per_col.saturating_sub(page)), sel, back };
+                        self.mode = Mode::Keys { level, scroll: scroll.min(per_col.saturating_sub(page)), sel: Some(sel), back };
                     }
                 }
             }
@@ -2565,7 +2621,7 @@ mod tests {
         assert_eq!(at(&ui), start);
         feed(&mut ui, &[b"q\x02?"]);
         assert_eq!(feed(&mut ui, &[b"\x1b[<65;5;3M"]), []);
-        assert!(matches!(ui.mode, Mode::Keys { sel: 3, .. }), "{:?}", ui.mode);
+        assert!(matches!(ui.mode, Mode::Keys { scroll: 3, sel: None, .. }), "{:?}", ui.mode);
         // A press there that is on nothing does nothing.
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M\x1b[<0;5;3m"]), []);
         assert!(matches!(ui.mode, Mode::Keys { .. }));
@@ -2761,43 +2817,61 @@ mod tests {
         // Every default key says what it does.
         assert!(list.iter().all(|r| !r.command.is_empty()), "{:?}", list.iter().filter(|r| r.command.is_empty()).map(Row::keys).collect::<Vec<_>>());
         // 140 columns: two whole columns.
-        let (cols, colw, rows, _) = ui.key_layout(Level::Prefix, 140);
+        let (cols, colw, rows, _) = ui.key_layout(Level::Prefix, 140, false);
         assert!(cols == 2 && cols * colw <= 140 && rows == list.len().div_ceil(2), "{cols} {colw} {rows}");
-        assert!(list.iter().all(|r| r.keys().chars().count() + 8 + r.what.chars().count() + r.command.chars().count() < colw));
+        assert!(list.iter().all(|r| r.keys().chars().count() + 4 + r.what.chars().count() + r.command.chars().count() < colw));
+        // With the ticks an entry is that much wider.
+        assert_eq!(ui.key_layout(Level::Prefix, 140, true).1, colw + 4);
         // This screen is 81 wide and shows 9 rows: one column, scrolled.
-        let (cols, _, rows, _) = ui.key_layout(Level::Prefix, 81);
+        let (cols, _, rows, _) = ui.key_layout(Level::Prefix, 81, false);
         let page = ui.key_page();
         assert!(cols == 1 && rows == list.len() && rows > page);
         // Too narrow for one: still one column.
-        assert_eq!(ui.key_layout(Level::Prefix, 10).0, 1);
+        assert_eq!(ui.key_layout(Level::Prefix, 10, false).0, 1);
         let at = |ui: &Ui| match &ui.mode {
-            Mode::Keys { level: Level::Prefix, scroll, sel, .. } => (*sel, *scroll),
+            Mode::Keys { level: Level::Prefix, scroll, sel, .. } => (*scroll, *sel),
             other => panic!("{other:?}"),
         };
+        // As it is by itself the list only scrolls.
         feed(&mut ui, &[b"\x02?"]);
-        assert_eq!(at(&ui), (0, 0));
-        // The one chosen moves, and the list only when it would leave.
+        assert_eq!(at(&ui), (0, None));
         feed(&mut ui, &[b"jj\x1b[A"]);
-        assert_eq!(at(&ui), (1, 0));
-        feed(&mut ui, &[b"\x1b[6~"]);
-        assert_eq!(at(&ui), (1 + page, page));
-        feed(&mut ui, &[b"\x1b[5~"]);
-        assert_eq!(at(&ui), (1, 0));
+        assert_eq!(at(&ui), (1, None));
         feed(&mut ui, &[b"G"]);
-        assert_eq!(at(&ui), (rows - 1, rows - page));
-        feed(&mut ui, &[b"jjjj\x1b[6~"]);
-        assert_eq!(at(&ui), (rows - 1, rows - page));
-        feed(&mut ui, &[b"k"]);
-        assert_eq!(at(&ui), (rows - 2, rows - page));
+        assert_eq!(at(&ui), (rows - page, None));
+        feed(&mut ui, &[b"jjjj \x1b[6~"]);
+        assert_eq!(at(&ui), (rows - page, None));
         feed(&mut ui, &[b"g"]);
-        assert_eq!(at(&ui), (0, 0));
-        // Other keys neither close it nor reach the pane; q closes.
-        assert_eq!(feed(&mut ui, &[b"ic"]), []);
-        assert_eq!(at(&ui), (0, 0));
+        assert_eq!(at(&ui), (0, None));
+        // Other keys neither close it nor reach the pane, and nothing is
+        // ticked; q closes, and so does Enter.
+        assert_eq!(feed(&mut ui, &[b"xc "]), []);
+        assert_eq!(at(&ui), (page, None));
         assert_eq!(feed(&mut ui, &[b"qz"]), [input(b"z")]);
-        // Enter is the key that is chosen.
+        assert_eq!(feed(&mut ui, &[b"\x02?\rz"]), [input(b"z")]);
+
+        // `t` brings the ticks, and with them one entry that is chosen:
+        // the first on screen. It moves, and the list only when it would
+        // leave.
+        feed(&mut ui, &[b"\x02?jjt"]);
+        assert_eq!(at(&ui), (2, Some(2)));
+        feed(&mut ui, &[b"gjj\x1b[A"]);
+        assert_eq!(at(&ui), (0, Some(1)));
+        feed(&mut ui, &[b"\x1b[6~"]);
+        assert_eq!(at(&ui), (page, Some(1 + page)));
+        feed(&mut ui, &[b"\x1b[5~"]);
+        assert_eq!(at(&ui), (0, Some(1)));
+        feed(&mut ui, &[b"G"]);
+        assert_eq!(at(&ui), (rows - page, Some(rows - 1)));
+        feed(&mut ui, &[b"jjjj\x1b[6~k"]);
+        assert_eq!(at(&ui), (rows - page, Some(rows - 2)));
+        // `t` again and they are gone; the list stays where it is.
+        feed(&mut ui, &[b"t"]);
+        assert_eq!(at(&ui), (rows - page, None));
+        feed(&mut ui, &[b"q"]);
+        // With the ticks, Enter is the key that is chosen.
         let c = list.iter().position(|r| r.id == "c").unwrap();
-        feed(&mut ui, &[b"\x02?"]);
+        feed(&mut ui, &[b"\x02?tg"]);
         for _ in 0..c {
             feed(&mut ui, &[b"j"]);
         }
@@ -2830,7 +2904,7 @@ mod tests {
 
         // After the prefix: a key that was not on the bar is put there,
         // after the ones that are, in its own words.
-        feed(&mut ui, &[b"\x02?"]);
+        feed(&mut ui, &[b"\x02?t"]);
         to(&mut ui, Level::Prefix, "x");
         let out = feed(&mut ui, &[b" "]);
         let Some(Effect::SaveHints { level: "prefix", ids: Some(ids) }) = out.first() else { panic!("{out:?}") };
@@ -2838,14 +2912,14 @@ mod tests {
         feed(&mut ui, &[b"q"]);
         assert!(bar(&ui).ends_with("| d detach | ? all keys | x close this pane (asks)"), "{}", bar(&ui));
         // One of two that share a hint goes: the other stays under it.
-        feed(&mut ui, &[b"\x02?"]);
+        feed(&mut ui, &[b"\x02?t"]);
         to(&mut ui, Level::Prefix, "%");
         feed(&mut ui, &[b"x"]);
         to(&mut ui, Level::Prefix, "x");
         feed(&mut ui, &[b" q"]);
         assert!(bar(&ui).contains("| \" split | ←↑↓→ switch pane |") && bar(&ui).ends_with("| ? all keys"), "{}", bar(&ui));
         // Ticked again, it is as it is by itself, which is not a list.
-        feed(&mut ui, &[b"\x02?"]);
+        feed(&mut ui, &[b"\x02?t"]);
         to(&mut ui, Level::Prefix, "%");
         assert_eq!(feed(&mut ui, &[b" "]), [Effect::SaveHints { level: "prefix", ids: None }]);
         feed(&mut ui, &[b"q"]);
@@ -2858,7 +2932,11 @@ mod tests {
         let was = *was;
         feed(&mut ui, &[b"?"]);
         assert!(matches!(ui.mode, Mode::Keys { level: Level::Copy, .. }), "{:?}", ui.mode);
-        assert_eq!(bar(&ui), "↑↓ PgUp PgDn move | Space show in the bar or not | Enter do it | q close");
+        // As it was before there were ticks; Space pages and ticks nothing.
+        assert_eq!(bar(&ui), "↑↓ PgUp PgDn scroll | t choose what the bar shows | q close");
+        assert_eq!(feed(&mut ui, &[b" x"]), []);
+        feed(&mut ui, &[b"t"]);
+        assert_eq!(bar(&ui), "↑↓ PgUp PgDn scroll | t choose what the bar shows | Space show in the bar or not | Enter do it | q close");
         to(&mut ui, Level::Copy, "half_page");
         assert_eq!(
             feed(&mut ui, &[b" "]),
@@ -2869,6 +2947,13 @@ mod tests {
         // The list of keys has keys too; from there `?` is nothing more.
         feed(&mut ui, &[b"?"]);
         assert!(matches!(ui.mode, Mode::Keys { level: Level::Keys, .. }), "{:?}", ui.mode);
+        // Its key for a tick, chosen while the list under it shows none,
+        // shows them there and ticks nothing.
+        feed(&mut ui, &[b"qt?t"]);
+        to(&mut ui, Level::Keys, "tick");
+        assert_eq!(feed(&mut ui, &[b"\r"]), []);
+        assert!(matches!(ui.mode, Mode::Keys { level: Level::Copy, sel: Some(_), .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"?"]);
         feed(&mut ui, &[b"?"]);
         assert!(matches!(ui.mode, Mode::Keys { level: Level::Keys, .. }), "{:?}", ui.mode);
         feed(&mut ui, &[b"q"]);
@@ -2880,7 +2965,7 @@ mod tests {
             "←↑↓→ hjkl move | C-u C-d half a page up/down | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave"
         );
         // Unticked, the key still does it; and Enter on an entry is its key.
-        feed(&mut ui, &[b"?"]);
+        feed(&mut ui, &[b"?t"]);
         to(&mut ui, Level::Copy, "quit");
         assert_eq!(feed(&mut ui, &[b"\r"]), []);
         assert_eq!(ui.mode, Mode::Normal);
@@ -2915,6 +3000,7 @@ mod tests {
         assert!(matches!(&ui.mode, Mode::Prompt { input, .. } if input == "new?"), "{:?}", ui.mode);
         feed(&mut ui, &[b"\x02?"]);
         assert!(matches!(ui.mode, Mode::Keys { level: Level::Prompt, .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"t"]);
         to(&mut ui, Level::Prompt, "clear");
         assert_eq!(feed(&mut ui, &[b" q"]), [saved("prompt", &["run", "cancel", "all_keys"])]);
         assert!(matches!(&ui.mode, Mode::Prompt { input, .. } if input == "new?"), "{:?}", ui.mode);
@@ -2932,10 +3018,25 @@ mod tests {
         ui.on_server(S2C::Confirm { id: 7, text: "open db".into() }, &mut vec![]);
         assert_eq!(feed(&mut ui, &[b"\x02", b"\x02?"]), []);
         assert!(matches!(ui.mode, Mode::Keys { level: Level::Confirm, .. }), "{:?}", ui.mode);
-        // Enter there is on "no" until the user moves to "yes".
-        assert!(matches!(ui.mode, Mode::Keys { sel: 1, .. }), "{:?}", ui.mode);
+        // With the ticks, Enter there is on "no" until the user moves to
+        // "yes"; without them it closes the list.
+        feed(&mut ui, &[b"t"]);
+        assert!(matches!(ui.mode, Mode::Keys { sel: Some(1), .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"t"]);
+        // On a screen with room for one entry, "no" is the one in view.
+        let rows = std::mem::replace(&mut ui.view.rows, 3);
+        feed(&mut ui, &[b"t"]);
+        assert!(matches!(ui.mode, Mode::Keys { scroll: 1, sel: Some(1), .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"tg"]);
+        ui.view.rows = rows;
+        // What was drawn of a list is not there to click once a key has
+        // changed it.
+        ui.zones.borrow_mut().push(Zone { x0: 0, x1: 9, y: 1, act: Act::Pick(0) });
+        ui.zones_mode.set(Some(std::mem::discriminant(&ui.mode)));
+        feed(&mut ui, &[b"j"]);
+        assert!(ui.zones.borrow().is_empty());
         assert!(ui.hints().items.iter().all(|h| h.parts.iter().all(|(_, act)| matches!(act, Some(Act::Key(_))))));
-        assert_eq!(feed(&mut ui, &[b"q"]), []);
+        assert_eq!(feed(&mut ui, &[b"\r"]), []);
         assert!(matches!(ui.mode, Mode::Confirm { action: Confirming::Server(7), .. }), "{:?}", ui.mode);
         // After the prefix its hints are not for clicking: a key is a no.
         feed(&mut ui, &[b"\x02"]);

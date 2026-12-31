@@ -1477,7 +1477,7 @@ fn web_ui() {
     // the config as from any other client.
     ws.send(tungstenite::Message::binary(format!("{PREFIX}?").into_bytes())).unwrap();
     until(&mut ws, &mut screen, &mut views, &|text, _| text.contains("Keys after the prefix (C-b)"));
-    ws.send(tungstenite::Message::binary(b"j ".to_vec())).unwrap();
+    ws.send(tungstenite::Message::binary(b"tj ".to_vec())).unwrap();
     until(&mut ws, &mut screen, &mut views, &|text, _| text.lines().any(|l| l.trim_start().starts_with("[ ]") && l.contains("split top and bottom")));
     assert!(std::fs::read_to_string(env.dir.join("config.toml")).unwrap().contains("\n[hint_keys]\nprefix = ["));
     ws.send(tungstenite::Message::binary(b" q".to_vec())).unwrap();
@@ -1800,12 +1800,16 @@ fn the_hints_bar_shows_what_is_ticked() {
 
     // After the prefix: the second entry is `"`, one of the two splits.
     c.send(&format!("{PREFIX}?"));
-    c.wait("the list with its ticks", |t| {
-        t.contains("Keys after the prefix (C-b)")
-            && entry(t, "split top and bottom").as_deref() == Some("[x]")
-            && entry(t, "rename the session").as_deref() == Some("[ ]")
+    // As it was before there were ticks, until `t`.
+    c.wait("the list as it is by itself", |t| {
+        t.contains("Keys after the prefix (C-b)") && t.contains("split top and bottom") && !t.contains("[x]") && !t.contains("[ ]")
     });
-    c.wait("the keys of the list itself", |t| bar(t).contains("Space show in the bar or not"));
+    c.wait("the keys of the list itself", |t| bar(t).contains("t choose what the bar shows") && !bar(t).contains("Space show in the bar or not"));
+    c.send("t");
+    c.wait("the list with its ticks", |t| {
+        entry(t, "split top and bottom").as_deref() == Some("[x]") && entry(t, "rename the session").as_deref() == Some("[ ]")
+    });
+    c.wait("the keys for the ticks", |t| bar(t).contains("Space show in the bar or not"));
     c.send("j ");
     c.wait("the tick gone", |t| entry(t, "split top and bottom").as_deref() == Some("[ ]"));
     c.send("q");
@@ -1817,7 +1821,9 @@ fn the_hints_bar_shows_what_is_ticked() {
     c.send(&format!("{PREFIX}["));
     c.wait("copy mode", |t| bar(t).contains("hjkl move") && bar(t).contains("? all keys") && !bar(t).contains("page up/down"));
     c.send("?");
-    c.wait("the keys of copy mode", |t| t.contains("Keys in copy mode") && entry(t, "page up/down").as_deref() == Some("[ ]"));
+    c.wait("the keys of copy mode", |t| t.contains("Keys in copy mode") && t.contains("page up/down") && !t.contains("[ ]"));
+    c.send("t");
+    c.wait("their ticks", |t| entry(t, "page up/down").as_deref() == Some("[ ]"));
     c.send("j ");
     c.wait("the tick", |t| entry(t, "page up/down").as_deref() == Some("[x]"));
     c.send("q");
@@ -1834,7 +1840,7 @@ fn the_hints_bar_shows_what_is_ticked() {
     // Ticked again, the file says nothing of that level.
     c.send(&format!("{PREFIX}?"));
     c.wait_for("Keys after the prefix (C-b)");
-    c.send("j ");
+    c.send("tj ");
     c.wait("the tick back", |t| entry(t, "split top and bottom").as_deref() == Some("[x]"));
     c.send("q");
     c.wait("the bar with both", |t| bar(t).contains("% \" split"));
