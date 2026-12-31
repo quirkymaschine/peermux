@@ -1217,8 +1217,14 @@ fn web_ui() {
     let kept = env.dir.join("state/web-passphrase-default");
     assert!(std::fs::read_to_string(&kept).unwrap().contains(&first));
     assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
+    // Asked for, it comes alone, as a script wants it; with -v, until when
+    // it is valid on a second line.
     let (code, out, _) = run_plain(&env, &["web", "--passphrase"]);
-    assert!(code == 0 && out.contains(&first), "{out}");
+    assert!(code == 0 && out == format!("{first}\n"), "{out}");
+    let (code, out, _) = run_plain(&env, &["web", "--passphrase", "-v"]);
+    let said: Vec<&str> = out.lines().collect();
+    assert!(code == 0 && said.len() == 2 && said[0] == first && !said[1].is_empty() && !said[1].contains(&first), "{out}");
+    assert_ne!(run_plain(&env, &["web", "--verbose"]).0, 0);
 
     // The page is there for anyone who asks under the right name...
     let (status, head, body) = http(addr, "GET", "/", &[("Host", addr)], "");
@@ -1411,8 +1417,7 @@ fn web_ui() {
 
     // Too many wrong passphrases from one address: no more tries from there
     // for a while, not even a right one.
-    let fifth = run_plain(&env, &["web", "--passphrase"]).1;
-    let fifth = fifth.lines().find_map(|l| l.strip_prefix("passphrase: ")).unwrap().split("   ").next().unwrap().to_string();
+    let fifth = run_plain(&env, &["web", "--passphrase"]).1.trim().to_string();
     let tries: Vec<u16> = (0..4).map(|_| http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &wrong).0).collect();
     assert_eq!(tries.last(), Some(&429), "{tries:?}");
     assert_eq!(http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &pass(&fifth)).0, 429);

@@ -15,6 +15,7 @@
   let sticky = { ctrl: false, alt: false };
   let watching = null; // the timer of the programs' view
   let offerCopy = () => {}; // show or hide the button that copies a selection
+  let refit = () => {}; // size the terminal to the room it has
 
   // An element: tag, properties, children. Text only, never markup.
   function el(tag, props, ...kids) {
@@ -216,7 +217,14 @@
     touchMouse($("screen"));
     term.onBinary((d) => send(Uint8Array.from(d, (c) => c.charCodeAt(0))));
     term.onResize(({ rows, cols }) => send(JSON.stringify({ type: "resize", rows, cols })));
-    new ResizeObserver(() => { if (!$("term").hidden) fit.fit(); }).observe($("screen"));
+    // Once the room has stopped changing: every new size is a resize for
+    // each program on screen, and a bar slides through many.
+    let fitting = 0;
+    refit = () => {
+      clearTimeout(fitting);
+      fitting = setTimeout(() => { if (!$("term").hidden) fit.fit(); }, 60);
+    };
+    new ResizeObserver(refit).observe($("screen"));
     // Before xterm.js sees it.
     $("screen").addEventListener(
       "paste",
@@ -354,7 +362,11 @@
     const used = who();
     const mine = (ws = new WebSocket(`${scheme}://${location.host}/ws?${q}`));
     ws.binaryType = "arraybuffer";
-    ws.onopen = () => mine.send(JSON.stringify({ type: "auth", session: used }));
+    ws.onopen = () => {
+      mine.send(JSON.stringify({ type: "auth", session: used }));
+      // The size may have changed while this was connecting, and that was not sent.
+      mine.send(JSON.stringify({ type: "resize", rows: term.rows, cols: term.cols }));
+    };
     let said = "";
     let out = false;
     ws.onmessage = (e) => {
@@ -409,7 +421,8 @@
           type: "button",
           class: w.active ? "active" : "",
           textContent: `${w.index} ${w.name}`,
-          on: { click: () => { command(`select-window -t ${w.index}`); term.focus(); } },
+          // From the start page or the program tabs too: back to the terminal.
+          on: { click: () => { show("term"); command(`select-window -t ${w.index}`); term.focus(); } },
         }),
       ),
     );
@@ -472,7 +485,9 @@
     }
     $("top").hidden = false;
     // The name on top leads to the start page, or back from it.
-    const where = which === "start" && ws ? S.to_terminal : S.to_start;
+    const where = which !== "term" && ws ? S.to_terminal : S.to_start;
+    $("agents").setAttribute("aria-pressed", String(which === "watch"));
+    $("agents").classList.toggle("on", which === "watch");
     $("home").setAttribute("aria-label", where || "");
     $("home").title = where || "";
   }
@@ -649,6 +664,62 @@
 
   // ---- start -------------------------------------------------------------
 
+  // The page fills what is visible: less when a keyboard is up, more
+  // when the browser's bars fold away.
+  const seen = window.visualViewport;
+  if (seen) {
+    const root = document.documentElement;
+    // The height with the browser's bars up, kept by an observer so that
+    // measuring it never forces a layout.
+    let barsUp = 0;
+    const probe = el("div");
+    Object.assign(probe.style, { position: "fixed", top: "0", left: "0", width: "0", height: "100svh", visibility: "hidden", pointerEvents: "none" });
+    document.body.append(probe);
+    // Safari on an iPhone folds its bar away while a field has the focus
+    // and a keyboard is plugged in, yet goes on reporting the height with
+    // the bar up: the space is there, so take it.
+    const safari = CSS.supports("-webkit-touch-callout", "none") && !/CriOS|FxiOS|EdgiOS/.test(navigator.userAgent);
+    let was = ""; // what was last set: nothing is written twice
+    const size = () => {
+      const a = document.activeElement;
+      const typing = !!a && /^(INPUT|TEXTAREA)$/.test(a.tagName);
+      const folded = safari && typing && barsUp > 0 && seen.height >= barsUp - 1;
+      const now = `${folded}|${seen.height}|${seen.offsetTop}`;
+      if (now !== was) {
+        was = now;
+        root.classList.toggle("folded", folded);
+        root.style.setProperty("--app-h", `${seen.height}px`);
+        root.style.setProperty("--app-top", `${seen.offsetTop}px`);
+      }
+      if (folded && scrollY) scrollTo(0, 0);
+    };
+    // At most once a frame, however many events ask.
+    let due = 0;
+    const soon = () => { if (!due) due = requestAnimationFrame(() => { due = 0; size(); }); };
+    // The bars and the keyboard slide for a moment after the focus moves or
+    // the screen turns, and say nothing while they do: look each frame for
+    // that long, then stop.
+    let until = 0;
+    const settle = () => {
+      const more = until > performance.now();
+      until = performance.now() + 700;
+      if (more) return;
+      const step = () => { size(); if (performance.now() < until) requestAnimationFrame(step); };
+      requestAnimationFrame(step);
+    };
+    new ResizeObserver((all) => { barsUp = all[0].contentRect.height; soon(); }).observe(probe);
+    seen.addEventListener("resize", soon);
+    seen.addEventListener("scroll", soon);
+    window.addEventListener("scroll", soon, { passive: true });
+    window.addEventListener("resize", soon);
+    for (const e of ["focusin", "focusout"]) document.addEventListener(e, settle);
+    for (const e of ["orientationchange", "pageshow"]) window.addEventListener(e, settle);
+    document.addEventListener("visibilitychange", settle);
+    size();
+  }
+  // Safari on a phone pinches a page whatever its viewport says.
+  document.addEventListener("gesturestart", (e) => e.preventDefault());
+
   let started = false;
 
   async function boot() {
@@ -671,8 +742,10 @@
       term.options.fontSize = small.matches ? 12 : 14;
       fit.fit();
     });
-    $("home").addEventListener("click", () => ($("start").hidden ? home() : ws ? (show("term"), term.focus()) : home()));
-    $("agents").addEventListener("click", watch);
+    // Each leads back to the terminal from wherever it led to.
+    const back = () => (ws ? (show("term"), term.focus()) : home());
+    $("home").addEventListener("click", () => ($("term").hidden ? back() : home()));
+    $("agents").addEventListener("click", () => ($("watch").hidden ? watch() : back()));
     $("add").addEventListener("click", () => { command("new-window"); show("term"); term.focus(); });
     $("keyboard").addEventListener("click", () => { $("keys").hidden = !$("keys").hidden; fit.fit(); term.focus(); });
     $("sessions").addEventListener("change", (e) => {

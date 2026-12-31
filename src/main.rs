@@ -207,9 +207,13 @@ enum Cmd {
         /// (127.0.0.1:7717).
         #[arg(long, value_name = "ADDR:PORT")]
         listen: Option<String>,
-        /// Print the passphrase a browser can sign in with now, and exit.
+        /// Print the passphrase a browser can sign in with now, and nothing
+        /// else, and exit.
         #[arg(long, conflicts_with_all = ["listen", "new_passphrase", "browsers", "sign_out"])]
         passphrase: bool,
+        /// With --passphrase: on a second line, until when it is valid.
+        #[arg(short, long, requires = "passphrase")]
+        verbose: bool,
         /// Make a new passphrase now, sign every browser out, and exit.
         #[arg(long, conflicts_with_all = ["listen", "browsers", "sign_out"])]
         new_passphrase: bool,
@@ -307,7 +311,7 @@ async fn main() {
             Some(AliasCmd::Mv { old, new }) => alias::Cli::Rename { old, new },
         }),
         Cmd::Mcp => mcp::serve(&cli.name).await,
-        Cmd::Web { passphrase: true, .. } => web::admin(&cli.name, web::Admin::Show).await,
+        Cmd::Web { passphrase: true, verbose, .. } => web::admin(&cli.name, web::Admin::Show { until: verbose }).await,
         Cmd::Web { new_passphrase: true, .. } => web::admin(&cli.name, web::Admin::Renew).await,
         Cmd::Web { browsers: true, .. } => web::admin(&cli.name, web::Admin::Sessions).await,
         Cmd::Web { sign_out: Some(which), .. } => web::admin(&cli.name, web::Admin::SignOut(which)).await,

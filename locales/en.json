@@ -233,6 +233,7 @@
   "web.not_running": "`peermux web` is not running for this server",
   "web.passphrase": "passphrase: {words}   (works once; valid until {until})",
   "web.passphrase_kept": "passphrase: {words}   (works once)",
+  "web.passphrase_never": "never",
   "web.refused_host": "this host name is not one peermux web accepts; add it to hosts under [web]",
   "web.refused_origin": "that request did not come from peermux web's own page",
   "web.renew_early": "too early to renew: this browser can renew from {time}",

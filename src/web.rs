@@ -51,6 +51,7 @@ const ASSETS: &[(&str, &str, &[u8])] = &[
     ("/vendor/xterm.js", "text/javascript; charset=utf-8", include_bytes!("../web/vendor/xterm.js")),
     ("/vendor/xterm.css", "text/css; charset=utf-8", include_bytes!("../web/vendor/xterm.css")),
     ("/vendor/addon-fit.js", "text/javascript; charset=utf-8", include_bytes!("../web/vendor/addon-fit.js")),
+    ("/vendor/HackNerdFontMono-Regular.ttf", "font/ttf", include_bytes!("../web/vendor/HackNerdFontMono-Regular.ttf")),
 ];
 
 /// Scripts and styles from here only; xterm.js makes its own style elements.
@@ -874,8 +875,9 @@ async fn admin_ask(server: &str, ask: Value) -> Result<Option<Value>> {
 
 /// What `peermux web` does besides serving.
 pub enum Admin {
-    /// Print the passphrase.
-    Show,
+    /// Print the passphrase, alone on its line: a script can take it as
+    /// it is. With `until`, a second line says until when it is valid.
+    Show { until: bool },
     /// Make a new one and end every sign-in.
     Renew,
     /// List who is signed in.
@@ -889,7 +891,16 @@ pub async fn admin(server: &str, what: Admin) -> Result<()> {
     let life = life(&cfg);
     let ended = |answer: Option<Value>| answer.map_or(0, |a| a["ended"].as_u64().unwrap_or(0));
     match what {
-        Admin::Show => println!("{}", pass_line(&current_pass(server, cfg.web.passphrase_words, life)?, life)),
+        Admin::Show { until } => {
+            let pass = current_pass(server, cfg.web.passphrase_words, life)?;
+            println!("{}", pass.words);
+            if until {
+                match pass.until(life) {
+                    Some(at) => println!("{}", clock(at)),
+                    None => println!("{}", msg!("web.passphrase_never")),
+                }
+            }
+        }
         Admin::Renew => {
             // The running one makes it, between two sign-ins and not during
             // one; with none running there is nobody to wait for.

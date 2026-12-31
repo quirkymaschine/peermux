@@ -9,3 +9,10 @@ source-map comment at the end of each script is removed.
 
 Both packages are MIT licensed: LICENSE-xterm, LICENSE-addon-fit. They were
 taken from the npm registry and checked against its sha512 integrity values.
+
+`HackNerdFontMono-Regular.ttf` is Hack Nerd Font Mono, regular, from Nerd Fonts 3.5.1
+(https://github.com/ryanoasis/nerd-fonts), unchanged. The page uses it only for
+the Nerd Fonts signs (powerline and icon ranges), not for letters. Hack is under
+the MIT License and the Bitstream Vera License; the added signs are under the
+licences Nerd Fonts lists (https://github.com/ryanoasis/nerd-fonts/blob/master/LICENSE).
+SHA-256 of the file: `e5aeb58577a8acf2b42083e4a07ce48bd53116fdd868636403cadb5b547351be`.

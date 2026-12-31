@@ -305,7 +305,13 @@ Open the address and type the passphrase. Around the terminal the page has:
 
 The mouse works as in a terminal. On a touch screen: tap a pane or a tab on
 the bar to pick it, swipe up and down to scroll, press and hold then drag to
-select, and tap `Copy` to copy what is selected.
+select, and tap `Copy` to copy what is selected. On a phone the page does
+not zoom, and it keeps to the part of the screen the keyboard and the
+browser's bars leave free.
+
+The signs a prompt draws with (Nerd Fonts: powerline arrows, icons) come with
+the page, from Hack Nerd Font Mono; letters are in the device's own
+monospace font.
 
 Text copied in copy mode goes to the browser's clipboard. A browser is one
 more client: a session has one size for everyone attached to it, so a phone
@@ -323,7 +329,8 @@ this machine and on every host you can reach.
   prints the next one; a second browser needs that one.
 - If nobody uses it, it is replaced after 24 hours (`passphrase_hours`; `0`
   for never), and the new one is printed. `peermux web --passphrase` prints
-  the one that is valid now; `peermux web --new-passphrase` makes a new one
+  the one that is valid now and nothing else, so a script can use it as it
+  is (`-v` adds a second line: until when it is valid, or `never`); `peermux web --new-passphrase` makes a new one
   at once and signs every browser out.
 - A browser stays signed in for the same 24 hours, from the address it
   signed in from only. In the last hour the page shows `Signed in until

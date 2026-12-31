@@ -11,12 +11,31 @@
   --ok: #87d787;
   --warn: #ffd75f;
   --bad: #ff5f5f;
-  --mono: ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+  --mono: "Peermux Symbols", ui-monospace, "SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace;
+}
+/* The signs a prompt draws with (Nerd Fonts: powerline, icons), which the
+   device's own fonts lack. Only those: letters stay in the device's font,
+   and the file is fetched only when such a sign is on screen. */
+@font-face {
+  font-family: "Peermux Symbols";
+  src: url("/vendor/HackNerdFontMono-Regular.ttf") format("truetype");
+  unicode-range: U+23FB-23FE, U+2B58, U+E000-F8FF, U+F0000-FFFFD;
 }
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
+/* The page is an app, not a document: it does not zoom under the fingers. */
+html { touch-action: pan-x pan-y; }
 html, body { height: 100%; margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.45 system-ui, sans-serif; }
-#app { display: flex; flex-direction: column; height: 100dvh; }
+/* As tall as what can be seen, and where it is seen: the page says so
+   (--app-h, --app-top) where the browser tells it, since on a phone the
+   keyboard and the browser's own bars come and go. */
+html, body { overflow: hidden; }
+/* Safari's bar folded away (see the page's script): the page is as tall
+   as the screen then allows, which only a taller document gets drawn. */
+html.folded, html.folded body { height: 100lvh; }
+/* Less the strip Safari keeps for the address. */
+html.folded #app { position: absolute; top: 0; height: calc(100lvh - 18px); }
+#app { display: flex; flex-direction: column; position: fixed; left: 0; top: var(--app-top, 0px); width: 100%; height: var(--app-h, 100dvh); }
 
 button, input, select { font: inherit; color: inherit; }
 button { background: var(--tab); border: 0; border-radius: 4px; padding: 0.3em 0.8em; cursor: pointer; }
@@ -28,6 +47,8 @@ input, select { background: var(--bg); border: 1px solid var(--line); border-rad
 input:focus, select:focus, button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 
 #top { display: flex; align-items: center; gap: 0.3em; background: var(--bar); padding: 0.2em 0.4em; }
+#top button { white-space: nowrap; flex: none; }
+#tabs { flex: 0 1 auto; min-width: 0; }
 #home { color: var(--accent); font-weight: 600; }
 #tabs { display: flex; gap: 0.25em; overflow-x: auto; scrollbar-width: none; }
 #tabs button { white-space: nowrap; font-family: var(--mono); font-size: 13px; }
@@ -45,7 +66,7 @@ main { flex: 1; min-height: 0; }
 #screen .xterm { height: 100%; }
 #keys { display: flex; gap: 0.25em; overflow-x: auto; padding: 0.3em; background: var(--bar); scrollbar-width: none; }
 #keys button { flex: none; min-width: 2.6em; padding: 0.55em 0.6em; font-family: var(--mono); font-size: 13px; }
-#keys button.on { background: var(--accent); color: #111; }
+#keys button.on, #agents.on { background: var(--accent); color: #111; }
 
 #start, #watch, #login { overflow-y: auto; padding: 1em; }
 #login section { max-width: 30em; margin-top: 12vh; }
@@ -84,4 +105,10 @@ h2 { font-size: 0.8rem; letter-spacing: 0.06em; text-transform: uppercase; color
   html, body { font-size: 13px; }
   #start, #watch { padding: 0.6em; }
   .row { flex-wrap: wrap; }
+}
+
+/* iOS Safari zooms the page in, and leaves it so, when a field whose text
+   is under 16px takes the focus: the terminal's hidden one included. */
+@media (pointer: coarse) {
+  input, select, textarea, .xterm .xterm-helper-textarea { font-size: 16px !important; }
 }
