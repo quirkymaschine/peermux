@@ -2933,10 +2933,10 @@ mod tests {
         feed(&mut ui, &[b"?"]);
         assert!(matches!(ui.mode, Mode::Keys { level: Level::Copy, .. }), "{:?}", ui.mode);
         // As it was before there were ticks; Space pages and ticks nothing.
-        assert_eq!(bar(&ui), "↑↓ PgUp PgDn scroll | t choose what the bar shows | q close");
+        assert_eq!(bar(&ui), "↑↓ PgUp PgDn scroll | t hide/show hints | q close");
         assert_eq!(feed(&mut ui, &[b" x"]), []);
         feed(&mut ui, &[b"t"]);
-        assert_eq!(bar(&ui), "↑↓ PgUp PgDn scroll | t choose what the bar shows | Space show in the bar or not | Enter do it | q close");
+        assert_eq!(bar(&ui), "↑↓ PgUp PgDn scroll | t hide/show hints | Space show in the bar or not | Enter do it | q close");
         to(&mut ui, Level::Copy, "half_page");
         assert_eq!(
             feed(&mut ui, &[b" "]),

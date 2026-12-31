@@ -126,7 +126,7 @@
   "hint.ssh_here": "ssh via this host",
   "hint.switch": "switch",
   "hint.tick": "show in the bar or not",
-  "hint.ticks": "choose what the bar shows",
+  "hint.ticks": "hide/show hints",
   "hint.top_bottom": "top/bottom",
   "hint.type_host": "type a host",
   "hint.unselect": "drop the selection",

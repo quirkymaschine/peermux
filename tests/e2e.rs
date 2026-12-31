@@ -1804,7 +1804,7 @@ fn the_hints_bar_shows_what_is_ticked() {
     c.wait("the list as it is by itself", |t| {
         t.contains("Keys after the prefix (C-b)") && t.contains("split top and bottom") && !t.contains("[x]") && !t.contains("[ ]")
     });
-    c.wait("the keys of the list itself", |t| bar(t).contains("t choose what the bar shows") && !bar(t).contains("Space show in the bar or not"));
+    c.wait("the keys of the list itself", |t| bar(t).contains("t hide/show hints") && !bar(t).contains("Space show in the bar or not"));
     c.send("t");
     c.wait("the list with its ticks", |t| {
         entry(t, "split top and bottom").as_deref() == Some("[x]") && entry(t, "rename the session").as_deref() == Some("[ ]")
