@@ -155,6 +155,9 @@ pub struct Row {
     pub on: bool,
     /// Without a word from the user.
     pub default_on: bool,
+    /// The way to the list of keys: on the bar whatever is ticked, so
+    /// that the list, and with it the ticks, can always be found.
+    pub always: bool,
     /// Where on the bar: rows with the same first number are one hint.
     place: (usize, usize),
     /// Not on the bar for now, though ticked.
@@ -511,8 +514,12 @@ impl Ui {
                         Some(words) => (words, command),
                         None => (command, String::new()),
                     };
+                    let always = matches!(command::parse_str(v), Ok(Command::ListKeys));
                     let at = placed.get(k.as_str()).copied();
                     let (sep, hint, hidden) = match at {
+                        // However many keys list the keys, and whatever
+                        // they are: one hint, in the bar's words for it.
+                        _ if always => (" ", msg!("hint.all_keys"), false),
                         Some((g, _)) => (hints[g].1, hints[g].2.clone(), hints[g].3),
                         None => ("", what.clone(), false),
                     };
@@ -523,9 +530,11 @@ impl Ui {
                         what,
                         hint,
                         command,
-                        on: ticked(k, at.is_some()),
-                        default_on: at.is_some(),
-                        place: at.unwrap_or((hints.len() + i, 0)),
+                        on: always || ticked(k, at.is_some()),
+                        default_on: always || at.is_some(),
+                        always,
+                        // Last, where the bar keeps room for it.
+                        place: if always { (usize::MAX, i) } else { at.unwrap_or((hints.len() + i, 0)) },
                         hidden,
                     }
                 })
@@ -621,8 +630,9 @@ impl Ui {
                 hint: what.clone(),
                 what,
                 command: String::new(),
-                on: ticked(id, default_on),
+                on: id == "all_keys" || ticked(id, default_on),
                 default_on,
+                always: id == "all_keys",
                 place: (i, 0),
                 hidden: false,
             })
@@ -701,6 +711,10 @@ impl Ui {
     fn tick(&mut self, level: Level, i: usize, out: &mut Vec<Effect>) {
         let mut rows = self.rows(level);
         let Some(row) = rows.get_mut(i) else { return };
+        if row.always {
+            self.message = Some(msg!("ui.hint_always"));
+            return;
+        }
         row.on = !row.on;
         let ids: Vec<String> = rows.iter().filter(|r| r.on).map(|r| r.id.clone()).collect();
         // As it is by itself, it is not said.
@@ -2910,7 +2924,7 @@ mod tests {
         let Some(Effect::SaveHints { level: "prefix", ids: Some(ids) }) = out.first() else { panic!("{out:?}") };
         assert_eq!(ids.join(" "), "\" % ? A D Down F Left Right S U Up [ c d n p w x z");
         feed(&mut ui, &[b"q"]);
-        assert!(bar(&ui).ends_with("| d detach | ? all keys | x close this pane (asks)"), "{}", bar(&ui));
+        assert!(bar(&ui).ends_with("| d detach | x close this pane (asks) | ? all keys"), "{}", bar(&ui));
         // One of two that share a hint goes: the other stays under it.
         feed(&mut ui, &[b"\x02?t"]);
         to(&mut ui, Level::Prefix, "%");
@@ -2936,14 +2950,17 @@ mod tests {
         assert_eq!(bar(&ui), "↑↓ PgUp PgDn scroll | t hide/show hints | q close");
         assert_eq!(feed(&mut ui, &[b" x"]), []);
         feed(&mut ui, &[b"t"]);
-        assert_eq!(bar(&ui), "↑↓ PgUp PgDn scroll | t hide/show hints | Space show in the bar or not | Enter do it | q close");
+        assert_eq!(bar(&ui), "↑↓ PgUp PgDn scroll | t hide/show hints | Space toggle | Enter do it | q close");
         to(&mut ui, Level::Copy, "half_page");
         assert_eq!(
             feed(&mut ui, &[b" "]),
             [saved("copy", &["move", "half_page", "word", "line_ends", "top_bottom", "select", "copy", "quit", "all_keys"])]
         );
+        // The way to this list is not one of them: it stays on the bar.
         to(&mut ui, Level::Copy, "all_keys");
-        feed(&mut ui, &[b" "]);
+        assert_eq!(feed(&mut ui, &[b" "]), []);
+        assert_eq!(ui.message.take().as_deref(), Some("all keys is always on the bar"));
+        assert!(ui.rows(Level::Copy).iter().any(|r| r.id == "all_keys" && r.on && r.always));
         // The list of keys has keys too; from there `?` is nothing more.
         feed(&mut ui, &[b"?"]);
         assert!(matches!(ui.mode, Mode::Keys { level: Level::Keys, .. }), "{:?}", ui.mode);
@@ -2962,7 +2979,7 @@ mod tests {
         assert_eq!(ui.mode, Mode::Copy(was));
         assert_eq!(
             bar(&ui),
-            "←↑↓→ hjkl move | C-u C-d half a page up/down | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave"
+            "←↑↓→ hjkl move | C-u C-d half a page up/down | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave | ? all keys"
         );
         // Unticked, the key still does it; and Enter on an entry is its key.
         feed(&mut ui, &[b"?t"]);
@@ -3053,8 +3070,24 @@ mod tests {
         // What the config says is what is ticked; a key that is not one
         // any more is not in the way.
         let ui = ui_with("[hint_keys]\nprefix = ['d', 'c', 'F12']\ncopy = []\n");
-        assert_eq!(bar(&ui), "c new tab | d detach");
-        assert!(ui.rows(Level::Copy).iter().all(|r| !r.on));
+        assert_eq!(bar(&ui), "c new tab | d detach | ? all keys");
+        // A second key for the list, or another in place of `?`: still the
+        // one hint, last, with room kept for it.
+        let two = ui_with("[keys]\n\"/\" = \"list-keys\"\n[hint_keys]\nprefix = ['x']\n");
+        assert_eq!(bar(&two), "x close this pane (asks) | / ? all keys");
+        let other = ui_with("[keys]\n\"?\" = \"\"\n\"K\" = \"lsk\"\n[hint_keys]\nprefix = []\n");
+        assert_eq!(bar(&other), "K all keys");
+        assert!(two.hints().pinned && other.hints().pinned);
+        assert!(ui.rows(Level::Copy).iter().all(|r| r.on == (r.id == "all_keys")));
+        // On every level that has one, and last, where the bar keeps room
+        // for it.
+        for level in Level::ALL {
+            let rows = ui.rows(level);
+            assert!(
+                rows.iter().filter(|r| r.always).count() == usize::from(level != Level::Keys) && rows.iter().all(|r| !r.always || r.on),
+                "{level:?}"
+            );
+        }
     }
 
     #[test]
