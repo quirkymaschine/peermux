@@ -1217,13 +1217,14 @@ fn web_ui() {
     let kept = env.dir.join("state/web-passphrase-default");
     assert!(std::fs::read_to_string(&kept).unwrap().contains(&first));
     assert_eq!(std::fs::metadata(&kept).unwrap().permissions().mode() & 0o777, 0o600);
-    // Asked for, it comes alone, as a script wants it; with -v, until when
-    // it is valid on a second line.
+    // Asked for, it comes alone, as a script wants it; with -v, how long it
+    // is still valid on a second line.
     let (code, out, _) = run_plain(&env, &["web", "--passphrase"]);
     assert!(code == 0 && out == format!("{first}\n"), "{out}");
     let (code, out, _) = run_plain(&env, &["web", "--passphrase", "-v"]);
     let said: Vec<&str> = out.lines().collect();
-    assert!(code == 0 && said.len() == 2 && said[0] == first && !said[1].is_empty() && !said[1].contains(&first), "{out}");
+    assert!(code == 0 && said.len() == 2 && said[0] == first && !said[1].contains(&first), "{out}");
+    assert!(said[1] == "24h" || said[1] == "23h 59m", "{out}");
     assert_ne!(run_plain(&env, &["web", "--verbose"]).0, 0);
 
     // The page is there for anyone who asks under the right name...

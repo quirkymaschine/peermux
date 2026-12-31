@@ -211,7 +211,7 @@ enum Cmd {
         /// else, and exit.
         #[arg(long, conflicts_with_all = ["listen", "new_passphrase", "browsers", "sign_out"])]
         passphrase: bool,
-        /// With --passphrase: on a second line, until when it is valid.
+        /// With --passphrase: on a second line, how long it is still valid.
         #[arg(short, long, requires = "passphrase")]
         verbose: bool,
         /// Make a new passphrase now, sign every browser out, and exit.

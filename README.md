@@ -294,7 +294,7 @@ and prefix keys, drawn by the same client as in a terminal.
 ```
 $ peermux web
 peermux web: http://127.0.0.1:7717/
-passphrase: eight words from a list …   (works once; valid until 2026-12-31 14:05)
+passphrase: eight words from a list …   (works once; valid for 24h)
 ```
 
 Or start it from inside Peermux: `prefix W` opens a panel that says whether
@@ -365,7 +365,7 @@ this machine and on every host you can reach.
 - If nobody uses it, it is replaced after 24 hours (`passphrase_hours`; `0`
   for never), and the new one is printed. `peermux web --passphrase` prints
   the one that is valid now and nothing else, so a script can use it as it
-  is (`-v` adds a second line: until when it is valid, or `never`); `peermux web --new-passphrase` makes a new one
+  is (`-v` adds a second line: how long it is still valid, as `23h 59m`, or `never`); `peermux web --new-passphrase` makes a new one
   at once and signs every browser out.
 - A browser stays signed in for the same 24 hours, from the address it
   signed in from only. In the last hour the page shows `Signed in until

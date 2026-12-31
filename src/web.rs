@@ -137,6 +137,29 @@ fn clock(unix: u64) -> String {
     format!("{:04}-{:02}-{:02} {:02}:{:02}", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday, tm.tm_hour, tm.tm_min)
 }
 
+/// How long is left until `unix`, in its two largest units: `1d 2h`,
+/// `23h 59m`, `12m`, `40s`. Minutes are rounded up, so a passphrase just
+/// made for 24 hours says `24h`.
+pub fn left(unix: u64) -> String {
+    left_of(unix.saturating_sub(now()))
+}
+
+fn left_of(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let mins = secs.div_ceil(60);
+    let (d, h, m) = (mins / 1440, mins / 60 % 24, mins % 60);
+    match (d, h, m) {
+        (0, 0, m) => format!("{m}m"),
+        (0, h, 0) => format!("{h}h"),
+        (0, h, m) => format!("{h}h {m}m"),
+        (1, 0, 0) => "24h".to_string(),
+        (d, 0, _) => format!("{d}d"),
+        (d, h, _) => format!("{d}d {h}h"),
+    }
+}
+
 /// How long a passphrase and a sign-in last. (The variable is for tests,
 /// which cannot wait hours.)
 fn life(cfg: &Config) -> Option<u64> {
@@ -238,7 +261,7 @@ fn current_pass(server: &str, count: usize, life: Option<u64>) -> Result<Pass> {
 /// The line that tells the user the passphrase.
 fn pass_line(pass: &Pass, life: Option<u64>) -> String {
     match pass.until(life) {
-        Some(until) => msg!("web.passphrase", words = &pass.words, until = clock(until)),
+        Some(until) => msg!("web.passphrase", words = &pass.words, left = left(until)),
         None => msg!("web.passphrase_kept", words = &pass.words),
     }
 }
@@ -921,7 +944,7 @@ async fn admin_ask(server: &str, ask: Value) -> Result<Option<Value>> {
 /// What `peermux web` does besides serving.
 pub enum Admin {
     /// Print the passphrase, alone on its line: a script can take it as
-    /// it is. With `until`, a second line says until when it is valid.
+    /// it is. With `until`, a second line says how long it is still valid.
     Show { until: bool },
     /// Make a new one and end every sign-in.
     Renew,
@@ -945,8 +968,8 @@ pub struct Running {
     pub browsers: u64,
     /// The passphrase a browser can sign in with now.
     pub words: String,
-    /// Until when that one is valid, as the clock shows it.
-    pub until: Option<String>,
+    /// Until when that one is valid: seconds since 1970.
+    pub until: Option<u64>,
 }
 
 /// What there is to say of `peermux web` for this server.
@@ -974,7 +997,7 @@ pub async fn standing(server: &str) -> Result<Standing> {
         exposed: answer["exposed"].as_bool().unwrap_or(true),
         background: answer["background"].as_bool().unwrap_or(false),
         browsers: answer["browsers"].as_u64().unwrap_or(0),
-        until: pass.until(life).map(clock),
+        until: pass.until(life),
         words: pass.words,
     }))
 }
@@ -1053,7 +1076,7 @@ pub async fn admin(server: &str, what: Admin) -> Result<()> {
             println!("{}", pass.words);
             if until {
                 match pass.until(life) {
-                    Some(at) => println!("{}", clock(at)),
+                    Some(at) => println!("{}", left(at)),
                     None => println!("{}", msg!("web.passphrase_never")),
                 }
             }
@@ -1245,6 +1268,22 @@ mod tests {
         assert!(is_secret(&a) && a != random_hex().unwrap());
         assert!(same(&a, &a.clone()) && !same(&a, &a[1..]) && !same(&a, &format!("{}0", &a[1..])));
         assert_eq!(clock(now()).len(), 16);
+        for (secs, said) in [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m"),
+            (61, "2m"),
+            (3600, "1h"),
+            (3601, "1h 1m"),
+            (86_340, "23h 59m"),
+            (86_399, "24h"),
+            (86_400, "24h"),
+            (90_000, "1d 1h"),
+            (172_800, "2d"),
+            (200_000, "2d 7h"),
+        ] {
+            assert_eq!(left_of(secs), said, "{secs}");
+        }
         assert!(!is_secret("") && !is_secret(&"g".repeat(64)));
         assert_eq!(query_value("rows=30&session=my%20work&cols=100", "session").as_deref(), Some("my work"));
         assert_eq!(query_value("rows=30", "cols"), None);

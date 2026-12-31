@@ -421,7 +421,7 @@ fn web_panel(ui: &Ui, panel: &WebPanel, w: u16, body: u16, buf: &mut Buffer) {
             say(String::new(), dim);
             say(msg!("ui.web.browsers", count = r.browsers), Style::default());
             let life = match &r.until {
-                Some(until) => msg!("ui.web.until", until = until),
+                Some(until) => msg!("ui.web.until", left = crate::web::left(*until)),
                 None => msg!("ui.web.kept"),
             };
             // The words only when asked for: someone may be looking on.
