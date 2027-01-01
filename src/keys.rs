@@ -352,6 +352,9 @@ pub fn default_bindings() -> BTreeMap<String, String> {
     b("{", "swap-pane -U");
     b("}", "swap-pane -D");
     b("!", "break-pane");
+    b("e", "edit-config");
+    b("<", "swap-window -L");
+    b(">", "swap-window -R");
     b("?", "list-keys");
     b("Space", "next-layout");
     for (i, l) in crate::layout::LAYOUTS.iter().enumerate() {

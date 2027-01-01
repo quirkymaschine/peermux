@@ -11,7 +11,7 @@ use crate::ssh::{Ssh, ensure_masters, run_quiet};
 use crate::term::Term;
 use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 use tokio::net::{UnixListener, UnixStream};
@@ -60,6 +60,9 @@ enum Event {
         route: Route,
         ok: bool,
     },
+    /// Time to look whether the file of the settings was written, while
+    /// it is open in an editor here.
+    ConfigLook,
     /// Titles changed a while ago: time to show them.
     Titles,
 }
@@ -102,6 +105,18 @@ struct Pane {
     /// The title its program gave its terminal, if any: what its tab is
     /// called while the user has not named it.
     title: Option<String>,
+    /// The directory its shell was last seen in (a local pane): where a
+    /// new shell is started if this one is gone when the server is back.
+    cwd: Option<String>,
+    /// To be said in it once its new shell shows: the first screen a
+    /// holder sends takes the place of whatever was in the pane.
+    said: Option<String>,
+    /// It has been given a place on a screen, and with it a size.
+    laid: bool,
+    /// What runs in it, if that is not a shell, and what that is told
+    /// besides what every pane is: a local pane only.
+    argv: Option<Vec<String>>,
+    env: Vec<(String, String)>,
 }
 
 struct Window {
@@ -125,8 +140,9 @@ struct Session {
     outside: bool,
 }
 
-/// What is written down so that panes held by remote agents can be picked
-/// up again by a new server after this one dies.
+/// What is written down so that a new server has the sessions, tabs and
+/// panes of this one: the panes that are held outside it (by the holder of
+/// local panes, by remote agents) as they are, the rest started afresh.
 #[derive(serde::Serialize, serde::Deserialize, Default)]
 struct SavedState {
     next_id: u64,
@@ -139,6 +155,11 @@ struct SavedSession {
     #[serde(default)]
     outside: bool,
     windows: Vec<SavedWindow>,
+    /// The numbers of the current tab and of the one used before it.
+    #[serde(default)]
+    active: Option<usize>,
+    #[serde(default)]
+    last_active: Option<usize>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -151,6 +172,13 @@ struct SavedWindow {
     /// The panes among them that were opened from outside.
     #[serde(default)]
     outside: Vec<PaneId>,
+    /// The panes among them that are held outside the server. Not said by
+    /// a server from before it wrote down the others too: all of them.
+    #[serde(default)]
+    held: Option<Vec<PaneId>>,
+    /// Where the shells of local panes were last seen.
+    #[serde(default)]
+    cwd: Vec<(PaneId, String)>,
 }
 
 struct Client {
@@ -161,8 +189,11 @@ struct Client {
 }
 
 /// A pane's stage as the status line and `ls --json` name it.
-fn state_name(stage: &Stage) -> &'static str {
-    match stage {
+fn state_name(p: &Pane) -> &'static str {
+    match &p.stage {
+        // Held outside the server, as an agent's are; to its user it is
+        // the local pane it always was.
+        Stage::Agent if p.route.is_local() => "local",
         Stage::Starting | Stage::Connecting | Stage::Probing => "connecting",
         Stage::Local => "local",
         Stage::Ssh => "ssh",
@@ -225,6 +256,23 @@ struct Server {
     /// animates its title is followed a few times a second, not more.
     titles_at: Option<Instant>,
     titles_due: bool,
+    /// The holder of local panes could not be reached: they are this
+    /// server's own, as they used to be, and end with it.
+    hold_off: bool,
+    /// Counts the links to agents that were opened.
+    epochs: u64,
+    /// Where the sockets are.
+    runtime: PathBuf,
+    /// The panes in which the file of the settings is open in an editor:
+    /// while there are any, what is saved there is applied.
+    editing: HashSet<PaneId>,
+    /// The file of the settings as it was when last read: when it was
+    /// written and how long it is.
+    config_seen: Option<(std::time::SystemTime, u64)>,
+    /// A look at that file is on its way.
+    watching: bool,
+    /// Leaving to be started again.
+    restart: bool,
 }
 
 /// How often at most the clients are told of a title that changed.
@@ -274,7 +322,9 @@ pub async fn run(name: &str) -> Result<()> {
     // The same name across restarts, so a new server finds the panes that
     // remote agents still hold for the old one.
     let state_dir = crate::config::state_dir().ok();
-    let owner = format!("{}-{name}", state_dir.as_deref().and_then(crate::config::machine_id).unwrap_or_else(|| std::process::id().to_string()));
+    let machine = state_dir.as_deref().and_then(crate::config::machine_id);
+    let named = machine.is_some();
+    let owner = format!("{}-{name}", machine.unwrap_or_else(|| std::process::id().to_string()));
     let mut s = Server {
         ssh: Ssh::new(&cfg, &runtime),
         cfg,
@@ -298,12 +348,21 @@ pub async fn run(name: &str) -> Result<()> {
         quit: false,
         titles_at: None,
         titles_due: false,
+        // Without a name that the next server would have too, nothing
+        // held could be found again: then nothing is held.
+        hold_off: !named,
+        epochs: 0,
+        runtime: runtime.clone(),
+        editing: HashSet::new(),
+        config_seen: None,
+        watching: false,
+        restart: false,
     };
     s.restore();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())?;
-    // Asked to stop: everything goes. Told to die: remote panes stay with
-    // their agents for the next server.
+    // Asked to stop: everything goes. Told to die, or to start again: the
+    // panes stay with who holds them, for the next server.
     let mut keep_remote = false;
     while !s.quit && !keep_remote {
         tokio::select! {
@@ -315,11 +374,44 @@ pub async fn run(name: &str) -> Result<()> {
             _ = hup.recv() => keep_remote = true,
         }
     }
-    s.shutdown(!keep_remote);
-    // What was started from inside this server does not outlive it.
-    crate::web::stop_background(&socket);
+    let restart = s.restart && !keep_remote;
+    if !keep_remote && !restart {
+        // What is held elsewhere for this server is ended, and not left
+        // until that has been heard of: a request still on its way when
+        // this process goes would leave programs running that nobody can
+        // reach. Not for ever: a holder that does not answer is left.
+        let mut waiting = s.end_held();
+        // Meanwhile nobody attaches to this server any more, and one
+        // started now finds nothing of this one's to pick up.
+        s.sessions.clear();
+        s.save_state();
+        let _ = std::fs::remove_file(&socket);
+        let limit = tokio::time::sleep(Duration::from_secs(2));
+        tokio::pin!(limit);
+        while !waiting.is_empty() {
+            tokio::select! {
+                ev = rx.recv() => match ev {
+                    Some(Event::AgentMsg { route, evt: PaneEvt::Gone { id }, .. }) if id == PaneId::MAX => waiting.retain(|r| *r != route),
+                    Some(Event::AgentDown { route, .. }) => waiting.retain(|r| *r != route),
+                    Some(_) => {}
+                    None => break,
+                },
+                _ = &mut limit => break,
+            }
+        }
+    }
+    s.shutdown(!keep_remote && !restart, restart);
+    // What was started from inside this server does not outlive it; one
+    // that starts again finds it there.
+    if !restart {
+        crate::web::stop_background(&socket);
+    }
     let _ = std::fs::remove_file(&socket);
     let _ = std::fs::remove_file(&pid_file);
+    if restart {
+        // The next one: the program at this one's path, as it is now.
+        let _ = crate::util::spawn_detached(&["-L", name, "server"], Some(&socket.with_extension("log")));
+    }
     // Let the writers flush the goodbye.
     tokio::time::sleep(Duration::from_millis(100)).await;
     Ok(())
@@ -391,6 +483,17 @@ async fn agent_bridge(
     let _ = tx.send(Event::AgentDown { route, epoch }).await;
 }
 
+/// When the file of the settings was written, and how long it is.
+fn config_stat() -> Option<(std::time::SystemTime, u64)> {
+    let meta = std::fs::metadata(crate::config::config_path()?).ok()?;
+    Some((meta.modified().ok()?, meta.len()))
+}
+
+/// What a pane's program is told of where it runs.
+fn pane_env(socket: &Path, id: PaneId) -> Vec<(String, String)> {
+    vec![("PEERMUX".to_string(), socket.to_string_lossy().into_owned()), ("PEERMUX_PANE".to_string(), id.to_string())]
+}
+
 fn shell_name() -> String {
     let argv = shell_argv();
     argv[0].rsplit('/').next().unwrap_or("sh").to_string()
@@ -449,6 +552,12 @@ impl Server {
             }
             Event::AgentDown { route, epoch } => self.agent_down(route, epoch),
             Event::RetryResult { route, ok } => self.retry_result(route, ok),
+            Event::ConfigLook => {
+                self.watching = false;
+                self.editing.retain(|id| self.panes.contains_key(id));
+                self.config_look();
+                self.watch_config();
+            }
         }
     }
 
@@ -573,6 +682,11 @@ impl Server {
                             c.session = sid;
                         }
                         self.send(id, S2C::Hello { proto: SERVER_LEVEL });
+                        // The settings are somewhere else than this
+                        // client has read them from.
+                        if let Some(path) = crate::config::other_path() {
+                            self.send(id, S2C::Config(Some(path.to_string_lossy().into_owned())));
+                        }
                     }
                     Err(e) => {
                         self.send(id, S2C::Exit(e.to_string()));
@@ -621,6 +735,13 @@ impl Server {
                 self.send(id, S2C::Controlled(res.map_err(|e| e.to_string())));
                 self.sync();
             }
+            C2S::Config { proto, load } => {
+                let res = check_proto(proto).and_then(|_| match load {
+                    None => self.reload_config(),
+                    Some(path) => self.load_config(path).map(|_| ()),
+                });
+                self.send(id, S2C::Controlled(res.map(|_| ControlOut::Done).map_err(|e| format!("{e:#}"))));
+            }
             C2S::Notice { proto, text } => {
                 let res = check_proto(proto).map(|_| {
                     let text: String = text.chars().filter(|c| !c.is_control()).take(200).collect();
@@ -643,6 +764,7 @@ impl Server {
                 self.send(id, S2C::Sessions(lines));
             }
             C2S::KillServer { .. } => self.quit = true,
+            C2S::RestartServer { .. } => (self.restart, self.quit) = (true, true),
             C2S::Input(data) => {
                 if self.enter_client(id) {
                     let s = &self.sessions[self.cur];
@@ -707,7 +829,7 @@ impl Server {
                 id,
                 route: p.route.0.clone(),
                 label: p.route.label(),
-                state: state_name(&p.stage).into(),
+                state: state_name(p).into(),
                 rows,
                 cols,
                 focused: id == w.focus,
@@ -814,7 +936,7 @@ impl Server {
                     cols,
                     cursor_row,
                     cursor_col,
-                    state: state_name(&p.stage).into(),
+                    state: state_name(p).into(),
                     output_bytes: p.out_bytes,
                 }));
             }
@@ -853,6 +975,7 @@ impl Server {
         let Some(p) = self.panes.get_mut(&id) else {
             return;
         };
+        p.laid = true;
         if p.term.size() == (rows, cols) {
             return;
         }
@@ -921,27 +1044,40 @@ impl Server {
         self.save_state();
     }
 
-    /// Write down the panes that remote agents hold, with their windows.
+    /// Write down the sessions, their tabs and their panes.
     fn save_state(&mut self) {
         let Some(path) = &self.state_path else {
             return;
         };
-        let held = |id: PaneId| self.panes.get(&id).is_some_and(|p| p.agent_spawned);
         let mut state = SavedState { next_id: self.next_id, sessions: Vec::new() };
         for s in &self.sessions {
             let windows: Vec<SavedWindow> = s
                 .windows
                 .iter()
                 .filter_map(|w| {
-                    let root = w.root.filter(&held)?;
-                    let panes = root.panes().into_iter().map(|id| (id, self.panes[&id].route.0.clone())).collect();
-                    let focus = if root.contains(w.focus) { w.focus } else { root.panes()[0] };
-                    let outside = root.panes().into_iter().filter(|id| self.panes[id].outside).collect();
-                    Some(SavedWindow { index: w.index, name: w.name.clone(), root, focus, panes, outside })
+                    let ids: Vec<PaneId> = w.root.panes().into_iter().filter(|id| self.panes.contains_key(id)).collect();
+                    let root = w.root.filter(&|id| ids.contains(&id))?;
+                    let pane = |id: &PaneId| &self.panes[id];
+                    Some(SavedWindow {
+                        index: w.index,
+                        name: w.name.clone(),
+                        focus: if root.contains(w.focus) { w.focus } else { ids[0] },
+                        root,
+                        panes: ids.iter().map(|id| (*id, pane(id).route.0.clone())).collect(),
+                        outside: ids.iter().copied().filter(|id| pane(id).outside).collect(),
+                        held: Some(ids.iter().copied().filter(|id| pane(id).agent_spawned).collect()),
+                        cwd: ids.iter().filter_map(|id| Some((*id, pane(id).cwd.clone()?))).collect(),
+                    })
                 })
                 .collect();
             if !windows.is_empty() {
-                state.sessions.push(SavedSession { name: s.name.clone(), outside: s.outside, windows });
+                state.sessions.push(SavedSession {
+                    name: s.name.clone(),
+                    outside: s.outside,
+                    windows,
+                    active: s.windows.get(s.active).map(|w| w.index),
+                    last_active: s.last_active,
+                });
             }
         }
         let json = if state.sessions.is_empty() { String::new() } else { serde_json::to_string(&state).unwrap_or_default() };
@@ -959,7 +1095,8 @@ impl Server {
         self.saved = json;
     }
 
-    /// Pick up the panes a previous server left with remote agents.
+    /// Pick up what a previous server left: its sessions and tabs, with
+    /// the panes that are still held for it, and new shells for the rest.
     fn restore(&mut self) {
         let Some(text) = self.state_path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) else {
             return;
@@ -978,15 +1115,17 @@ impl Server {
                 // The file is ours, but a route is never taken unchecked.
                 let routes: HashMap<PaneId, Route> = w.panes.into_iter().filter_map(|(id, hops)| Some((id, Route::from_hops(hops)?))).collect();
                 let panes = w.root.panes();
-                let bad = |id: &PaneId| !routes.contains_key(id) || routes[id].is_local() || self.panes.contains_key(id);
+                let bad = |id: &PaneId| !routes.contains_key(id) || self.panes.contains_key(id);
                 if panes.is_empty() || panes.iter().any(bad) || windows.iter().any(|x| x.index == w.index) {
                     continue;
                 }
                 for id in &panes {
                     self.new_pane_with(*id, routes[id].clone());
+                    let held = w.held.as_ref().is_none_or(|h| h.contains(id));
                     let p = self.panes.get_mut(id).unwrap();
-                    (p.agent_spawned, p.agent_live) = (true, true);
+                    (p.agent_spawned, p.agent_live) = (held, held && !p.route.is_local());
                     p.outside = w.outside.contains(id);
+                    p.cwd = w.cwd.iter().find(|(i, _)| i == id).map(|(_, d)| d.clone()).filter(|_| p.route.is_local());
                     ids.push(*id);
                 }
                 let focus = if panes.contains(&w.focus) { w.focus } else { panes[0] };
@@ -1003,7 +1142,9 @@ impl Server {
             if !windows.is_empty() {
                 windows.sort_by_key(|w| w.index);
                 self.next_id += 1;
-                self.sessions.push(Session { id: self.next_id, name: ss.name, windows, active: 0, last_active: None, outside: ss.outside });
+                let active = windows.iter().position(|w| Some(w.index) == ss.active).unwrap_or(0);
+                let last_active = ss.last_active.filter(|l| windows.iter().any(|w| w.index == *l) && Some(*l) != ss.active);
+                self.sessions.push(Session { id: self.next_id, name: ss.name, windows, active, last_active, outside: ss.outside });
             }
         }
         self.next_id = ids.iter().copied().max().unwrap_or(0).max(self.next_id);
@@ -1048,7 +1189,7 @@ impl Server {
                 .into_iter()
                 .filter_map(|(id, r)| {
                     let p = self.panes.get(&id)?;
-                    Some(PaneInfo { id, x: r.x, y: r.y, w: r.w, h: r.h, label: p.route.label(), state: state_name(&p.stage).into() })
+                    Some(PaneInfo { id, x: r.x, y: r.y, w: r.w, h: r.h, label: p.route.label(), state: state_name(p).into() })
                 })
                 .collect(),
             focus: w.focus,
@@ -1092,6 +1233,11 @@ impl Server {
                 outside: false,
                 out_bytes: 0,
                 title: None,
+                cwd: None,
+                said: None,
+                laid: false,
+                argv: None,
+                env: Vec::new(),
             },
         );
         id
@@ -1138,6 +1284,10 @@ impl Server {
         let Some(p) = self.panes.remove(&id) else {
             return;
         };
+        // The editor of the settings is done: what it last wrote counts.
+        if self.editing.remove(&id) {
+            self.config_look();
+        }
         if p.agent_spawned {
             self.to_agent(&p.route, PaneReq::Kill { id });
         }
@@ -1211,11 +1361,13 @@ impl Server {
         p.seq += 1;
         let seq = p.seq;
         let (rows, cols) = p.term.size();
-        let env = vec![("PEERMUX".to_string(), self.socket.to_string_lossy().into_owned()), ("PEERMUX_PANE".to_string(), id.to_string())];
+        let mut env = pane_env(&self.socket, id);
+        env.extend(p.env.iter().filter(|_| stage == Stage::Local).cloned());
         let (otx, etx) = (self.tx.clone(), self.tx.clone());
         let res = Pty::spawn(
             &argv,
             &env,
+            p.cwd.as_deref().filter(|_| stage == Stage::Local),
             rows,
             cols,
             move |data| {
@@ -1241,14 +1393,46 @@ impl Server {
         }
     }
 
+    /// A pane on this machine: with the holder, so that it is there for the
+    /// next server. In this server itself if there is no holder to be had.
+    fn start_local(&mut self, id: PaneId) {
+        let Some(p) = self.panes.get_mut(&id) else {
+            return;
+        };
+        if self.hold_off {
+            p.agent_spawned = false;
+            let argv = p.argv.clone().unwrap_or_else(shell_argv);
+            return self.spawn_pty(id, argv, Stage::Local);
+        }
+        p.seq += 1;
+        p.stage = Stage::Agent;
+        p.started = Instant::now();
+        let (rows, cols) = p.term.size();
+        let req = if p.agent_spawned {
+            PaneReq::Attach { id }
+        } else {
+            p.title = None;
+            let mut env = pane_env(&self.socket, id);
+            env.extend(p.env.iter().cloned());
+            PaneReq::SpawnWith { id, rows, cols, argv: p.argv.clone().unwrap_or_default(), env, cwd: p.cwd.clone() }
+        };
+        p.agent_spawned = true;
+        let typed = std::mem::take(&mut p.typed);
+        let route = Route::local();
+        self.ensure_link(&route);
+        self.to_agent(&route, req);
+        if !typed.is_empty() {
+            self.to_agent(&route, PaneReq::Input { id, data: typed });
+        }
+    }
+
     fn start_pane(&mut self, id: PaneId) {
         let Some(p) = self.panes.get_mut(&id) else {
             return;
         };
         p.pty = None;
         if p.route.is_local() {
-            self.spawn_pty(id, shell_argv(), Stage::Local);
-            return;
+            return self.start_local(id);
         }
         p.hop = 0;
         let label = p.route.label();
@@ -1304,6 +1488,10 @@ impl Server {
             return;
         };
         let route = p.route.clone();
+        if route.is_local() {
+            self.start_local(id);
+            return self.sync();
+        }
         if agent {
             p.seq += 1;
             p.stage = Stage::Agent;
@@ -1451,11 +1639,22 @@ impl Server {
         if link.tx.is_some() {
             return;
         }
-        link.epoch += 1;
+        // Never one that a link of this route has had before: what an
+        // earlier one still has to say is then not taken for this one's.
+        self.epochs += 1;
+        link.epoch = self.epochs;
         link.up = false;
         let (tx, rx) = mpsc::unbounded_channel();
         link.tx = Some(tx);
-        tokio::spawn(agent_bridge(self.ssh.agent(route, "--stdio"), self.owner.clone(), self.kitty, route.clone(), link.epoch, rx, self.tx.clone()));
+        // To an agent over ssh; to the holder of this machine's own panes
+        // through this program itself.
+        let argv = if route.is_local() {
+            let exe = crate::util::this_exe().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default();
+            vec![exe, "agent".into(), "--stdio".into(), "--hold".into()]
+        } else {
+            self.ssh.agent(route, "--stdio")
+        };
+        tokio::spawn(agent_bridge(argv, self.owner.clone(), self.kitty, route.clone(), link.epoch, rx, self.tx.clone()));
     }
 
     fn agent_evt(&mut self, route: &Route, evt: PaneEvt) {
@@ -1466,7 +1665,8 @@ impl Server {
         | PaneEvt::Snapshot { id, .. }
         | PaneEvt::Exit { id, .. }
         | PaneEvt::Gone { id }
-        | PaneEvt::Request { id, .. }) = &evt;
+        | PaneEvt::Request { id, .. }
+        | PaneEvt::Cwd { id, .. }) = &evt;
         if !self.panes.get(id).is_some_and(|p| agent_owns(route, &p.route, &p.stage)) {
             return;
         }
@@ -1498,23 +1698,53 @@ impl Server {
                 p.term = fresh;
                 p.term.feed(&data);
                 p.agent_live = true;
+                let said = p.said.take();
                 self.to_viewers(id, S2C::Snapshot { pane: id, rows, cols, data });
-                self.resize_pane(id, want.0, want.1);
+                if let Some(said) = said {
+                    self.note(id, &said);
+                }
+                // The size it has here, if it has been given one. A pane
+                // picked up from who held it, and not yet shown to anyone,
+                // keeps the size it comes with: to make it the size of a
+                // pane nobody has looked at would cut its lines short.
+                if self.panes[&id].laid {
+                    self.resize_pane(id, want.0, want.1);
+                }
                 self.sync();
             }
             PaneEvt::Exit { id, .. } => {
-                if let Some(p) = self.panes.get_mut(&id) {
-                    p.agent_spawned = false;
+                let Some(p) = self.panes.get_mut(&id) else { return };
+                p.agent_spawned = false;
+                if p.route.is_local() && !p.agent_live {
+                    // It never showed: the shell could not be started.
+                    // Said, and not a pane that is gone without a word.
+                    self.die(id, &msg!("pty.starting", program = &shell_argv()[0]));
+                } else {
+                    self.close_pane(id);
                 }
-                self.close_pane(id);
                 self.sync();
             }
             PaneEvt::Gone { id } => {
                 if let Some(p) = self.panes.get_mut(&id) {
                     p.agent_spawned = false;
                     p.agent_live = false;
-                    self.die(id, &msg!("pane.session_gone"));
+                    if p.route.is_local() {
+                        // What ran here ended with whatever held it (the
+                        // machine was restarted, say): a new shell, where
+                        // the old one was, and that said.
+                        p.said = Some(msg!("pane.program_gone"));
+                        self.start_local(id);
+                    } else {
+                        self.die(id, &msg!("pane.session_gone"));
+                    }
                     self.sync();
+                }
+            }
+            // Only the holder of this machine's own panes is believed.
+            PaneEvt::Cwd { id, path } => {
+                if let Some(p) = self.panes.get_mut(&id).filter(|p| p.route.is_local()) {
+                    p.cwd = Some(path);
+                    self.save_state();
                 }
             }
             PaneEvt::Request { id, payload } => self.request(id, payload),
@@ -1529,6 +1759,16 @@ impl Server {
         let was_up = std::mem::replace(&mut link.up, false);
         let ids: Vec<PaneId> = self.panes.iter().filter(|(_, p)| p.route == route && p.stage == Stage::Agent).map(|(id, _)| *id).collect();
         let mut waiting = false;
+        if route.is_local() && !was_up && ids.iter().all(|id| !self.panes[id].agent_live) {
+            // The holder never answered: these are this server's own panes
+            // then, and that is said in them.
+            self.hold_off = true;
+            for id in ids {
+                self.start_local(id);
+                self.note(id, &msg!("pane.not_held"));
+            }
+            return self.sync();
+        }
         for id in ids {
             let p = self.panes.get_mut(&id).unwrap();
             if !p.agent_live && !was_up {
@@ -1583,7 +1823,7 @@ impl Server {
         }
         // Panes the agent holds are attached again; a plain ssh pane gets
         // a new shell.
-        let agent = self.cfg.ssh.agent && self.agent_cache.get(&route) != Some(&false);
+        let agent = route.is_local() || self.cfg.ssh.agent && self.agent_cache.get(&route) != Some(&false);
         for id in ids {
             if !agent {
                 // Said in the pane, so nothing meant for the old shell (the
@@ -1712,6 +1952,37 @@ impl Server {
                 }
             }
             Command::KillServer => self.quit = true,
+            Command::RestartServer => (self.restart, self.quit) = (true, true),
+            Command::ReloadConfig => {
+                self.reload_config()?;
+                self.send(client, S2C::Message(msg!("config.reloaded")));
+            }
+            Command::LoadConfig(path) => {
+                let now = self.load_config(path)?;
+                self.send(client, S2C::Message(msg!("config.loaded", path = now)));
+            }
+            Command::EditConfigFile { editor } => {
+                let path = crate::config::config_path().ok_or_else(|| err!("config.nowhere"))?;
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                // The editor as the client has it, words and all; and if
+                // it could not be started or went wrong, that stays to be
+                // read and does not go with the tab.
+                let script = r#"$PEERMUX_EDITOR "$1"; s=$?; [ "$s" -eq 0 ] || { printf '%s\n' "$2"; read -r _; }"#;
+                let failed = msg!("config.editor_failed", editor = &editor);
+                let id = self.new_pane(Route::local());
+                let p = self.panes.get_mut(&id).unwrap();
+                p.argv = Some(vec!["/bin/sh".into(), "-c".into(), script.into(), "peermux".into(), path.to_string_lossy().into_owned(), failed]);
+                p.env = vec![("PEERMUX_EDITOR".into(), editor)];
+                self.add_window_with(id);
+                self.win().name = Some(msg!("config.tab"));
+                self.layout();
+                self.start_pane(id);
+                self.config_seen = config_stat();
+                self.editing.insert(id);
+                self.watch_config();
+            }
             Command::Zoom => {
                 let w = self.win();
                 w.zoomed = !w.zoomed && w.root.panes().len() > 1;
@@ -1832,6 +2103,89 @@ impl Server {
                     self.close_pane(id);
                 }
             }
+            Command::SwapWindows { session, a, b } => {
+                let si = match &session {
+                    Some(s) => self.sessions.iter().position(|x| x.name == *s).ok_or_else(|| err!("server.no_session", name = s))?,
+                    None => self.cur,
+                };
+                let s = &mut self.sessions[si];
+                let at = |s: &Session, n: usize| s.windows.iter().position(|w| w.index == n).ok_or_else(|| err!("server.no_window", index = n));
+                let (pa, pb) = (at(s, a)?, at(s, b)?);
+                if pa != pb {
+                    // Each takes the other's place and number; what was
+                    // current, and what was before it, stay the same tabs.
+                    s.windows.swap(pa, pb);
+                    s.windows[pa].index = a;
+                    s.windows[pb].index = b;
+                    s.active = if s.active == pa {
+                        pb
+                    } else if s.active == pb {
+                        pa
+                    } else {
+                        s.active
+                    };
+                    s.last_active = s.last_active.map(|i| {
+                        if i == a {
+                            b
+                        } else if i == b {
+                            a
+                        } else {
+                            i
+                        }
+                    });
+                }
+            }
+            Command::MoveWindowTo { session, index, to, first } => {
+                let si = match &session {
+                    Some(s) => self.sessions.iter().position(|x| x.name == *s).ok_or_else(|| err!("server.no_session", name = s))?,
+                    None => self.cur,
+                };
+                let ti = self.sessions.iter().position(|x| x.name == to).ok_or_else(|| err!("server.no_session", name = &to))?;
+                if si == ti {
+                    fail!("server.same_session");
+                }
+                let pos = self.sessions[si].windows.iter().position(|w| w.index == index).ok_or_else(|| err!("server.no_window", index = index))?;
+                let from = &mut self.sessions[si];
+                let current = from.windows[from.active].index;
+                let mut w = from.windows.remove(pos);
+                if from.last_active == Some(index) {
+                    from.last_active = None;
+                }
+                // As when a tab is closed: the current one stays that; if
+                // it was this one, the one used before it, else the nearest.
+                let next = if current == index { from.last_active.take() } else { Some(current) };
+                from.active = from.windows.iter().position(|x| Some(x.index) == next).unwrap_or(pos.min(from.windows.len().saturating_sub(1)));
+                // The current tab there stays the current one.
+                let into = &mut self.sessions[ti];
+                if first {
+                    // It is tab 0; those whose numbers that takes move up.
+                    let mut taken = 0;
+                    for x in into.windows.iter_mut() {
+                        if x.index != taken {
+                            break;
+                        }
+                        x.index += 1;
+                        taken += 1;
+                    }
+                    into.last_active = into.last_active.map(|i| if i < taken { i + 1 } else { i });
+                    w.index = 0;
+                    into.windows.insert(0, w);
+                    if into.windows.len() > 1 {
+                        into.active += 1;
+                    }
+                } else {
+                    w.index = into.windows.last().map_or(0, |l| l.index + 1);
+                    into.windows.push(w);
+                }
+                // It was the session's last: the session goes (`sync`),
+                // and who was in it is in the one the tab went to.
+                if self.sessions[si].windows.is_empty() {
+                    let (gone, to) = (self.sessions[si].id, self.sessions[ti].id);
+                    for c in self.clients.values_mut().filter(|c| c.session == gone) {
+                        c.session = to;
+                    }
+                }
+            }
             Command::KillWindowIn { session, index } => {
                 let si = self.sessions.iter().position(|s| s.name == session).ok_or_else(|| err!("server.no_session", name = &session))?;
                 let w = self.sessions[si].windows.iter().find(|w| w.index == index).ok_or_else(|| err!("server.no_window", index = index))?;
@@ -1856,16 +2210,89 @@ impl Server {
 
     /// With `kill`, panes held by remote agents are ended too; without, they
     /// stay with their agents and the saved state says where they are.
-    fn shutdown(&mut self, kill: bool) {
+    /// Read the settings again, and have every client do so. As they were
+    /// if the file is not one that can be read.
+    fn reload_config(&mut self) -> Result<()> {
+        let cfg = Config::load()?;
+        self.ssh = Ssh::new(&cfg, &self.runtime);
+        self.cfg = cfg;
+        self.config_seen = config_stat();
+        let other = crate::config::other_path().map(|p| p.to_string_lossy().into_owned());
+        for c in self.clients.values().filter(|c| c.attached) {
+            let _ = c.tx.send(S2C::Config(other.clone()));
+        }
+        Ok(())
+    }
+
+    /// The settings are in this file from now on (in the usual one, for
+    /// none). Where they are then.
+    fn load_config(&mut self, path: Option<String>) -> Result<String> {
+        if let Some(p) = path.as_deref().filter(|p| !Path::new(p).is_absolute() || !Path::new(p).is_file()) {
+            fail!("config.no_file", path = p);
+        }
+        // As it was, if the file is not one that can be read.
+        let before = crate::config::other_path();
+        crate::config::use_path(path.map(PathBuf::from));
+        if let Err(e) = self.reload_config() {
+            crate::config::use_path(before);
+            return Err(e);
+        }
+        Ok(crate::config::config_path().map(|p| p.display().to_string()).unwrap_or_default())
+    }
+
+    /// The file of the settings was written since it was read: read it
+    /// again, and say how that went.
+    fn config_look(&mut self) {
+        let now = config_stat();
+        if now == self.config_seen {
+            return;
+        }
+        self.config_seen = now;
+        let said = match self.reload_config() {
+            Ok(()) => msg!("config.reloaded"),
+            Err(e) => msg!("config.not_applied", reason = format!("{e:#}")),
+        };
+        for c in self.clients.values().filter(|c| c.attached) {
+            let _ = c.tx.send(S2C::Message(said.clone()));
+        }
+    }
+
+    /// Look at the file of the settings again in a while, as long as it is
+    /// open in an editor here.
+    fn watch_config(&mut self) {
+        if self.watching || self.editing.is_empty() {
+            return;
+        }
+        self.watching = true;
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let _ = tx.send(Event::ConfigLook).await;
+        });
+    }
+
+    /// Have every pane that is held for this server elsewhere ended. Each
+    /// holder is then asked for a pane that there cannot be: its answer,
+    /// that there is none, comes after it has done the rest. Who to hear
+    /// that from.
+    fn end_held(&mut self) -> Vec<Route> {
+        for (id, p) in &self.panes {
+            if p.agent_spawned {
+                self.to_agent(&p.route, PaneReq::Kill { id: *id });
+            }
+        }
+        let asked: Vec<Route> = self.links.iter().filter(|(_, l)| l.tx.is_some()).map(|(r, _)| r.clone()).collect();
+        for route in &asked {
+            self.to_agent(route, PaneReq::Attach { id: PaneId::MAX });
+        }
+        asked
+    }
+
+    fn shutdown(&mut self, kill: bool, restart: bool) {
         for c in self.clients.values() {
-            let _ = c.tx.send(S2C::Exit(msg!("server.bye.server_exited")));
+            let _ = c.tx.send(if restart { S2C::Restart } else { S2C::Exit(msg!("server.bye.server_exited")) });
         }
         if kill {
-            for (id, p) in &self.panes {
-                if p.agent_spawned {
-                    self.to_agent(&p.route, PaneReq::Kill { id: *id });
-                }
-            }
             self.sessions.clear();
             self.save_state();
         }
@@ -1888,6 +2315,23 @@ impl Server {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_older_server_wrote_down_is_still_read() {
+        // Before it wrote down every pane: only the ones agents held, and
+        // nothing of which were held, where they were or which tab was current.
+        let old =
+            r#"{"next_id":7,"sessions":[{"name":"0","windows":[{"index":1,"name":"remote","root":{"Leaf":3},"focus":3,"panes":[[3,["omega"]]]}]}]}"#;
+        let state: SavedState = serde_json::from_str(old).unwrap();
+        let (s, w) = (&state.sessions[0], &state.sessions[0].windows[0]);
+        assert_eq!((state.next_id, s.active, s.last_active, s.outside), (7, None, None, false));
+        assert!(w.held.is_none() && w.cwd.is_empty() && w.outside.is_empty());
+        // What is written now says all of it.
+        let new = r#"{"next_id":7,"sessions":[{"name":"0","active":1,"last_active":0,"windows":[{"index":1,"name":null,"root":{"Leaf":3},"focus":3,"panes":[[3,[]]],"held":[3],"cwd":[[3,"/tmp"]]}]}]}"#;
+        let state: SavedState = serde_json::from_str(new).unwrap();
+        let w = &state.sessions[0].windows[0];
+        assert_eq!((state.sessions[0].active, w.held.clone(), w.cwd.clone()), (Some(1), Some(vec![3]), vec![(3, "/tmp".to_string())]));
+    }
 
     #[test]
     fn outside_programs_control_only_their_own_panes() {

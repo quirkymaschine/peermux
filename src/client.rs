@@ -1,18 +1,20 @@
 //! The terminal client: draws the server's view and turns keys into input
 //! or commands. This is the only place key bindings are interpreted.
 
+use crate::command::Command;
 use crate::config::Config;
 use crate::keys::Scanner;
 use crate::proto::*;
 use crate::route::Route;
 use crate::server::socket_path;
+use crate::settings::{Line, Settings, Typing};
 use crate::ui::{Act, Confirming, Effect, Mode, Ui, WebAsk, WebDo, WebPanel, tab_bar};
 use anyhow::{Context, Result, bail};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use std::io::{IsTerminal, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
@@ -140,6 +142,74 @@ async fn open_on(s: &mut UnixStream, target: &str, relative: bool, from_pane: Op
         Some(S2C::OpenResult(Err(e))) => bail!("{e}"),
         _ => fail!("client.unexpected_answer"),
     }
+}
+
+pub async fn restart_server(name: &str) -> Result<()> {
+    let mut s = connect(&socket_path(name)?, None).await?;
+    write_frame(&mut s, &C2S::RestartServer { proto: PROTO_VERSION }).await?;
+    // It says that it does, and then goes: the next one is started by it
+    // as it goes. One from before it knew how says nothing and hangs up.
+    let mut said = false;
+    while let Ok(Some(m)) = read_frame::<_, S2C>(&mut s).await {
+        said |= m == S2C::Restart;
+    }
+    if !said {
+        fail!("ui.old_server_restart");
+    }
+    Ok(())
+}
+
+/// `peermux reload-config` and `load-config`: the running server reads its
+/// settings again, from this file if one is named.
+pub async fn config(name: &str, load: Option<Option<String>>) -> Result<()> {
+    let path = socket_path(name)?;
+    let Ok(mut s) = UnixStream::connect(&path).await else { fail!("client.no_server", path = path.display()) };
+    write_frame(&mut s, &C2S::Config { proto: PROTO_VERSION, load }).await?;
+    // One from before it knew how says nothing and hangs up.
+    match read_frame::<_, S2C>(&mut s).await {
+        Ok(Some(S2C::Controlled(Ok(_)))) => Ok(()),
+        Ok(Some(S2C::Controlled(Err(e)))) => anyhow::bail!("{e}"),
+        _ => fail!("ui.old_server"),
+    }
+}
+
+/// A path as the user wrote it, from the root: the server is somewhere
+/// else than where it was typed.
+pub fn full_path(typed: &str) -> String {
+    let path = match (typed.strip_prefix("~/"), std::env::var_os("HOME")) {
+        (Some(rest), Some(home)) => PathBuf::from(home).join(rest),
+        _ => PathBuf::from(typed),
+    };
+    std::path::absolute(&path).unwrap_or(path).to_string_lossy().into_owned()
+}
+
+/// The server that takes the place of one that said it starts again, once
+/// it is there: attached to as the session this client was in.
+async fn reattach(opts: &Opts, rows: u16, cols: u16, session: &str) -> Option<(tokio::net::unix::OwnedWriteHalf, mpsc::UnboundedReceiver<S2C>)> {
+    let path = socket_path(&opts.server).ok()?;
+    for tries in 0..200 {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // It starts its successor itself. If none shows, this client does.
+        let stream = match UnixStream::connect(&path).await {
+            Ok(s) => s,
+            Err(_) if tries == 60 => connect(&path, Some(&opts.server)).await.ok()?,
+            Err(_) => continue,
+        };
+        let (mut rd, mut wr) = stream.into_split();
+        let session = if session.is_empty() { SessionReq::Default } else { SessionReq::Named(session.to_string()) };
+        let hello = C2S::Hello { proto: PROTO_VERSION, rows: server_rows(opts.hints, rows), cols, kitty: opts.kitty, session };
+        write_frame(&mut wr, &hello).await.ok()?;
+        let (tx, rx) = mpsc::unbounded_channel::<S2C>();
+        tokio::spawn(async move {
+            while let Ok(Some(m)) = read_frame::<_, S2C>(&mut rd).await {
+                if tx.send(m).is_err() {
+                    break;
+                }
+            }
+        });
+        return Some((wr, rx));
+    }
+    None
 }
 
 pub async fn kill_server(name: &str) -> Result<()> {
@@ -301,6 +371,8 @@ pub enum Out {
     Copy(String),
     /// Which session and tabs there are now, when asked for.
     View(serde_json::Value),
+    /// The settings were read again: these are they.
+    Config(Box<Config>),
 }
 
 pub struct Opts {
@@ -554,15 +626,17 @@ async fn attach_with(name: &str, session: SessionReq, info: TermInfo, welcome: b
         }
     });
 
-    let mut sink = |out: Out| -> Result<()> {
+    let mut now = cfg.clone();
+    let mut sink = move |out: Out| -> Result<()> {
         match out {
             Out::Bytes(bytes) => {
                 let mut stdout = std::io::stdout();
                 stdout.write_all(&bytes)?;
                 stdout.flush()?;
             }
-            Out::Copy(text) => copy_out(&cfg, text)?,
+            Out::Copy(text) => copy_out(&now, text)?,
             Out::View(_) => {}
+            Out::Config(new) => now = *new,
         }
         Ok(())
     };
@@ -594,8 +668,9 @@ pub async fn drive(
     stream: UnixStream,
     mut inputs: mpsc::UnboundedReceiver<In>,
     sink: &mut (dyn FnMut(Out) -> Result<()> + Send),
-    opts: Opts,
+    mut opts: Opts,
 ) -> Result<String> {
+    let mut cfg = cfg.clone();
     let (mut rd, mut wr) = stream.into_split();
     let frame = Frame::default();
     // A fixed viewport: the size is what we are told, never asked of a tty
@@ -608,8 +683,13 @@ pub async fn drive(
         )
     };
     let mut terminal = screen(opts.rows, opts.cols)?;
-    let hello =
-        C2S::Hello { proto: PROTO_VERSION, rows: server_rows(opts.hints, opts.rows), cols: opts.cols, kitty: opts.kitty, session: opts.session };
+    let hello = C2S::Hello {
+        proto: PROTO_VERSION,
+        rows: server_rows(opts.hints, opts.rows),
+        cols: opts.cols,
+        kitty: opts.kitty,
+        session: opts.session.clone(),
+    };
     write_frame(&mut wr, &hello).await?;
 
     let (srv_tx, mut srv_rx) = mpsc::unbounded_channel::<S2C>();
@@ -621,7 +701,7 @@ pub async fn drive(
         }
     });
 
-    let mut ui = Ui::new(cfg);
+    let mut ui = Ui::new(&cfg);
     ui.hints_on = opts.hints;
     ui.screen_cols = Some(opts.cols);
     if opts.welcome {
@@ -645,6 +725,8 @@ pub async fn drive(
     let mut xfer_up = true;
     let mut repeat_seq = ui.repeat_seq;
     let mut repeat_until = tokio::time::Instant::now();
+    let (mut rows, mut cols) = (opts.rows, opts.cols);
+    let mut restarting = false;
     let mut bye;
     'main: loop {
         // A lone ESC is the Escape key only if nothing follows it shortly.
@@ -658,7 +740,8 @@ pub async fn drive(
                         ui.on_unit(&u, &mut effects);
                     }
                 }
-                Some(In::Resize { rows, cols }) => {
+                Some(In::Resize { rows: r, cols: c }) => {
+                    (rows, cols) = (r, c);
                     terminal = screen(rows, cols)?;
                     // Whatever the screen made of its old contents at its
                     // new size (wrapped, scrolled) goes. Not its history:
@@ -676,7 +759,33 @@ pub async fn drive(
                 }
             }
             msg = srv_rx.recv() => {
-                let Some(msg) = msg else { bye = msg!("client.bye.lost_server"); break };
+                let Some(msg) = msg else {
+                    // It said it would be back: to the one in its place.
+                    let next = if restarting { reattach(&opts, rows, cols, &ui.view.session).await } else { None };
+                    let Some((w, rx)) = next else { bye = msg!("client.bye.lost_server"); break };
+                    (wr, srv_rx, restarting) = (w, rx, false);
+                    // A server that has just come up takes its settings
+                    // from the usual file, whatever the one before it was
+                    // told; and what was saved meanwhile is read now.
+                    effects.push(Effect::Config(None));
+                    ui.message = Some(msg!("ui.restarted"));
+                    // What was typed while there was no server was for
+                    // nobody. A new size is one still.
+                    let mut size = None;
+                    while let Ok(input) = inputs.try_recv() {
+                        if let In::Resize { rows: r, cols: c } = input {
+                            size = Some((r, c));
+                        }
+                    }
+                    if let Some((r, c)) = size {
+                        (rows, cols) = (r, c);
+                        terminal = screen(rows, cols)?;
+                        frame.0.lock().unwrap().extend_from_slice(b"\x1b[r\x1b[H\x1b[2J");
+                        ui.screen_cols = Some(cols);
+                        effects.push(Effect::Send(C2S::Resize { rows: server_rows(opts.hints, rows), cols }));
+                    }
+                    continue 'main;
+                };
                 ui.on_server(msg, &mut effects);
                 // Draw once for a burst of output.
                 for _ in 0..256 {
@@ -707,7 +816,73 @@ pub async fn drive(
         }
         for e in effects.drain(..) {
             match e {
+                // To a server that is leaving to start again, nothing more
+                // is said: what is typed meanwhile is not for the next one.
+                Effect::Send(_) if restarting => {}
                 Effect::Send(m) => write_frame(&mut wr, &m).await?,
+                Effect::Reattach => restarting = true,
+                Effect::OpenSettings => match crate::config::config_path() {
+                    Some(path) => match Settings::load(&path) {
+                        Ok(st) => ui.mode = Mode::Settings(st),
+                        // One that cannot be read is for an editor to mend.
+                        Err(e) => ui.message = Some(msg!("settings.unreadable", reason = format!("{e:#}"))),
+                    },
+                    None => ui.message = Some(msg!("config.nowhere")),
+                },
+                Effect::SaveSettings => {
+                    if let Mode::Settings(st) = &mut ui.mode {
+                        match st.save() {
+                            Ok(text) => {
+                                st.saved(text);
+                                if !restarting {
+                                    write_frame(&mut wr, &C2S::Command(Command::ReloadConfig)).await?;
+                                }
+                            }
+                            Err(e) => st.note = Some(format!("{e:#}")),
+                        }
+                    }
+                }
+                // In the editor of whoever asks, as a shell of theirs
+                // would start it.
+                Effect::EditFile if !restarting => {
+                    let editor = ["VISUAL", "EDITOR"].iter().find_map(|v| std::env::var(v).ok().filter(|e| !e.trim().is_empty()));
+                    let editor = editor.unwrap_or_else(|| "vi".into());
+                    write_frame(&mut wr, &C2S::Command(Command::EditConfigFile { editor })).await?;
+                }
+                Effect::LoadConfig(path) if !restarting => {
+                    write_frame(&mut wr, &C2S::Command(Command::LoadConfig(path.map(|p| full_path(&p))))).await?;
+                }
+                Effect::EditFile | Effect::LoadConfig(_) => {}
+                Effect::Config(path) => {
+                    crate::config::use_path(path.map(PathBuf::from));
+                    match Config::load() {
+                        Ok(new) => {
+                            // A screen that was told to have no hints bar
+                            // whatever the settings say keeps having none.
+                            let hints = if opts.hints == cfg.hints { new.hints } else { opts.hints };
+                            ui.apply_config(&new);
+                            ui.hints_on = hints;
+                            if hints != opts.hints {
+                                opts.hints = hints;
+                                if !restarting {
+                                    write_frame(&mut wr, &C2S::Resize { rows: server_rows(hints, rows), cols }).await?;
+                                }
+                            }
+                            sink(Out::Config(Box::new(new.clone())))?;
+                            cfg = new;
+                        }
+                        Err(e) => ui.message = Some(msg!("config.not_applied", reason = format!("{e:#}"))),
+                    }
+                    // The list of them, if it is open, is of that file.
+                    if let Mode::Settings(st) = &mut ui.mode {
+                        if crate::config::config_path().as_deref() == Some(st.path.as_path()) {
+                            st.refresh();
+                        } else {
+                            ui.mode = Mode::Normal;
+                            ui.message = Some(msg!("settings.moved"));
+                        }
+                    }
+                }
                 Effect::Copy(text) => sink(Out::Copy(text))?,
                 Effect::Transfer(x) => {
                     xfer_up = x.up;
@@ -973,6 +1148,95 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
     }
 
+    if let Mode::Settings(st) = &ui.mode {
+        blank(buf, w, body);
+        let dim = Style::default().fg(Color::Indexed(245));
+        let title = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+        put(buf, 0, 0, &format!(" {} ", msg!("settings.title")), title);
+        let mut x = msg!("settings.title").width() as u16 + 3;
+        if st.dirty() {
+            let mark = msg!("settings.not_saved");
+            put(buf, x, 0, &mark, Style::default().fg(Color::Indexed(214)));
+            x += mark.width() as u16 + 2;
+        }
+        put(buf, x, 0, &st.path.display().to_string(), dim);
+        // The last two lines say what the chosen one is for, and what
+        // went wrong or is asked.
+        let page = body.saturating_sub(3).max(1) as usize;
+        let first = (st.sel + 1).saturating_sub(page).min(st.lines.len().saturating_sub(page));
+        // A heading is shown with the first line under it.
+        let first = if first > 0 && st.sel == first { first - 1 } else { first };
+        let names = (0..st.lines.len()).map(|i| st.shown(i).0.width()).max().unwrap_or(0).min(w as usize / 2);
+        for (row, i) in (first..st.lines.len()).take(page).enumerate() {
+            let y = row as u16 + 1;
+            let (name, value, quiet) = st.shown(i);
+            if matches!(st.lines[i], Line::Heading(_)) {
+                put(buf, 1, y, &format!("[{name}]"), title);
+                continue;
+            }
+            let chosen = i == st.sel;
+            let lit = Style::default().fg(Color::Black).bg(ACCENT);
+            let (plain, soft) = if chosen { (lit, lit) } else { (Style::default(), dim) };
+            if chosen {
+                put(buf, 0, y, &" ".repeat(w as usize), lit);
+            }
+            ui.zone(0, w, y, Act::Pick(i));
+            put(buf, 1, y, if st.changed(i) { "*" } else { " " }, plain);
+            let vx = names as u16 + 5;
+            match &st.typing {
+                // What is typed is where the value was, with the cursor;
+                // for a key that is added, after what is asked.
+                Some((what, text)) if chosen => {
+                    let ask = match what {
+                        Typing::Value => None,
+                        Typing::KeyName => Some(msg!("settings.ask_key")),
+                        Typing::KeyCommand(key) => Some(msg!("settings.ask_command", key = key)),
+                    };
+                    let tx = match &ask {
+                        None => {
+                            put(buf, 3, y, &name, plain.add_modifier(Modifier::BOLD));
+                            vx
+                        }
+                        Some(ask) => {
+                            put(buf, 3, y, ask, plain);
+                            3 + ask.width() as u16
+                        }
+                    };
+                    // The end of a long one is what is being typed.
+                    let room = w.saturating_sub(tx + 1) as usize;
+                    let mut tail: Vec<char> = Vec::new();
+                    let mut used = 0;
+                    for c in text.chars().rev() {
+                        used += unicode_width::UnicodeWidthChar::width(c).unwrap_or(0);
+                        if used > room {
+                            break;
+                        }
+                        tail.push(c);
+                    }
+                    let tail: String = tail.into_iter().rev().collect();
+                    put(buf, tx, y, &tail, plain);
+                    cursor = Some(Position::new(tx + tail.width() as u16, y));
+                }
+                _ => {
+                    put(buf, 3, y, &name, plain.add_modifier(Modifier::BOLD));
+                    put(buf, vx, y, &value, if quiet { soft } else { plain });
+                    if quiet && matches!(st.lines[i], Line::Item { .. }) {
+                        put(buf, vx + value.width() as u16 + 2, y, &msg!("settings.default"), soft);
+                    }
+                }
+            }
+        }
+        if body >= 3 {
+            put(buf, 1, body - 2, &st.about(), dim);
+            let (said, style) = match (&st.leaving, &st.note) {
+                (Some(_), _) => (msg!("settings.ask_discard"), Style::default().fg(Color::Indexed(214))),
+                (None, Some(note)) => (note.clone(), Style::default().fg(Color::Indexed(214))),
+                (None, None) => (String::new(), dim),
+            };
+            put(buf, 1, body - 1, &said, style);
+        }
+    }
+
     if let Mode::Keys { level, scroll, sel, .. } = &ui.mode {
         blank(buf, w, body);
         let list = ui.rows(*level);
@@ -1234,7 +1498,6 @@ fn welcome(ui: &Ui, input: &str, sel: usize, w: u16, body: u16, buf: &mut Buffer
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::command::Command;
 
     #[test]
     fn the_outer_terminal_reports_dragging_while_the_mouse_is_on() {
@@ -1503,7 +1766,7 @@ mod tests {
         draw(&ui, area, &mut buf);
         assert_eq!(buf[(6, 0)].fg, Color::Indexed(1));
         let last = (0..60).map(|x| buf[(x, 15)].symbol().to_string()).collect::<String>();
-        assert!(last.starts_with(" C-b  c new tab  S ssh host  ? all keys "), "{last}");
+        assert!(last.starts_with(" C-b  c new tab  S ssh host  F ssh from here  ? all keys "), "{last}");
         // Smaller than the view: must not panic.
         let area = Rect::new(0, 0, 3, 2);
         draw(&ui, area, &mut Buffer::empty(area));

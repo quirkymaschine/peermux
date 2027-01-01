@@ -10,7 +10,7 @@ pub const PROTO_VERSION: u32 = 2;
 /// What a server says of itself in its `Hello`. A client sends the requests
 /// added since `PROTO_VERSION` (`InputTo`, `MoveDivider`) only to a server
 /// that says at least this: an older one would hang up on them.
-pub const SERVER_LEVEL: u32 = 6;
+pub const SERVER_LEVEL: u32 = 8;
 /// From this level a server knows `InputTo` and `MoveDivider`.
 pub const LEVEL_MOUSE: u32 = 3;
 /// From this one, `Command::KillWindowAt`.
@@ -19,6 +19,18 @@ pub const LEVEL_KILL_AT: u32 = 4;
 pub const LEVEL_RENAME_AT: u32 = 5;
 /// From this one, `Command::KillSessionAt` and `Command::KillWindowIn`.
 pub const LEVEL_KILL_IN: u32 = 6;
+/// From this one, `Command::SwapWindows` and `Command::MoveWindowTo`.
+pub const LEVEL_MOVE: u32 = 7;
+/// From this one, `Command::RestartServer`; local panes are held outside
+/// the server and are there for the next one.
+pub const LEVEL_RESTART: u32 = 8;
+/// From this one, the settings are read again while it runs:
+/// `Command::ReloadConfig`, `LoadConfig` and `EditConfigFile`.
+pub const LEVEL_CONFIG: u32 = 8;
+/// What the holder of local panes speaks: the agent's frames, with
+/// `PaneReq::SpawnWith` and `PaneEvt::Cwd`. In its socket's name, so one
+/// of another version is never spoken to.
+pub const HOLD_VERSION: u32 = 1;
 const MAX_FRAME: usize = 64 << 20;
 
 pub type PaneId = u64;
@@ -26,11 +38,36 @@ pub type PaneId = u64;
 /// Requests to whoever hosts a pane's PTY (the remote agent).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum PaneReq {
-    Spawn { id: PaneId, rows: u16, cols: u16 },
-    Attach { id: PaneId },
-    Input { id: PaneId, data: Vec<u8> },
-    Resize { id: PaneId, rows: u16, cols: u16 },
-    Kill { id: PaneId },
+    Spawn {
+        id: PaneId,
+        rows: u16,
+        cols: u16,
+    },
+    Attach {
+        id: PaneId,
+    },
+    Input {
+        id: PaneId,
+        data: Vec<u8>,
+    },
+    Resize {
+        id: PaneId,
+        rows: u16,
+        cols: u16,
+    },
+    Kill {
+        id: PaneId,
+    },
+    /// Only to the holder of local panes: this program (a shell, for
+    /// none) with this environment added, in this directory.
+    SpawnWith {
+        id: PaneId,
+        rows: u16,
+        cols: u16,
+        argv: Vec<String>,
+        env: Vec<(String, String)>,
+        cwd: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -58,6 +95,12 @@ pub enum PaneEvt {
     Request {
         id: PaneId,
         payload: Vec<String>,
+    },
+    /// Only from the holder of local panes: the directory the pane's
+    /// shell is in.
+    Cwd {
+        id: PaneId,
+        path: String,
     },
 }
 
@@ -168,6 +211,17 @@ pub enum C2S {
         horizontal: bool,
         to: u16,
     },
+    /// One-shot: the server leaves its panes where they are held and
+    /// starts again.
+    RestartServer {
+        proto: u32,
+    },
+    /// One-shot: read the settings again; with `load`, from that file from
+    /// now on (from the usual one for none). Answered with `Controlled`.
+    Config {
+        proto: u32,
+        load: Option<Option<String>>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -245,18 +299,37 @@ pub struct TreePane {
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum S2C {
-    Hello { proto: u32 },
+    Hello {
+        proto: u32,
+    },
     View(View),
-    Output { pane: PaneId, data: Vec<u8> },
-    Snapshot { pane: PaneId, rows: u16, cols: u16, data: Vec<u8> },
+    Output {
+        pane: PaneId,
+        data: Vec<u8>,
+    },
+    Snapshot {
+        pane: PaneId,
+        rows: u16,
+        cols: u16,
+        data: Vec<u8>,
+    },
     Message(String),
-    Confirm { id: u64, text: String },
+    Confirm {
+        id: u64,
+        text: String,
+    },
     Exit(String),
     OpenResult(Result<String, String>),
     Sessions(Vec<String>),
     Tree(Vec<TreeSession>),
     Opened(Result<Opened, String>),
     Controlled(Result<ControlOut, String>),
+    /// The server leaves and another takes its place, with the same panes:
+    /// attach to that one.
+    Restart,
+    /// The settings were read again; from this file, if it is not the
+    /// usual one. A client reads them too.
+    Config(Option<String>),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]

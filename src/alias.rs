@@ -32,7 +32,7 @@ pub fn name_of(typed: &str) -> Result<String> {
 }
 
 pub fn path() -> Result<PathBuf> {
-    Ok(crate::config::config_path().ok_or_else(|| err!("config.no_home"))?.with_file_name("aliases.toml"))
+    Ok(crate::config::usual_path().ok_or_else(|| err!("config.no_home"))?.with_file_name("aliases.toml"))
 }
 
 #[derive(Default, Debug, PartialEq)]

@@ -1,6 +1,13 @@
 # Peermux reads its settings from one file: ~/.config/peermux/config.toml
 # (or $XDG_CONFIG_HOME/peermux/config.toml, or the path in $PEERMUX_CONFIG).
 # Every setting is optional; these are the defaults.
+#
+# `prefix e` lists the settings inside peermux, to be changed and saved there;
+# `e` in that list (or `edit-config -f` at the command prompt) opens this file
+# in $VISUAL or $EDITOR, in a tab. Either way what is saved is in force at
+# once. After changing the file some other way: `reload-config` (at the
+# prompt, or `peermux reload-config`). `load-config FILE` takes the settings
+# from another file until the server stops.
 
 prefix = "C-b"               # tmux notation: C-a, M-a, `. To try one without editing this
                              # file: `set-option prefix C-a` at the command prompt (prefix :)

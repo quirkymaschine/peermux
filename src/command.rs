@@ -132,6 +132,42 @@ pub enum Command {
         session: String,
         index: usize,
     },
+    /// Two tabs of a session change places, and their numbers with them.
+    SwapWindows {
+        session: Option<String>,
+        a: usize,
+        b: usize,
+    },
+    /// A tab goes to another session: to its end, or as its first.
+    MoveWindowTo {
+        session: Option<String>,
+        index: usize,
+        to: String,
+        first: bool,
+    },
+    /// Handled by the client: the current tab one place to the left or
+    /// the right.
+    ShiftWindow {
+        left: bool,
+    },
+    /// The server starts again, as the installed version; what runs in
+    /// its panes goes on.
+    RestartServer,
+    /// Handled by the client: the settings, in a list inside peermux, or
+    /// (`file`) the file itself in an editor.
+    EditConfig {
+        file: bool,
+    },
+    /// The server and its clients read the settings again.
+    ReloadConfig,
+    /// The settings are in this file from now on, until the server stops;
+    /// with none, in the usual one again.
+    LoadConfig(Option<String>),
+    /// Not typed: what the client makes of `edit-config -f`. A tab with
+    /// the file of the settings in this editor, which is the client's.
+    EditConfigFile {
+        editor: String,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -181,6 +217,16 @@ pub fn split_words(s: &str) -> Result<Vec<String>> {
         words.push(cur);
     }
     Ok(words)
+}
+
+/// A tab said as `index`, `:index` or `session:index`.
+fn window_target(t: &str) -> Result<(Option<String>, usize)> {
+    let (session, index) = match t.rsplit_once(':') {
+        Some(("", i)) => (None, i),
+        Some((s, i)) => (Some(s.to_string()), i),
+        None => (None, t),
+    };
+    Ok((session, index.parse().map_err(|_| err!("command.bad_index", value = t))?))
 }
 
 fn dir_flag(f: &str) -> Option<Dir> {
@@ -263,6 +309,18 @@ pub fn parse(words: &[String]) -> Result<Command> {
             _ => fail!("command.usage.kill_window"),
         },
         "kill-server" => none(Command::KillServer),
+        "restart-server" => none(Command::RestartServer),
+        "edit-config" => match args.as_slice() {
+            [] => Ok(Command::EditConfig { file: false }),
+            ["-f"] => Ok(Command::EditConfig { file: true }),
+            _ => fail!("command.usage.edit_config"),
+        },
+        "reload-config" => none(Command::ReloadConfig),
+        "load-config" => match args.as_slice() {
+            [] => Ok(Command::LoadConfig(None)),
+            [path] => Ok(Command::LoadConfig(Some(path.to_string()))),
+            _ => fail!("command.usage.load_config"),
+        },
         "resize-pane" | "resizep" => match args.as_slice() {
             ["-Z"] => Ok(Command::Zoom),
             [f] if dir_flag(f).is_some() => Ok(Command::ResizePane(dir_flag(f).unwrap(), 1)),
@@ -284,6 +342,29 @@ pub fn parse(words: &[String]) -> Result<Command> {
             [n] => Ok(Command::RenameWindow(n.to_string())),
             _ => fail!("command.usage.rename_window"),
         },
+        "swap-window" | "swapw" => match args.as_slice() {
+            ["-L"] => Ok(Command::ShiftWindow { left: true }),
+            ["-R"] => Ok(Command::ShiftWindow { left: false }),
+            ["-s", s, "-t", t] => {
+                let (session, a) = window_target(s)?;
+                let b = t.trim_start_matches(':').parse().map_err(|_| err!("command.bad_index", value = *t))?;
+                Ok(Command::SwapWindows { session, a, b })
+            }
+            _ => fail!("command.usage.swap_window"),
+        },
+        "move-window" | "movew" => {
+            let (first, rest) = match args.as_slice() {
+                ["-b", rest @ ..] => (true, rest),
+                rest => (false, rest),
+            };
+            match rest {
+                ["-s", s, "-t", to] => {
+                    let (session, index) = window_target(s)?;
+                    Ok(Command::MoveWindowTo { session, index, to: to.to_string(), first })
+                }
+                _ => fail!("command.usage.move_window"),
+            }
+        }
         "swap-pane" | "swapp" => match args.as_slice() {
             ["-U"] => Ok(Command::SwapPane { up: true }),
             ["-D"] => Ok(Command::SwapPane { up: false }),
@@ -476,6 +557,26 @@ mod tests {
         assert_eq!(parse_str("kill-session -t work").unwrap(), Command::KillSessionAt("work".into()));
         assert_eq!(parse_str("kill-window -t work:2").unwrap(), Command::KillWindowIn { session: "work".into(), index: 2 });
         assert!(parse_str("kill-session work").is_err() && parse_str("kill-window -t work:x").is_err());
+        // Tabs change places, or go to another session.
+        assert_eq!(parse_str("swap-window -L").unwrap(), Command::ShiftWindow { left: true });
+        assert_eq!(parse_str("swapw -s work:1 -t 3").unwrap(), Command::SwapWindows { session: Some("work".into()), a: 1, b: 3 });
+        assert_eq!(parse_str("swap-window -s 0 -t :2").unwrap(), Command::SwapWindows { session: None, a: 0, b: 2 });
+        assert_eq!(
+            parse_str("move-window -s 2 -t work").unwrap(),
+            Command::MoveWindowTo { session: None, index: 2, to: "work".into(), first: false }
+        );
+        assert_eq!(
+            parse_str("movew -b -s a:0 -t b").unwrap(),
+            Command::MoveWindowTo { session: Some("a".into()), index: 0, to: "b".into(), first: true }
+        );
+        assert!(parse_str("swap-window").is_err() && parse_str("move-window -t work").is_err() && parse_str("swap-window -s x -t 1").is_err());
+        // The settings: changed, read again, taken from another file.
+        assert_eq!(parse_str("edit-config").unwrap(), Command::EditConfig { file: false });
+        assert_eq!(parse_str("edit-config -f").unwrap(), Command::EditConfig { file: true });
+        assert_eq!(parse_str("reload-config").unwrap(), Command::ReloadConfig);
+        assert_eq!(parse_str("load-config").unwrap(), Command::LoadConfig(None));
+        assert_eq!(parse_str("load-config '~/other one.toml'").unwrap(), Command::LoadConfig(Some("~/other one.toml".into())));
+        assert!(parse_str("edit-config -x").is_err() && parse_str("load-config a b").is_err() && parse_str("reload-config now").is_err());
         assert_eq!(parse_str("killw -t :0").unwrap(), Command::KillWindowAt(0));
         assert!(parse_str("kill-window -t x").is_err() && parse_str("kill-window 2").is_err());
         assert_eq!(parse_str("web").unwrap(), Command::Web(None));

@@ -192,7 +192,25 @@ pub fn ssh_hosts() -> Vec<String> {
     hosts
 }
 
+/// Another file than the usual one, that the server was told to take the
+/// settings from (`load-config`): for as long as this process runs.
+static OTHER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+pub fn use_path(path: Option<PathBuf>) {
+    *OTHER.lock().unwrap_or_else(|e| e.into_inner()) = path;
+}
+
+pub fn other_path() -> Option<PathBuf> {
+    OTHER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
 pub fn config_path() -> Option<PathBuf> {
+    other_path().or_else(usual_path)
+}
+
+/// Where the settings are unless the server was told otherwise, and where
+/// what is kept beside them (aliases, languages) always is.
+pub fn usual_path() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("PEERMUX_CONFIG") {
         return Some(p.into());
     }
@@ -251,8 +269,6 @@ pub fn set_hint_keys(level: &str, ids: Option<&[String]>) -> Result<()> {
 /// Only that entry of `[hint_keys]` changes: the comments, the order and
 /// everything else in the file stay as they are.
 fn set_hint_keys_in(path: &std::path::Path, level: &str, ids: Option<&[String]>) -> Result<()> {
-    use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -281,6 +297,13 @@ fn set_hint_keys_in(path: &std::path::Path, level: &str, ids: Option<&[String]>)
         return Ok(());
     }
     Config::parse(&new).with_context(|| msg!("config.in_file", path = path.display()))?;
+    replace_file(path, &new)
+}
+
+/// The file with this in it, and never by half.
+pub fn replace_file(path: &std::path::Path, new: &str) -> Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     // Through a link to where the file is, so that the link stays; beside
     // it under another name first, so that it is never there by half.
     let real = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
@@ -288,7 +311,10 @@ fn set_hint_keys_in(path: &std::path::Path, level: &str, ids: Option<&[String]>)
     std::fs::create_dir_all(dir).with_context(|| msg!("io.creating", path = dir.display()))?;
     let mode = std::fs::metadata(&real).map(|m| m.mode() & 0o7777).unwrap_or(0o600);
     let name = real.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let temp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    // One process may write for several screens at once (the web's).
+    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp = dir.join(format!(".{name}.{}-{n}.tmp", std::process::id()));
     let _ = std::fs::remove_file(&temp);
     let written = (|| {
         let mut file = std::fs::OpenOptions::new().write(true).create_new(true).mode(mode).open(&temp)?;

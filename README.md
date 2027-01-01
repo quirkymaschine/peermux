@@ -24,6 +24,8 @@ Supported architectures: macOS and Linux (arm64 and x86-64), and on Windows insi
 - Aliases for chains
 - A hints bar that shows the keys you tick in the list of keys (`prefix ?`, then `t` and Space)
 - File transfer to, from and between hosts, through any chain (`peermux cp`, or `prefix U` / `prefix D` in a pane)
+- Sessions that outlive the server: programs keep running across `restart-server` (an upgrade) or a crash, and the layout comes back after a reboot
+- Settings changed inside peermux (`prefix e`) or in your editor (`edit-config -f`), in force when saved; `reload-config` and `load-config FILE` for a file changed elsewhere
 - Mouse support
 - Web UI (with authentication)
 - MCP server

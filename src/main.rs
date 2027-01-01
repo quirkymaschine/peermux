@@ -15,6 +15,7 @@ mod pty;
 mod route;
 mod run;
 mod server;
+mod settings;
 mod ssh;
 mod term;
 mod transfer;
@@ -279,6 +280,16 @@ enum Cmd {
     },
     /// Stop the server and everything in it.
     KillServer,
+    /// Start the server again, as the installed version, keeping what runs in it.
+    RestartServer,
+    /// Have the server and its clients read the settings again.
+    ReloadConfig,
+    /// Have the server take the settings from another file until it stops
+    /// (without a file: from the usual one again).
+    LoadConfig {
+        #[arg(value_name = "FILE")]
+        path: Option<std::path::PathBuf>,
+    },
     /// Copy peermux to a host so its panes survive disconnects.
     Install {
         /// A host, user@host, a bastion>host chain or +alias.
@@ -299,6 +310,9 @@ enum Cmd {
         stdio: bool,
         #[arg(long)]
         daemon: bool,
+        /// For this machine's own panes.
+        #[arg(long)]
+        hold: bool,
     },
 }
 
@@ -376,14 +390,17 @@ async fn main() {
         Cmd::Web { stop: true, .. } => web::admin(&cli.name, web::Admin::Stop).await,
         Cmd::Web { listen, background, .. } => web::serve(&cli.name, listen, background).await,
         Cmd::KillServer => client::kill_server(&cli.name).await,
+        Cmd::RestartServer => client::restart_server(&cli.name).await,
+        Cmd::ReloadConfig => client::config(&cli.name, None).await,
+        Cmd::LoadConfig { path } => client::config(&cli.name, Some(path.map(|p| client::full_path(&p.to_string_lossy())))).await,
         Cmd::Install { target, binary } => install::install(&target, binary).await,
         Cmd::Server => server::run(&cli.name).await,
         Cmd::Agent { probe: true, .. } => {
             agent::probe();
             Ok(())
         }
-        Cmd::Agent { daemon: true, .. } => agent::daemon().await,
-        Cmd::Agent { .. } => agent::stdio().await,
+        Cmd::Agent { daemon: true, hold, .. } => agent::daemon(hold).await,
+        Cmd::Agent { hold, .. } => agent::stdio(hold).await,
     };
     if let Err(e) = res {
         eprintln!("peermux: {e:#}");

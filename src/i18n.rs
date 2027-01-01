@@ -401,7 +401,7 @@ fn load() -> Catalog {
     if let Some(d) = std::env::var_os("PEERMUX_LOCALE_DIR") {
         dirs.push(std::path::PathBuf::from(d));
     }
-    if let Some(d) = crate::config::config_path().and_then(|p| p.parent().map(|d| d.join("locales"))) {
+    if let Some(d) = crate::config::usual_path().and_then(|p| p.parent().map(|d| d.join("locales"))) {
         dirs.push(d);
     }
     let mut local = BTreeMap::new();
@@ -520,6 +520,7 @@ mod tests {
             include_str!("run.rs"),
             include_str!("web.rs"),
             include_str!("server.rs"),
+            include_str!("settings.rs"),
             include_str!("ssh.rs"),
             include_str!("term.rs"),
             include_str!("transfer.rs"),

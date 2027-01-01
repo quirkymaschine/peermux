@@ -37,6 +37,10 @@ enum Press {
     Pane { id: PaneId, row: usize, col: u16, moved: bool },
     /// On the line right of a pane (`horizontal`) or below it.
     Divider { pane: PaneId, horizontal: bool },
+    /// On a tab of the bar, the one with this number now: dragged over
+    /// another it changes places with it. `sent` while the server has
+    /// not yet shown the last such change.
+    Tab { index: usize, sent: bool },
 }
 
 /// Two clicks on a cell within this are a double click.
@@ -109,6 +113,8 @@ pub enum Mode {
         addr: String,
         command: Command,
     },
+    /// The settings, each on a line to be changed there.
+    Settings(crate::settings::Settings),
 }
 
 /// A place where the keys have meanings of their own, and the hints bar
@@ -127,11 +133,23 @@ pub enum Level {
     Welcome,
     Prompt,
     Confirm,
+    /// The list of settings.
+    Settings,
 }
 
 impl Level {
-    pub const ALL: [Level; 9] =
-        [Level::Prefix, Level::Copy, Level::Sessions, Level::Web, Level::Leave, Level::Keys, Level::Welcome, Level::Prompt, Level::Confirm];
+    pub const ALL: [Level; 10] = [
+        Level::Prefix,
+        Level::Copy,
+        Level::Sessions,
+        Level::Web,
+        Level::Leave,
+        Level::Keys,
+        Level::Welcome,
+        Level::Prompt,
+        Level::Confirm,
+        Level::Settings,
+    ];
 
     /// As `[hint_keys]` in the config names it.
     pub fn name(self) -> &'static str {
@@ -145,6 +163,7 @@ impl Level {
             Level::Welcome => "welcome",
             Level::Prompt => "prompt",
             Level::Confirm => "confirm",
+            Level::Settings => "settings",
         }
     }
 
@@ -306,6 +325,19 @@ pub enum Effect {
         level: &'static str,
         ids: Option<Vec<String>>,
     },
+    /// The server is being started again: attach to the next one.
+    Reattach,
+    /// Show the list of settings, made from their file.
+    OpenSettings,
+    /// Write what was changed in the list of settings to their file.
+    SaveSettings,
+    /// The file of the settings in the user's editor, in a tab.
+    EditFile,
+    /// The settings from this file from now on; from the usual one for none.
+    LoadConfig(Option<String>),
+    /// The server read the settings again (from this file, if not the
+    /// usual one): this client does too.
+    Config(Option<String>),
 }
 
 /// A copy between this machine and a pane's host, asked for in the client.
@@ -350,6 +382,11 @@ pub struct Ui {
     last_click: Option<(u16, u16, Instant, u8)>,
     /// The tab last pressed on the bar, and when: twice is to name it.
     tab_click: Option<(usize, Instant)>,
+    /// The tab that the list of sessions and tabs is to stay on, once the
+    /// server shows it where it was sent: its session and number there.
+    tree_follow: Option<(String, usize)>,
+    /// The server has shown the list once since, without it there.
+    tree_missed: bool,
     /// What was last copied here, for the middle button.
     last_copy: Option<String>,
     /// A pane the wheel was turned over while another had the focus.
@@ -552,6 +589,8 @@ impl Ui {
             press: None,
             last_click: None,
             tab_click: None,
+            tree_follow: None,
+            tree_missed: false,
             last_copy: None,
             pending_wheel: None,
             server_level: 0,
@@ -570,6 +609,23 @@ impl Ui {
             zones_mode: Default::default(),
             tabs_drawn: Default::default(),
         }
+    }
+
+    /// The settings were read again: what this client has of them.
+    pub fn apply_config(&mut self, cfg: &Config) {
+        self.prefix = key_bytes(&cfg.prefix).unwrap_or_else(|| vec![2]);
+        self.prefix_name = cfg.prefix.clone();
+        self.bindings = cfg.bindings();
+        self.user_keys = cfg.keys.clone();
+        self.hints_on = cfg.hints;
+        self.shown = cfg.hint_keys.iter().filter_map(|(name, ids)| Some((Level::named(name)?, ids.clone()))).collect();
+        self.repeat = cfg.repeat.clone();
+        self.mouse_on = cfg.mouse;
+        self.press = None;
+        self.tab_wheel_reversed = cfg.tab_wheel_reversed;
+        self.scrollback = cfg.scrollback;
+        // What was drawn to be clicked may be another key now.
+        self.zones.borrow_mut().clear();
     }
 
     /// The key that now does what `default_key` does out of the box.
@@ -599,6 +655,7 @@ impl Ui {
             Mode::Welcome { .. } => Level::Welcome,
             Mode::Web(_) => Level::Web,
             Mode::Leave { .. } => Level::Leave,
+            Mode::Settings(_) => Level::Settings,
         }
     }
 
@@ -716,10 +773,30 @@ impl Ui {
                 row("do", &[("Enter", b"\r")], "", msg!("hint.do"), true),
                 row("close", &[("q", b"q")], "", msg!("hint.close"), true),
             ],
+            // While something is typed there, or asked, the keys are for that.
+            Level::Settings if matches!(&self.mode, Mode::Settings(s) if s.typing.is_some()) => vec![
+                row("keep", &[("Enter", b"\r")], "", msg!("hint.settings_keep"), true),
+                row("cancel", &[("Esc", b"\x1b")], "", msg!("hint.cancel"), true),
+                row("clear", &[("C-u", b"\x15")], "", msg!("hint.clear"), true),
+            ],
+            Level::Settings if matches!(&self.mode, Mode::Settings(s) if s.leaving.is_some()) => {
+                vec![row("yes", &[("y", b"y")], "", msg!("hint.settings_discard"), true), row("no", &[("n", b"n")], "", msg!("hint.cancel"), true)]
+            }
+            Level::Settings => vec![
+                row("move", &[("↑", up), ("↓", down)], "", msg!("hint.move"), true),
+                row("change", &[("Enter", b"\r")], "", msg!("hint.settings_change"), true),
+                row("reset", &[("x", b"x")], "", msg!("hint.settings_reset"), true),
+                row("add", &[("a", b"a")], "", msg!("hint.settings_add"), true),
+                row("save", &[("s", b"s")], "", msg!("hint.settings_save"), true),
+                row("file", &[("e", b"e")], "", msg!("hint.settings_file"), true),
+                row("close", &[("q", b"q")], "", msg!("hint.close"), true),
+                all(true),
+            ],
             Level::Sessions => vec![
                 row("move", &[("↑", up), ("↓", down)], "", msg!("hint.move"), true),
                 row("switch", &[("Enter", b"\r")], "", msg!("hint.switch"), true),
                 row("rename", &[("r", b"r")], "", msg!("hint.rename"), true),
+                row("reorder", &[("K", b"K"), ("J", b"J")], " ", msg!("hint.tree_move"), true),
                 row("kill", &[("x", b"x")], "", msg!("hint.tree_kill"), true),
                 row("close", &[("q", b"q")], "", msg!("hint.close"), true),
                 all(true),
@@ -830,6 +907,7 @@ impl Ui {
             Level::Welcome => msg!("keys.title.welcome"),
             Level::Prompt => msg!("keys.title.prompt"),
             Level::Confirm => msg!("keys.title.confirm"),
+            Level::Settings => msg!("keys.title.settings"),
         }
     }
 
@@ -924,6 +1002,13 @@ impl Ui {
                 if let Mode::Tree { sel, .. } | Mode::Welcome { sel, .. } = &mut self.mode {
                     *sel = i;
                     self.on_unit(b"\r", out);
+                } else if let Mode::Settings(st) = &mut self.mode {
+                    // A line of the settings: it is the one chosen, and
+                    // changed as Enter changes it. Not while one is typed.
+                    if st.typing.is_none() && st.leaving.is_none() && i < st.lines.len() {
+                        st.sel = i;
+                        self.on_unit(b"\r", out);
+                    }
                 } else if matches!(self.mode, Mode::Keys { .. }) {
                     // An entry of the list of keys is its key.
                     if let Mode::Keys { level, back, .. } = std::mem::replace(&mut self.mode, Mode::Normal) {
@@ -1070,7 +1155,7 @@ impl Ui {
                 // The wheel in a list: as its arrow keys.
                 let rows = match self.mode {
                     Mode::Tree { .. } | Mode::Welcome { .. } => 1,
-                    Mode::Keys { .. } => 3,
+                    Mode::Keys { .. } | Mode::Settings(_) => 3,
                     _ => 0,
                 };
                 for _ in 0..rows {
@@ -1097,6 +1182,7 @@ impl Ui {
             Mode::Copy(_) | Mode::Tree { .. } | Mode::Leave { .. } => true,
             Mode::Web(panel) => panel.ask.is_none(),
             Mode::Keys { level, .. } => *level != Level::Keys,
+            Mode::Settings(s) => s.typing.is_none() && s.leaving.is_none(),
             _ => false,
         };
         if lists && key_name(unit).as_deref() == Some("?") {
@@ -1216,6 +1302,19 @@ impl Ui {
                 }
             }
             Mode::Copy(state) => self.copy_key(state, key_name(unit).as_deref(), out),
+            Mode::Settings(mut st) => {
+                use crate::settings::Done;
+                match st.key(key_name(unit).as_deref()) {
+                    None => self.mode = Mode::Settings(st),
+                    Some(Done::Close) => {}
+                    // The client writes the file; the list stays.
+                    Some(Done::Save) => {
+                        self.mode = Mode::Settings(st);
+                        out.push(Effect::SaveSettings);
+                    }
+                    Some(Done::File) => out.push(Effect::EditFile),
+                }
+            }
             Mode::Keys { level, mut scroll, sel, back } => {
                 let page = self.key_page();
                 let (count, per_col) = (self.rows(level).len(), self.key_layout(level, self.view.cols).2.max(1));
@@ -1377,6 +1476,13 @@ impl Ui {
                     },
                     None => self.mode = Mode::Tree { items, sel },
                 },
+                // The tab chosen, one place up or down; the list stays.
+                Some(key @ ("K" | "J")) => {
+                    if let Some(it) = items.get(sel).cloned() {
+                        self.tree_move(&it, key == "K", out);
+                    }
+                    self.mode = Mode::Tree { items, sel };
+                }
                 // Close the one chosen, after a yes: a tab with its panes,
                 // or a session with its tabs. It is said by name which, so
                 // that the yes is for what was asked wherever this client
@@ -1411,6 +1517,58 @@ impl Ui {
                 }
             },
         }
+    }
+
+    /// The sessions and their tabs, as the list of them shows them.
+    fn tree_items(&self) -> Vec<TreeItem> {
+        let mut items = Vec::new();
+        for s in &self.view.sessions {
+            items.push(TreeItem {
+                session: s.name.clone(),
+                window: None,
+                text: msg!("tree.session", name = &s.name, count = s.windows.len()),
+                name: s.name.clone(),
+            });
+            for (index, name) in &s.windows {
+                items.push(TreeItem { session: s.name.clone(), window: Some(*index), text: format!("    {index}: {name}"), name: name.clone() });
+            }
+        }
+        items
+    }
+
+    /// In the list of sessions and tabs, the chosen tab one place up or
+    /// down: past the tab beside it, or at the end of its session, into
+    /// the session before (as its last tab) or after (as its first). The
+    /// list stays on it.
+    fn tree_move(&mut self, it: &TreeItem, up: bool, out: &mut Vec<Effect>) {
+        let Some(index) = it.window else { return };
+        // One at a time: the list is not what it will be until the server
+        // has shown the last one, and a move worked out from it would be
+        // of the wrong tab.
+        if self.tree_follow.is_some() {
+            return;
+        }
+        if self.server_level < LEVEL_MOVE {
+            self.message = Some(msg!("ui.old_server"));
+            return;
+        }
+        let all = &self.view.sessions;
+        let Some(sp) = all.iter().position(|s| s.name == it.session) else { return };
+        let Some(wp) = all[sp].windows.iter().position(|(i, _)| *i == index) else { return };
+        let session = Some(it.session.clone());
+        let beside = if up { wp.checked_sub(1) } else { Some(wp + 1) }.and_then(|i| all[sp].windows.get(i));
+        let other = if up { sp.checked_sub(1) } else { Some(sp + 1) }.and_then(|i| all.get(i));
+        let (command, lands) = match (beside, other) {
+            (Some((b, _)), _) => (Command::SwapWindows { session, a: index, b: *b }, (it.session.clone(), *b)),
+            (None, Some(s)) => {
+                let number = if up { s.windows.last().map_or(0, |(i, _)| i + 1) } else { 0 };
+                (Command::MoveWindowTo { session, index, to: s.name.clone(), first: !up }, (s.name.clone(), number))
+            }
+            (None, None) => return,
+        };
+        self.tree_follow = Some(lands);
+        self.tree_missed = false;
+        out.push(Effect::Send(C2S::Command(command)));
     }
 
     /// Ask for another name for a tab, the current one or not.
@@ -1543,30 +1701,11 @@ impl Ui {
                 }
             }
             Command::ChooseTree => {
-                let mut items = Vec::new();
-                let mut sel = 0;
-                for s in &self.view.sessions {
-                    if s.name == self.view.session {
-                        sel = items.len();
-                    }
-                    items.push(TreeItem {
-                        session: s.name.clone(),
-                        window: None,
-                        text: msg!("tree.session", name = &s.name, count = s.windows.len()),
-                        name: s.name.clone(),
-                    });
-                    for (index, name) in &s.windows {
-                        if s.name == self.view.session && self.view.windows.iter().any(|w| w.active && w.index == *index) {
-                            sel = items.len();
-                        }
-                        items.push(TreeItem {
-                            session: s.name.clone(),
-                            window: Some(*index),
-                            text: format!("    {index}: {name}"),
-                            name: name.clone(),
-                        });
-                    }
-                }
+                let items = self.tree_items();
+                // On the current tab.
+                let current = self.view.windows.iter().find(|w| w.active).map(|w| w.index);
+                let sel = items.iter().position(|it| it.session == self.view.session && it.window == current).unwrap_or(0);
+                self.tree_follow = None;
                 self.mode = Mode::Tree { items, sel };
             }
             Command::SendPrefix => {
@@ -1619,6 +1758,28 @@ impl Ui {
             }
             Command::KillSessionAt(_) | Command::KillWindowIn { .. } if self.server_level < LEVEL_KILL_IN => {
                 self.message = Some(msg!("ui.old_server"))
+            }
+            Command::RestartServer if self.server_level < LEVEL_RESTART => self.message = Some(msg!("ui.old_server_restart")),
+            // The settings are read again by a server that knows how.
+            Command::EditConfig { .. } | Command::ReloadConfig | Command::LoadConfig(_) if self.server_level < LEVEL_CONFIG => {
+                self.message = Some(msg!("ui.old_server"))
+            }
+            Command::EditConfig { file: false } => out.push(Effect::OpenSettings),
+            Command::EditConfig { file: true } => out.push(Effect::EditFile),
+            // Where the file is, is for the client to say: the path is
+            // as its user typed it.
+            Command::LoadConfig(path) => out.push(Effect::LoadConfig(path)),
+            Command::SwapWindows { .. } | Command::MoveWindowTo { .. } | Command::ShiftWindow { .. } if self.server_level < LEVEL_MOVE => {
+                self.message = Some(msg!("ui.old_server"))
+            }
+            // The current tab and the one beside it change places.
+            Command::ShiftWindow { left } => {
+                let tabs = &self.view.windows;
+                let other =
+                    tabs.iter().position(|w| w.active).and_then(|at| if left { at.checked_sub(1) } else { Some(at + 1) }).and_then(|i| tabs.get(i));
+                if let (Some(a), Some(b)) = (tabs.iter().find(|w| w.active), other) {
+                    out.push(Effect::Send(C2S::Command(Command::SwapWindows { session: Some(self.view.session.clone()), a: a.index, b: b.index })));
+                }
             }
             c if self.web_running.is_some() && self.ends_server(&c) => {
                 self.mode = Mode::Leave { addr: self.web_running.clone().unwrap_or_default(), command: c };
@@ -1937,6 +2098,8 @@ impl Ui {
                     }
                     _ => {
                         self.tab_click = Some((index, now));
+                        // Held and moved along the bar, it goes along.
+                        self.press = Some(Press::Tab { index, sent: false });
                         out.push(Effect::Send(C2S::Command(Command::SelectWindow(index))));
                     }
                 }
@@ -1981,6 +2144,24 @@ impl Ui {
             Some(Press::Divider { pane, horizontal }) => {
                 if self.server_level >= LEVEL_MOUSE {
                     out.push(Effect::Send(C2S::MoveDivider { pane, horizontal, to: if horizontal { x } else { y } }));
+                }
+            }
+            // A tab, over another: they change places, and it is the one
+            // with that number then. One change at a time: the next when
+            // the bar shows this one.
+            Some(Press::Tab { index, sent: false }) if self.server_level >= LEVEL_MOVE && y.checked_add(1) == Some(self.view.rows) => {
+                let bar = self.tabs_drawn.borrow().clone().unwrap_or_else(|| tab_bar(&self.view, self.view.cols));
+                // Only where the pointer is over it still once they have:
+                // else, of two tabs of different widths, the wider would
+                // be under the pointer again and they would change back.
+                let width = bar.tabs.iter().find(|t| t.index == index).map_or(0, |t| t.x1 - t.x0);
+                let over = bar.tabs.iter().find(|t| x >= t.x0 && x < t.x1).filter(|t| t.index != index);
+                if let Some(over) =
+                    over.filter(|t| if t.index > index { x >= t.x1.saturating_sub(width) } else { x < t.x0.saturating_add(width) }).map(|t| t.index)
+                {
+                    self.tab_click = None;
+                    self.press = Some(Press::Tab { index: over, sent: true });
+                    out.push(Effect::Send(C2S::Command(Command::SwapWindows { session: Some(self.view.session.clone()), a: index, b: over })));
                 }
             }
             // Selecting: from where the button went down to the pointer.
@@ -2141,6 +2322,26 @@ impl Ui {
                     self.mode = Mode::Normal;
                 }
                 self.view = v;
+                // The list of sessions and tabs shows what there is now,
+                // and stays on what it was on: a tab that was sent
+                // elsewhere, once it is there.
+                if let Mode::Tree { items, sel } = &self.mode {
+                    let was = items.get(*sel).map(|it| (it.session.clone(), it.window));
+                    let now = self.tree_items();
+                    let find = |session: &str, window: Option<usize>| now.iter().position(|it| it.session == session && it.window == window);
+                    let moved = self.tree_follow.as_ref().and_then(|(s, i)| find(s, Some(*i)));
+                    // Not there after a second look: it went elsewhere
+                    // (someone else changed the tabs), and is not waited for.
+                    if moved.is_some() || self.tree_missed {
+                        self.tree_follow = None;
+                    }
+                    self.tree_missed = self.tree_follow.is_some();
+                    let sel = moved.or_else(|| was.and_then(|(s, w)| find(&s, w))).unwrap_or((*sel).min(now.len().saturating_sub(1)));
+                    self.mode = Mode::Tree { items: now, sel };
+                }
+                if let Some(Press::Tab { index, .. }) = self.press {
+                    self.press = Some(Press::Tab { index, sent: false });
+                }
                 // The wheel was turned over this pane before it had the focus.
                 if self.pending_wheel == Some(self.view.focus) {
                     self.pending_wheel = None;
@@ -2161,11 +2362,24 @@ impl Ui {
                     self.mode = Mode::Normal;
                 }
             }
-            S2C::Message(m) => self.message = Some(m),
+            S2C::Message(m) => {
+                // What was asked may not have been done: nothing to wait
+                // for, and a tab being dragged may not be where it was put.
+                self.tree_follow = None;
+                if matches!(self.press, Some(Press::Tab { .. })) {
+                    self.press = None;
+                }
+                self.message = Some(m)
+            }
             S2C::Confirm { id, text } => {
                 self.confirms.push_back((id, text));
             }
             S2C::Exit(reason) => out.push(Effect::Exit(reason)),
+            S2C::Config(path) => out.push(Effect::Config(path)),
+            S2C::Restart => {
+                self.message = Some(msg!("ui.restarting"));
+                out.push(Effect::Reattach);
+            }
         }
     }
 }
@@ -2175,6 +2389,7 @@ impl Ui {
 fn describe(shown: &str) -> Option<String> {
     Some(match shown {
         "new-window" => msg!("keys.do.new_tab"),
+        "edit-config" => msg!("keys.do.settings"),
         "new-window …" => msg!("keys.do.open_host"),
         "new-window -r …" => msg!("keys.do.open_host_here"),
         "split-window -h" => msg!("keys.do.split_h"),
@@ -2210,6 +2425,8 @@ fn describe(shown: &str) -> Option<String> {
         "swap-pane -U" => msg!("keys.do.swap_prev"),
         "swap-pane -D" => msg!("keys.do.swap_next"),
         "break-pane" => msg!("keys.do.break_pane"),
+        "swap-window -L" => msg!("keys.do.tab_left"),
+        "swap-window -R" => msg!("keys.do.tab_right"),
         "list-keys" => msg!("keys.do.list_keys"),
         "next-layout" => msg!("keys.do.next_layout"),
         "choose-tree" => msg!("keys.do.tree"),
@@ -3020,11 +3237,11 @@ mod tests {
         assert_eq!(ui.hints().lead.as_deref(), Some("C-b"));
         assert_eq!(
             keys(&ui),
-            "c new tab | S ssh host | F ssh via this host | A save alias | U D send/get a file | % \" split | ←↑↓→ switch pane | n p next/previous tab | z zoom | [ scroll and copy | w sessions and tabs | d detach | ? all keys"
+            "c new tab | S ssh host | F ssh from here | A save alias | U D send/get a file | % \" split | ←↑↓→ switch pane | n p next/previous tab | z zoom | [ scroll and copy | w sessions and tabs | d detach | ? all keys"
         );
         // Only a pane on another host has a route to save.
         ui.view.focus = 2;
-        assert!(keys(&ui).starts_with("c new tab | S ssh host | F ssh via this host | % \" split | "), "{}", keys(&ui));
+        assert!(keys(&ui).starts_with("c new tab | S ssh host | F ssh from here | % \" split | "), "{}", keys(&ui));
         ui.view.focus = 1;
         feed(&mut ui, &[b"\x02["]);
         assert_eq!(keys(&ui), "←↑↓→ hjkl move | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave | ? all keys");
@@ -3037,7 +3254,7 @@ mod tests {
         // A key that was moved shows where it is now; one that was removed
         // is not offered.
         let ui = ui_with("[keys]\n\"c\" = \"\"\n\"t\" = \"new-window\"\n\"S\" = \"\"\n\"%\" = \"\"");
-        assert!(keys(&ui).starts_with("t new tab | F ssh via this host | A save alias | U D send/get a file | \" split | "), "{}", keys(&ui));
+        assert!(keys(&ui).starts_with("t new tab | F ssh from here | A save alias | U D send/get a file | \" split | "), "{}", keys(&ui));
     }
 
     #[test]
@@ -3439,6 +3656,85 @@ mod tests {
         // if the bar began with the first.
         assert_eq!(feed(&mut ui, &[&press(first.x0 + 2)]), [cmd(Command::SelectWindow(first.index))]);
         assert!(first.index > 0);
+    }
+
+    #[test]
+    fn tabs_change_places_and_sessions() {
+        let mut ui = ui();
+        let swap = |session: &str, a, b| cmd(Command::SwapWindows { session: Some(session.into()), a, b });
+        // The keys: the current tab (1, "db") and the one beside it. At
+        // the end there is none.
+        assert_eq!(feed(&mut ui, &[b"\x02<"]), [swap("0", 1, 0)]);
+        assert_eq!(feed(&mut ui, &[b"\x02>"]), []);
+
+        // In the list: past the tab beside it; at the end of its session,
+        // into the next as its first tab, or the one before as its last.
+        feed(&mut ui, &[b"\x02w"]);
+        assert!(ui.hints().items.iter().any(|h| h.keys() == "K J" && h.what == "move the tab up/down"));
+        assert_eq!(feed(&mut ui, &[b"K"]), [swap("0", 1, 0)]);
+        // Not again until the server has shown that one, or said no.
+        assert_eq!(feed(&mut ui, &[b"K", b"J"]), []);
+        ui.on_server(S2C::Message("no".into()), &mut vec![]);
+        let to = |index, to: &str, first| cmd(Command::MoveWindowTo { session: Some("0".into()), index, to: to.into(), first });
+        assert_eq!(feed(&mut ui, &[b"J"]), [to(1, "work", true)]);
+        // The list shows what the server says next, and is on the tab
+        // where it went.
+        let mut view = ui.view.clone();
+        view.sessions = vec![
+            SessInfo { name: "0".into(), windows: vec![(0, "sh".into())] },
+            SessInfo { name: "work".into(), windows: vec![(0, "db".into()), (1, "vim".into())] },
+        ];
+        ui.on_server(S2C::View(view), &mut vec![]);
+        let Mode::Tree { items, sel } = &ui.mode else { panic!("{:?}", ui.mode) };
+        assert_eq!(items.iter().map(|i| i.text.as_str()).collect::<Vec<_>>(), ["0: 1 tab", "    0: sh", "work: 2 tabs", "    0: db", "    1: vim"]);
+        assert_eq!((*sel, items[*sel].name.as_str()), (3, "db"));
+        // Up from the first of a session: the last of the one before.
+        assert_eq!(feed(&mut ui, &[b"K"]), [cmd(Command::MoveWindowTo { session: Some("work".into()), index: 0, to: "0".into(), first: false })]);
+        assert_eq!(ui.tree_follow.take(), Some(("0".into(), 1)));
+        // A session is not moved, and nothing is past the ends.
+        assert_eq!(feed(&mut ui, &[b"kkkK", b"jjjjjjJ"]), []);
+        assert_eq!(feed(&mut ui, &[b"K"]), [swap("work", 1, 0)]);
+        feed(&mut ui, &[b"q"]);
+        ui.message = None;
+
+        // On the bar: a tab held and drawn over another changes places
+        // with it, once until the bar shows it.
+        let (down, over, up): (&[u8], &[u8], &[u8]) = (b"\x1b[<0;6;11M", b"\x1b[<32;11;11M", b"\x1b[<0;11;11m");
+        assert_eq!(feed(&mut ui, &[down]), [cmd(Command::SelectWindow(0))]);
+        assert_eq!(feed(&mut ui, &[over]), [swap("0", 0, 1)]);
+        assert_eq!(feed(&mut ui, &[over]), []);
+        let view = ui.view.clone();
+        ui.on_server(S2C::View(view), &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<32;6;11M"]), [swap("0", 1, 0)]);
+        assert_eq!(feed(&mut ui, &[up, over]), []);
+
+        // A narrow tab over a wide one: only where it will be under the
+        // pointer still, or the wide one would be, and they would change
+        // back with the next movement.
+        ui.view.windows[1].name = "a-long-name".into();
+        *ui.tabs_drawn.borrow_mut() = None;
+        let bar = tab_bar(&ui.view, ui.view.cols);
+        let (narrow, wide) = (bar.tabs[0].clone(), bar.tabs[1].clone());
+        assert!(wide.x1 - wide.x0 > narrow.x1 - narrow.x0 + 2, "{bar:?}");
+        let at = |b: u8, x: u16, end: char| format!("\x1b[<{b};{};11{end}", x + 1).into_bytes();
+        assert_eq!(feed(&mut ui, &[&at(0, narrow.x0, 'M')]), [cmd(Command::SelectWindow(0))]);
+        assert_eq!(feed(&mut ui, &[&at(32, wide.x0, 'M')]), []);
+        assert_eq!(feed(&mut ui, &[&at(32, wide.x1 - 1, 'M')]), [swap("0", 0, 1)]);
+        // The server said no: the tab is not the one held any more.
+        ui.on_server(S2C::Message("no".into()), &mut vec![]);
+        let view = ui.view.clone();
+        ui.on_server(S2C::View(view), &mut vec![]);
+        assert_eq!(feed(&mut ui, &[&at(32, narrow.x0, 'M'), &at(0, narrow.x0, 'm')]), []);
+        ui.message = None;
+
+        // A server from before it knew how is not asked.
+        ui.on_server(S2C::Hello { proto: LEVEL_MOVE - 1 }, &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x02<"]), []);
+        assert_eq!(ui.message.take().as_deref(), Some("the running peermux server is older than this client: restart it to do that"));
+        assert_eq!(feed(&mut ui, &[b"\x02w", b"jK"]), []);
+        assert!(ui.message.take().is_some());
+        feed(&mut ui, &[b"q"]);
+        assert_eq!(feed(&mut ui, &[down, over]), [cmd(Command::SelectWindow(0))]);
     }
 
     #[test]

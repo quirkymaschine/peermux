@@ -10,6 +10,7 @@ pub struct Pty {
     master: Box<dyn MasterPty + Send>,
     input: mpsc::Sender<Vec<u8>>,
     killer: Box<dyn ChildKiller + Send + Sync>,
+    pid: Option<u32>,
 }
 
 fn size(rows: u16, cols: u16) -> PtySize {
@@ -23,6 +24,7 @@ impl Pty {
     pub fn spawn(
         argv: &[String],
         env: &[(String, String)],
+        cwd: Option<&str>,
         rows: u16,
         cols: u16,
         on_output: impl Fn(Vec<u8>) + Send + 'static,
@@ -36,12 +38,19 @@ impl Pty {
         for (k, v) in env {
             cmd.env(k, v);
         }
-        if let Some(home) = std::env::var_os("HOME") {
-            cmd.cwd(home);
+        // Where asked, if that is still a directory; else at home.
+        match cwd.filter(|d| std::path::Path::new(d).is_dir()) {
+            Some(dir) => cmd.cwd(dir),
+            None => {
+                if let Some(home) = std::env::var_os("HOME") {
+                    cmd.cwd(home);
+                }
+            }
         }
         let mut child = pair.slave.spawn_command(cmd).with_context(|| msg!("pty.starting", program = &argv[0]))?;
         drop(pair.slave);
         let killer = child.clone_killer();
+        let pid = child.process_id();
         let mut reader = pair.master.try_clone_reader()?;
         let mut writer = pair.master.take_writer()?;
 
@@ -70,7 +79,12 @@ impl Pty {
                 }
             }
         });
-        Ok(Pty { master: pair.master, input, killer })
+        Ok(Pty { master: pair.master, input, killer, pid })
+    }
+
+    /// The directory the child is in now, where the system says.
+    pub fn cwd(&self) -> Option<String> {
+        cwd_of(self.pid?)
     }
 
     pub fn write(&self, data: &[u8]) {
@@ -86,6 +100,28 @@ impl Drop for Pty {
     fn drop(&mut self) {
         let _ = self.killer.kill();
     }
+}
+
+#[cfg(target_os = "linux")]
+fn cwd_of(pid: u32) -> Option<String> {
+    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()?.to_str().map(String::from)
+}
+
+#[cfg(target_os = "macos")]
+fn cwd_of(pid: u32) -> Option<String> {
+    let mut info: libc::proc_vnodepathinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as libc::c_int;
+    let got = unsafe { libc::proc_pidinfo(pid as libc::c_int, libc::PROC_PIDVNODEPATHINFO, 0, (&raw mut info).cast(), size) };
+    if got != size {
+        return None;
+    }
+    let path = unsafe { std::ffi::CStr::from_ptr(info.pvi_cdir.vip_path.as_ptr().cast()) };
+    path.to_str().ok().filter(|p| !p.is_empty()).map(String::from)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn cwd_of(_pid: u32) -> Option<String> {
+    None
 }
 
 /// The user's login shell.

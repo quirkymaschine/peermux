@@ -1,6 +1,9 @@
 //! The remote side: a per-user daemon that holds panes on this host so they
 //! survive the ssh connection, and the stdio bridge ssh runs to reach it.
 //! It never interprets keys.
+//!
+//! The same daemon, under another socket (`--hold`), holds the local panes
+//! of the servers on this machine, so they are there for the next server.
 
 use crate::config::{Config, runtime_dir};
 use crate::proto::*;
@@ -20,8 +23,10 @@ enum Ev {
     ConnNew(ConnId, mpsc::UnboundedSender<FromAgent>),
     ConnMsg(ConnId, ToAgent),
     ConnGone(ConnId),
-    Output(Key, Vec<u8>),
-    Exit(Key, Option<u32>),
+    /// From the pane that was started as this one (the number): another
+    /// may have taken its place under the same name since.
+    Output(Key, u64, Vec<u8>),
+    Exit(Key, u64, Option<u32>),
 }
 
 pub fn probe() {
@@ -32,16 +37,16 @@ pub fn probe() {
 /// One daemon per protocol version: after an upgrade, an older daemon that
 /// still holds panes keeps serving the servers that speak its version, and
 /// the new one starts beside it.
-fn socket() -> Result<std::path::PathBuf> {
-    Ok(runtime_dir()?.join(format!("agent-{PROTO_VERSION}.sock")))
+fn socket(hold: bool) -> Result<std::path::PathBuf> {
+    Ok(runtime_dir()?.join(if hold { format!("hold-{HOLD_VERSION}.sock") } else { format!("agent-{PROTO_VERSION}.sock") }))
 }
 
-pub async fn stdio() -> Result<()> {
-    let sock = socket()?;
+pub async fn stdio(hold: bool) -> Result<()> {
+    let sock = socket(hold)?;
     let mut stream = match UnixStream::connect(&sock).await {
         Ok(s) => s,
         Err(_) => {
-            crate::util::spawn_detached(&["agent", "--daemon"], None)?;
+            crate::util::spawn_detached(if hold { &["agent", "--daemon", "--hold"] } else { &["agent", "--daemon"] }, None)?;
             let mut tries = 0;
             loop {
                 tokio::time::sleep(Duration::from_millis(50)).await;
@@ -109,6 +114,10 @@ async fn conn(stream: UnixStream, id: ConnId, tx: mpsc::Sender<Ev>) {
 struct APane {
     term: Term,
     pty: Pty,
+    /// Which start of a pane this is.
+    serial: u64,
+    /// The directory it was last seen in (the holder of local panes only).
+    cwd: Option<String>,
 }
 
 struct Agent {
@@ -119,15 +128,22 @@ struct Agent {
     owners: HashMap<String, ConnId>,
     /// Per owner: its terminal speaks the kitty keyboard protocol.
     kitty: HashMap<String, bool>,
+    /// The holder of this machine's own panes.
+    hold: bool,
+    /// Counts the panes started.
+    serial: u64,
 }
 
-pub async fn daemon() -> Result<()> {
-    let sock = socket()?;
+pub async fn daemon(hold: bool) -> Result<()> {
+    let sock = socket(hold)?;
     if UnixStream::connect(&sock).await.is_ok() {
         return Ok(());
     }
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| msg!("io.binding", path = sock.display()))?;
+    // Who it is, for whoever has to end it by hand.
+    let pid_file = sock.with_extension("pid");
+    let _ = std::fs::write(&pid_file, std::process::id().to_string());
     let (tx, mut rx) = mpsc::channel::<Ev>(1024);
     let accept_tx = tx.clone();
     tokio::spawn(async move {
@@ -138,12 +154,15 @@ pub async fn daemon() -> Result<()> {
         }
     });
     let scrollback = Config::load().map(|c| c.scrollback).unwrap_or(2000);
-    let mut a = Agent { scrollback, tx, panes: HashMap::new(), conns: HashMap::new(), owners: HashMap::new(), kitty: HashMap::new() };
+    let mut a =
+        Agent { scrollback, tx, panes: HashMap::new(), conns: HashMap::new(), owners: HashMap::new(), kitty: HashMap::new(), hold, serial: 0 };
     let mut idle = 0;
     let period = Duration::from_secs(if std::env::var_os("PEERMUX_AGENT_EXIT_WHEN_IDLE").is_some() { 1 } else { 10 });
     let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    let mut look = tokio::time::interval(Duration::from_secs(2));
     loop {
         tokio::select! {
+            _ = look.tick(), if hold => a.look(),
             ev = rx.recv() => match ev {
                 Some(ev) => a.handle(ev),
                 None => break,
@@ -158,10 +177,56 @@ pub async fn daemon() -> Result<()> {
         }
     }
     let _ = std::fs::remove_file(&sock);
+    let _ = std::fs::remove_file(&pid_file);
     Ok(())
 }
 
 impl Agent {
+    /// Where each pane's shell is now, told when it has changed: a pane
+    /// that has to be started afresh is started there.
+    fn look(&mut self) {
+        let mut news = Vec::new();
+        for (key, p) in self.panes.iter_mut() {
+            if let Some(now) = p.pty.cwd().filter(|d| p.cwd.as_ref() != Some(d)) {
+                p.cwd = Some(now.clone());
+                news.push((key.clone(), now));
+            }
+        }
+        for (key, path) in news {
+            self.send(&key.0, PaneEvt::Cwd { id: key.1, path });
+        }
+    }
+
+    /// A pane that is not there yet: a shell, in a terminal of this size.
+    fn spawn(&mut self, key: &Key, rows: u16, cols: u16, argv: &[String], env: &[(String, String)], cwd: Option<&str>) -> bool {
+        let (otx, etx, okey, ekey) = (self.tx.clone(), self.tx.clone(), key.clone(), key.clone());
+        self.serial += 1;
+        let serial = self.serial;
+        let shell = shell_argv();
+        let pty = Pty::spawn(
+            if argv.is_empty() { &shell } else { argv },
+            env,
+            cwd,
+            rows,
+            cols,
+            move |data| {
+                let _ = otx.blocking_send(Ev::Output(okey.clone(), serial, data));
+            },
+            move |code| {
+                let _ = etx.blocking_send(Ev::Exit(ekey, serial, code));
+            },
+        );
+        match pty {
+            Ok(pty) => {
+                let mut term = Term::new(rows, cols, self.scrollback);
+                term.set_kitty_ok(self.kitty.get(&key.0).copied().unwrap_or(false));
+                self.panes.insert(key.clone(), APane { term, pty, serial, cwd: None });
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     fn send(&self, owner: &str, evt: PaneEvt) {
         if let Some((_, tx)) = self.owners.get(owner).and_then(|c| self.conns.get(c)) {
             let _ = tx.send(FromAgent::Evt(evt));
@@ -214,8 +279,8 @@ impl Agent {
                 };
                 self.request(owner, req);
             }
-            Ev::Output(key, data) => {
-                let Some(p) = self.panes.get_mut(&key) else {
+            Ev::Output(key, serial, data) => {
+                let Some(p) = self.panes.get_mut(&key).filter(|p| p.serial == serial) else {
                     return;
                 };
                 let out = p.term.feed(&data);
@@ -230,8 +295,8 @@ impl Agent {
                     self.send(&key.0, PaneEvt::Request { id: key.1, payload });
                 }
             }
-            Ev::Exit(key, code) => {
-                if self.panes.remove(&key).is_some() {
+            Ev::Exit(key, serial, code) => {
+                if self.panes.get(&key).is_some_and(|p| p.serial == serial) && self.panes.remove(&key).is_some() {
                     self.send(&key.0, PaneEvt::Exit { id: key.1, code });
                 }
             }
@@ -251,32 +316,34 @@ impl Agent {
         match req {
             PaneReq::Spawn { id, rows, cols } => {
                 let key = (owner, id);
-                if !self.panes.contains_key(&key) {
-                    let (otx, etx, okey, ekey) = (self.tx.clone(), self.tx.clone(), key.clone(), key.clone());
-                    let pty = Pty::spawn(
-                        &shell_argv(),
-                        &[],
-                        rows,
-                        cols,
-                        move |data| {
-                            let _ = otx.blocking_send(Ev::Output(okey.clone(), data));
-                        },
-                        move |code| {
-                            let _ = etx.blocking_send(Ev::Exit(ekey, code));
-                        },
-                    );
-                    match pty {
-                        Ok(pty) => {
-                            let mut term = Term::new(rows, cols, self.scrollback);
-                            term.set_kitty_ok(self.kitty.get(&key.0).copied().unwrap_or(false));
-                            self.panes.insert(key.clone(), APane { term, pty });
-                        }
-                        Err(_) => return self.send(&key.0, PaneEvt::Exit { id, code: None }),
-                    }
+                if !self.panes.contains_key(&key) && !self.spawn(&key, rows, cols, &[], &[], None) {
+                    return self.send(&key.0, PaneEvt::Exit { id, code: None });
                 }
                 self.snapshot(&key);
             }
-            PaneReq::Attach { id } => self.snapshot(&(owner, id)),
+            // The server of this machine's own panes says more of what it
+            // wants; from anywhere else it is not a request at all.
+            PaneReq::SpawnWith { id, rows, cols, argv, env, cwd } => {
+                if !self.hold {
+                    return;
+                }
+                let key = (owner, id);
+                // Asked for as a new pane: it is one. Whatever is held
+                // under that name is from a server that has forgotten it
+                // (its notes were lost), and is not handed to who asks now.
+                self.panes.remove(&key);
+                if !self.spawn(&key, rows, cols, &argv, &env, cwd.as_deref()) {
+                    return self.send(&key.0, PaneEvt::Exit { id, code: None });
+                }
+                self.snapshot(&key);
+            }
+            PaneReq::Attach { id } => {
+                let key = (owner, id);
+                self.snapshot(&key);
+                if let Some(path) = self.panes.get(&key).and_then(|p| p.cwd.clone()) {
+                    self.send(&key.0, PaneEvt::Cwd { id, path });
+                }
+            }
             PaneReq::Input { id, data } => {
                 if let Some(p) = self.panes.get(&(owner, id)) {
                     p.pty.write(&data);

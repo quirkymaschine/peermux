@@ -1037,6 +1037,8 @@ where
         // A page that does not keep up is cut off rather than waited for.
         let mut sink = move |out: Out| -> Result<()> {
             let m = match out {
+                // The page has nothing of the settings but what is drawn.
+                Out::Config(_) => return Ok(()),
                 Out::Bytes(bytes) => Message::binary(bytes),
                 Out::Copy(text) => Message::text(json!({ "type": "copy", "text": text }).to_string()),
                 Out::View(view) => Message::text(json!({ "type": "view", "view": view }).to_string()),

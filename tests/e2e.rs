@@ -1858,11 +1858,13 @@ fn list_keys() {
     c.send("echo before-$((1+1))\r");
     c.wait_for("before-2");
     c.send(&format!("{PREFIX}?"));
-    c.wait("the key list", |t| t.contains("Keys after the prefix (C-b)") && t.contains("break-pane") && t.contains("rows 1–22 of"));
+    c.wait("the key list", |t| {
+        t.contains("Keys after the prefix (C-b)") && t.contains("break-pane") && t.contains("swap-window -L") && t.contains("rows 1–22 of")
+    });
     assert!(!c.text().contains("before-2"), "{}", c.text());
     // Every binding can be read in full, a page at a time.
     let mut seen = c.text();
-    for page in ["rows 23–44 of", "rows 42–63 of"] {
+    for page in ["rows 23–44 of", "rows 45–66 of"] {
         c.send("\x1b[6~");
         c.wait("the next page", |t| t.contains(page));
         seen = format!("{seen}\n{}", c.text());
@@ -1878,6 +1880,7 @@ fn list_keys() {
         "list-keys",
         "kill-pane ?",
         "kill-session ?",
+        "swap-window -L",
         "copy-mode -u",
         "choose-tree",
         "next-layout",
@@ -1993,6 +1996,73 @@ fn sessions() {
     fresh.wait_for("Close session 0 and all its tabs? (y/n)");
     fresh.send("y");
     fresh.wait("the other session is gone", |_| env.output(&["ls"]).trim() == "third: 1 tab (attached)");
+    // Tabs change places and sessions. Three here, and a second session.
+    fresh.send("echo zero-$((1+1))\r");
+    fresh.wait_for("zero-2");
+    fresh.send(&format!("{PREFIX}c"));
+    fresh.wait_for("·0 sh ▸1 sh ");
+    fresh.send(&format!("{PREFIX},"));
+    fresh.wait_for("Rename tab");
+    fresh.send("\x15one\r");
+    fresh.wait_for("·0 sh ▸1 one ");
+    // The key: the current tab one place to the left, and back.
+    fresh.send(&format!("{PREFIX}<"));
+    fresh.wait_for(" third ▸0 one ·1 sh ");
+    fresh.send(&format!("{PREFIX}<"));
+    fresh.send(&format!("{PREFIX}>"));
+    fresh.wait_for(" third ·0 sh ▸1 one ");
+    // In the list: up past the tab before it, then down again and on
+    // into the next session, as its first tab. The list stays on it.
+    fresh.send(&format!("{PREFIX}:new-session -s zeta\r"));
+    fresh.wait_for(" zeta ▸0 sh ");
+    fresh.send(&format!("{PREFIX}w"));
+    fresh.wait_for("zeta: 1 tab");
+    let chosen = |t: &str| t.lines().filter(|l| l.contains(": ")).map(|l| l.trim().to_string()).collect::<Vec<_>>().join(" | ");
+    fresh.send("kkK");
+    fresh.wait("one is first", |t| chosen(t).starts_with("third: 2 tabs | 0: one | 1: sh | zeta: 1 tab"));
+    fresh.send("J");
+    fresh.wait("one is second again", |t| chosen(t).starts_with("third: 2 tabs | 0: sh | 1: one | zeta: 1 tab"));
+    fresh.send("J");
+    fresh.wait("one is in the other session", |t| chosen(t).starts_with("third: 1 tab | 0: sh | zeta: 2 tabs | 0: one | 1: sh"));
+    // Up again: back to the end of the session before. The tab it had
+    // pushed along keeps the number that gave it.
+    fresh.send("K");
+    fresh.wait("one is back", |t| chosen(t).starts_with("third: 2 tabs | 0: sh | 1: one | zeta: 1 tab | 1: sh"));
+    // Enter goes to what the list is on: the tab that was moved.
+    fresh.send("\r");
+    fresh.wait_for(" third ·0 sh ▸1 one ");
+    // A session's last tab, sent to another: the session goes, and who
+    // was in it is where the tab went.
+    fresh.send(&format!("{PREFIX}:switch-client -t zeta\r"));
+    fresh.wait_for(" zeta ▸1 sh ");
+    fresh.send(&format!("{PREFIX}:move-window -s 1 -t third\r"));
+    fresh.wait("in third, with the tab", |t| t.contains(" third ·0 sh ▸1 one ") && t.contains("2 sh "));
+    // The current tab, sent away: the one used before it is current, as
+    // when a tab is closed. (2, then 0, then 2 again: 0 was before it.)
+    fresh.send(&format!("{PREFIX}2"));
+    fresh.wait_for("▸2 sh ");
+    fresh.send(&format!("{PREFIX}0"));
+    fresh.wait_for("▸0 sh ");
+    fresh.send(&format!("{PREFIX}:new-session -s away\r"));
+    fresh.wait_for(" away ▸0 sh ");
+    fresh.send(&format!("{PREFIX}:switch-client -t third\r"));
+    fresh.wait_for(" third ▸0 sh ");
+    fresh.send(&format!("{PREFIX}1"));
+    fresh.wait_for("▸1 one ");
+    fresh.send(&format!("{PREFIX}:move-window -s 1 -t away\r"));
+    fresh.wait("tab 0 is current", |t| t.contains(" third ▸0 sh ") && !t.contains("1 one"));
+    fresh.send(&format!("{PREFIX}:move-window -b -s away:1 -t third\r"));
+    fresh.wait("it is back, as the first", |t| t.contains("0 one ▸1 sh ") && t.contains("2 sh "));
+    fresh.send(&format!("{PREFIX}:swap-window -s 0 -t 1\r"));
+    fresh.wait("as they were", |t| t.contains(" third ▸0 sh ") && t.contains("1 one "));
+    fresh.send(&format!("{PREFIX}:kill-session -t away\r"));
+    fresh.wait("away is gone", |_| !env.output(&["ls"]).contains("away:"));
+    assert_eq!(env.output(&["ls"]).trim(), "third: 3 tabs (attached)");
+    fresh.send(&format!("{PREFIX}:move-window -s 2 -t third\r"));
+    fresh.wait_for("the tab is in that session already");
+    fresh.send(&format!("{PREFIX}:kill-window -t third:2\r"));
+    fresh.wait("two tabs again", |_| env.output(&["ls"]).trim() == "third: 2 tabs (attached)");
+
     // The key for the current one asks as well; it was the last, so the
     // server ends with it.
     fresh.send(&format!("{PREFIX}X"));
@@ -2083,6 +2153,8 @@ fn a_new_server_picks_up_panes_held_by_agents() {
     env.touch("agent.omega");
     let mut c = env.attach();
     c.wait_for(" 0 ▸0 sh ");
+    c.send("LOCAL=here; echo local-$((2+2))\r");
+    c.wait_for("local-4");
     c.send(&format!("{PREFIX}Somega\r"));
     c.wait_for("omega password:");
     c.send("secret\r");
@@ -2104,20 +2176,24 @@ fn a_new_server_picks_up_panes_held_by_agents() {
     c.wait_exit();
 
     // A new one finds the remote window as it was: both panes, their
-    // screens and their shells. The local window is gone with the old server.
+    // screens and their shells. And the local one, which is held too.
     let mut c = env.attach();
     c.wait_for("▸1 remote ");
     c.wait_for("omega ● persistent");
     c.wait_for("on-omega-2");
     c.wait_for("lower-2");
     assert!(c.text().contains('─'));
-    assert!(!c.status().contains("0 sh"), "{}", c.status());
+    assert!(c.status().contains("0 sh"), "{}", c.status());
     c.send(&format!("{PREFIX}\x1b[A"));
     c.send("echo still-$KEEP\r");
     c.wait_for("still-kept");
+    c.send(&format!("{PREFIX}0"));
+    c.wait_for("local-4");
+    c.send("echo still-$LOCAL\r");
+    c.wait_for("still-here");
     // New panes do not collide with the ones picked up.
     c.send(&format!("{PREFIX}c"));
-    c.wait_for("▸0 sh ");
+    c.wait_for("▸2 sh ");
 
     // Stopping it on purpose ends the remote panes too: nothing to pick up.
     c.send(&format!("{PREFIX}:kill-server\r"));
@@ -2126,6 +2202,294 @@ fn a_new_server_picks_up_panes_held_by_agents() {
     let c = env.attach();
     c.wait_for(" 0 ▸0 sh ");
     assert!(!c.status().contains("remote"));
+}
+
+/// The process with this id is there.
+fn alive(pid: &str) -> bool {
+    std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().unwrap().success()
+}
+
+fn gone(pid: &str) {
+    let end = Instant::now() + Duration::from_secs(10);
+    while alive(pid) {
+        assert!(Instant::now() < end, "process {pid} is still there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The id a shell printed as `shell-<id>-is`, most recently.
+fn shell_id(c: &Client) -> String {
+    // Not the command as it was typed, which has no number in it; after
+    // whatever prompt the shell has.
+    let id = |t: &str| {
+        t.lines().rev().find_map(|l| {
+            let n = l.trim_end().strip_suffix("-is")?.rsplit_once("shell-")?.1;
+            (!n.is_empty() && n.chars().all(|c| c.is_ascii_digit())).then(|| n.to_string())
+        })
+    };
+    c.wait("the shell's id", |t| id(t).is_some());
+    id(&c.text()).unwrap()
+}
+
+#[test]
+fn local_panes_outlive_the_server() {
+    let env = Env::new("");
+    let pid_of = |file: &str| std::fs::read_to_string(env.dir.join("rt").join(file)).unwrap_or_default().trim().to_string();
+    let server_changes = |old: &str| {
+        let end = Instant::now() + Duration::from_secs(10);
+        while pid_of("default.pid").is_empty() || pid_of("default.pid") == old {
+            assert!(Instant::now() < end, "no new server after {old}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // A shell that can be told from any other, in a directory of its own,
+    // in a tab with a name, a split and a neighbour.
+    c.send("mkdir -p sub && cd sub && KEEP=kept; echo shell-$$-is\r");
+    let shell = shell_id(&c);
+    assert!(alive(&shell), "{shell}");
+    c.send(&format!("{PREFIX},"));
+    c.wait_for("Rename tab");
+    c.send("\x15work\r");
+    c.wait_for("▸0 work ");
+    c.send(&format!("{PREFIX}\""));
+    c.wait("split", |t| t.contains('─'));
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("·0 work ▸1 sh ");
+    c.send(&format!("{PREFIX}0"));
+    c.wait_for("▸0 work ");
+    c.send(&format!("{PREFIX}\x1b[A"));
+    let same_shell = |c: &mut Client, word: &str| {
+        c.send(&format!("echo {word}-$KEEP-$$\r"));
+        c.wait_for(&format!("{word}-kept-{shell}"));
+        assert!(c.text().contains('─') && c.status().contains("▸0 work ") && c.status().contains("1 sh "), "{}", c.text());
+    };
+    same_shell(&mut c, "first");
+    // A line as wide as the pane nearly is, which a pane made narrower
+    // on the way would lose the end of.
+    let wide = format!("{}7", "0".repeat(94));
+    c.send("printf '%095d\\n' 7\r");
+    c.wait_for(&wide);
+
+    // Asked to start again: the client is with the next server by itself,
+    // where it was, and the shell is the same one.
+    let old = pid_of("default.pid");
+    c.send(&format!("{PREFIX}:restart-server\r"));
+    c.wait_for("the server was started again");
+    server_changes(&old);
+    c.wait_for(&format!("first-kept-{shell}"));
+    assert!(c.text().contains(&wide), "{}", c.text());
+    same_shell(&mut c, "again");
+    assert_eq!(env.output(&["ls"]).trim(), "0: 2 tabs (attached)");
+
+    // From outside, with nobody attached.
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    let old = pid_of("default.pid");
+    env.output(&["restart-server"]);
+    server_changes(&old);
+    let mut c = env.attach();
+    c.wait_for(&format!("again-kept-{shell}"));
+    assert!(c.text().contains(&wide), "{}", c.text());
+    same_shell(&mut c, "outside");
+
+    // Told to die: the same.
+    let old = pid_of("default.pid");
+    std::process::Command::new("kill").args(["-TERM", &old]).status().unwrap();
+    c.wait_exit();
+    let mut c = env.attach();
+    c.wait_for(&format!("outside-kept-{shell}"));
+    same_shell(&mut c, "signal");
+
+    // The machine was restarted, as far as the panes go: the server and
+    // what holds them are gone, and so are the shells. What is left is
+    // what was written down: the sessions and tabs come back, each pane a
+    // new shell where the old one was, and that is said.
+    let state = || std::fs::read_to_string(env.dir.join("state/default.json")).unwrap_or_default();
+    let end = Instant::now() + Duration::from_secs(10);
+    while !state().contains("/home/sub") {
+        assert!(Instant::now() < end, "the directory is not written down: {}", state());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (server, holder) = (pid_of("default.pid"), pid_of("hold-1.pid"));
+    assert!(alive(&holder), "{holder}");
+    std::process::Command::new("kill").args(["-TERM", &server]).status().unwrap();
+    c.wait_exit();
+    std::process::Command::new("kill").args(["-KILL", &holder]).status().unwrap();
+    gone(&holder);
+    gone(&shell);
+    let mut c = env.attach();
+    c.wait_for("what ran here ended while peermux was away");
+    assert!(c.text().contains('─') && c.status().contains("▸0 work ") && c.status().contains("1 sh "), "{}", c.text());
+    c.send("echo new-$KEEP-${PWD##*/}-$((3+3))\r");
+    c.wait_for("new--sub-6");
+
+    // Stopped on purpose: nothing is held, nothing is written down.
+    c.send("echo shell-$$-is\r");
+    let shell = shell_id(&c);
+    assert!(alive(&shell), "{shell}");
+    c.send(&format!("{PREFIX}:kill-server\r"));
+    c.wait_exit();
+    gone(&shell);
+    assert!(!env.dir.join("state/default.json").exists());
+    let c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    assert!(!c.status().contains("work"), "{}", c.status());
+}
+
+#[test]
+fn the_settings_are_changed_inside_and_read_again() {
+    let env = Env::new("# mine\nwelcome = false # no first screen\n");
+    let path = env.dir.join("config.toml");
+    let file = || std::fs::read_to_string(&path).unwrap();
+    let bar = |t: &str| t.lines().last().unwrap_or("").to_string();
+    let hints = |t: &str| bar(t).contains("% \" split");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.wait("the hints bar", hints);
+
+    // The list: every setting with what it is now, and where the file is.
+    c.send(&format!("{PREFIX}e"));
+    c.wait("the settings", |t| {
+        t.contains(" Settings ")
+            && t.contains(&path.display().to_string())
+            && t.contains("[general]")
+            && t.lines().any(|l| l.contains("prefix") && l.contains("C-b") && l.contains("(default)"))
+            && t.lines().any(|l| l.contains("welcome") && l.contains("off") && !l.contains("(default)"))
+            && t.contains("The key before every peermux key")
+            && bar(t).contains("s save")
+    });
+    c.send("?");
+    c.wait_for("Keys in the settings");
+    c.send("q");
+    c.wait("the settings again", |t| t.contains("[general]") && !t.contains("Keys in the settings"));
+    // A switch is turned; nothing happens to the file or the screen until
+    // it is saved, and leaving asks first.
+    c.send("jjjjj ");
+    c.wait("hints off, in the list only", |t| {
+        t.lines().any(|l| l.contains("* hints") && l.contains("off")) && t.contains("not saved") && bar(t).contains("s save")
+    });
+    assert!(!file().contains("hints"), "{}", file());
+    c.send("q");
+    c.wait_for("leave without saving what was changed? y/n");
+    c.send("n");
+    c.wait("still there", |t| t.contains("not saved") && !t.contains("leave without saving what was changed"));
+    c.send("s");
+    c.wait("saved, and the bar is gone", |t| t.lines().any(|l| l.trim() == "saved") && !t.contains("not saved") && !bar(t).contains("s save"));
+    assert_eq!(file().lines().take(3).collect::<Vec<_>>(), ["# mine", "welcome = false # no first screen", "hints = false"]);
+    // A key is added, and is a key at once.
+    c.send("a");
+    c.wait_for("key after the prefix: ");
+    c.send("T\r");
+    c.wait_for("command for T: ");
+    c.send("no-such\r");
+    c.wait("not a command, and no key", |t| t.contains("bad binding for \"T\"") && !t.contains("not saved"));
+    c.send("aT\rnew-window\r");
+    c.wait("the key in the list", |t| t.lines().any(|l| l.contains("* T") && l.contains("new-window")) && t.contains("not saved"));
+    c.send("s");
+    c.wait("saved", |t| !t.contains("not saved"));
+    assert!(file().contains("[keys]\nT = \"new-window\"\n"), "{}", file());
+    c.send("q");
+    c.wait("the pane again", |t| !t.contains("[general]") && t.contains(" 0 ▸0 sh "));
+    c.send(&format!("{PREFIX}T"));
+    c.wait_for("·0 sh ▸1 sh ");
+
+    // Written by hand: read when asked, from inside or from a shell.
+    let good = format!("prefix = \"C-a\"\n{}", file());
+    std::fs::write(&path, &good).unwrap();
+    c.send(&format!("{PREFIX}:reload-config\r"));
+    c.wait_for("the settings were read again");
+    c.send("\x01c");
+    c.wait_for("·1 sh ▸2 sh ");
+    // One that cannot be read changes nothing, and says why.
+    std::fs::write(&path, format!("mouse = 3\n{good}")).unwrap();
+    let (code, _, err) = run_plain(&env, &["reload-config"]);
+    assert!(code != 0 && err.contains("error in") && err.contains("config.toml"), "{code} {err}");
+    c.send("\x01:reload-config\r");
+    c.wait("why not", |t| t.contains("error in") && t.contains("config.toml"));
+    c.send("\x01:edit-config\r");
+    c.wait_for("edit-config -f opens the file in an editor");
+    std::fs::write(&path, &good).unwrap();
+    assert_eq!(run_plain(&env, &["reload-config"]).0, 0);
+    c.send("\x01c");
+    c.wait_for("·2 sh ▸3 sh ");
+
+    // Another file, until the server stops: for every client, those that
+    // come later too.
+    let other = env.dir.join("home/other.toml");
+    std::fs::write(&other, file().replace("prefix = \"C-a\"\n", "").replace("hints = false\n", "")).unwrap();
+    c.send("\x01:load-config ~/nothing.toml\r");
+    c.wait_for("no such file: ");
+    c.send("\x01:load-config ~/other.toml\r");
+    c.wait("the other file's settings", |t| t.contains("the settings are now read from") && hints(t));
+    c.send(&format!("{PREFIX}e"));
+    c.wait("the settings of that file", |t| t.contains(" Settings ") && t.contains(&other.display().to_string()));
+    c.send("q");
+    let mut late = env.attach();
+    late.wait("the other file's settings for who comes later", hints);
+    late.send(&format!("{PREFIX}d"));
+    late.wait_exit();
+    // The usual one again, from a shell.
+    let (code, _, err) = run_plain(&env, &["load-config"]);
+    assert_eq!((code, err.as_str()), (0, ""));
+    c.wait("the usual file's settings", |t| !hints(t));
+    c.send("\x01c");
+    c.wait_for("·3 sh ▸4 sh ");
+
+    // The file itself, in the editor of whoever asks, in a tab: what is
+    // saved there counts at once, and what was saved last when it closes.
+    std::fs::write(env.dir.join("one.toml"), good.replace("hints = false\n", "")).unwrap();
+    std::fs::write(env.dir.join("two.toml"), good.replace("prefix = \"C-a\"\n", "")).unwrap();
+    let script = env.dir.join("ed.sh");
+    let d = env.dir.display();
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\necho editing-$1\ncp {d}/one.toml \"$1\"\nwhile [ ! -e {d}/go ]; do sleep 0.1; done\ncp {d}/two.toml \"$1\"\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut cmd = env.command(&[]);
+    cmd.env("EDITOR", &script);
+    let mut e = env.spawn(cmd);
+    e.wait_for("▸4 sh ");
+    e.send("\x01:edit-config -f\r");
+    e.wait("the editor in a tab of its own", |t| t.contains(&format!("editing-{}", path.display())) && t.contains("▸5 config "));
+    e.wait("what it saved counts", |t| t.contains("the settings were read again") && hints(t));
+    c.wait("for the other client too", hints);
+    std::fs::write(env.dir.join("go"), "").unwrap();
+    e.wait("the tab closes, and what was saved last counts", |t| !t.contains(" config ") && !hints(t));
+    c.wait("for the other client too", |t| !hints(t));
+    e.send(&format!("{PREFIX}c"));
+    e.wait_for("▸5 sh ");
+    e.send(&format!("{PREFIX}d"));
+    e.wait_exit();
+
+    // An editor that is not there: said in the tab, which stays to be read.
+    let mut cmd = env.command(&[]);
+    cmd.env("VISUAL", "/nowhere/editor --wait");
+    let mut e = env.spawn(cmd);
+    e.wait_for(" sh ");
+    e.send(&format!("{PREFIX}:edit-config -f\r"));
+    e.wait("why there is no editor", |t| t.contains("/nowhere/editor --wait could not be started") && t.contains(" config "));
+    e.send("\r");
+    e.wait("the tab closes", |t| !t.contains(" config "));
+}
+
+#[test]
+fn without_a_holder_local_panes_are_the_servers_own() {
+    let env = Env::new("");
+    // Nothing can listen where a directory is.
+    std::fs::create_dir(env.dir.join("rt/hold-1.sock")).unwrap();
+    let mut c = env.attach();
+    c.wait("a pane all the same, and why it is not kept", |t| t.contains("this pane ends with the peermux server"));
+    c.send("echo here-$((4+4))\r");
+    c.wait_for("here-8");
+    assert!(c.status().trim_end().ends_with("local ● local"), "{}", c.status());
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("·0 sh ▸1 sh ");
+    c.send("echo there-$((5+5))\r");
+    c.wait_for("there-10");
 }
 
 #[test]
