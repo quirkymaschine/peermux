@@ -343,6 +343,8 @@ pub struct Ui {
     /// Goes up each time repeat mode is (re)entered, to restart its timer.
     pub repeat_seq: u64,
     pub mouse_on: bool,
+    /// The wheel over the tab bar goes the other way round.
+    pub tab_wheel_reversed: bool,
     press: Option<Press>,
     /// The last click: where, when, and how many in a row it made.
     last_click: Option<(u16, u16, Instant, u8)>,
@@ -546,6 +548,7 @@ impl Ui {
             repeat: cfg.repeat.clone(),
             repeat_seq: 0,
             mouse_on: cfg.mouse,
+            tab_wheel_reversed: cfg.tab_wheel_reversed,
             press: None,
             last_click: None,
             tab_click: None,
@@ -1580,6 +1583,10 @@ impl Ui {
                 self.press = None;
                 self.message = Some(if self.mouse_on { msg!("ui.mouse_on") } else { msg!("ui.mouse_off") });
             }
+            Command::SetOption { name, value } if name == "tab-wheel-reversed" => {
+                self.tab_wheel_reversed = value.unwrap_or(!self.tab_wheel_reversed);
+                self.message = Some(if self.tab_wheel_reversed { msg!("ui.tab_wheel_reversed") } else { msg!("ui.tab_wheel_plain") });
+            }
             Command::Transfer { up, recursive, force, from, to } => {
                 // Between this machine and itself there is `cp`.
                 if self.focused().is_none_or(|p| p.state == "local") {
@@ -2045,7 +2052,9 @@ impl Ui {
             _ => return,
         };
         if y.checked_add(1) == Some(self.view.rows) {
-            out.push(Effect::Send(C2S::Command(if up { Command::PreviousWindow } else { Command::NextWindow })));
+            // Up is the tab before, unless the user has it the other way.
+            let before = up != self.tab_wheel_reversed;
+            out.push(Effect::Send(C2S::Command(if before { Command::PreviousWindow } else { Command::NextWindow })));
             return;
         }
         let Some(p) = under else { return };
@@ -2560,6 +2569,14 @@ mod tests {
         feed(&mut ui, &[b"q"]);
         // The wheel on the bar goes through the tabs.
         assert_eq!(feed(&mut ui, &[b"\x1b[<64;30;11M\x1b[<65;30;11M"]), [cmd(Command::PreviousWindow), cmd(Command::NextWindow)]);
+        // Or the other way round, for who has it so; until it is set back.
+        assert_eq!(feed(&mut ui, &[b"\x02:set-option tab-wheel-reversed\r"]), []);
+        assert_eq!(ui.message.take().as_deref(), Some("the wheel over the tabs: up is the next tab"));
+        assert_eq!(feed(&mut ui, &[b"\x1b[<64;30;11M\x1b[<65;30;11M"]), [cmd(Command::NextWindow), cmd(Command::PreviousWindow)]);
+        assert_eq!(feed(&mut ui, &[b"\x02:set tab-wheel-reversed off\r"]), []);
+        assert_eq!(ui.message.take().as_deref(), Some("the wheel over the tabs: up is the tab before"));
+        assert_eq!(feed(&mut ui, &[b"\x1b[<64;30;11M"]), [cmd(Command::PreviousWindow)]);
+        assert!(ui_with("tab_wheel_reversed = true\n").tab_wheel_reversed);
         // The wheel scrolls history in copy mode and back out of it.
         let lines: Vec<u8> = (0..50).flat_map(|i| format!("l{i}\r\n").into_bytes()).collect();
         output(&mut ui, 1, &lines);

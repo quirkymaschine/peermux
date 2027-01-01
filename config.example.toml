@@ -7,6 +7,8 @@ prefix = "C-b"               # tmux notation: C-a, M-a, `. To try one without ed
 scrollback = 2000            # lines of history per pane
 split_inherits_route = true  # a split opens on the focused pane's host
 mouse = true                 # click, drag, wheel and middle button (README: Mouse); false leaves the mouse to your terminal
+tab_wheel_reversed = false   # the wheel over the tab bar: up is the tab before, down the next; true is
+                             # the other way round. `set-option tab-wheel-reversed` changes it while running
 hints = true                 # a second bar that says what the keys do right now
                              # Which keys it shows is chosen in the list of keys (prefix ?, or ? in
                              # copy mode and the other lists): t shows the ticks, Space ticks one. Peermux writes

@@ -22,6 +22,9 @@ pub struct Config {
     /// Clicks select panes and windows, the wheel scrolls history. Off by
     /// default, as in tmux: the terminal's own selection keeps working.
     pub mouse: bool,
+    /// The wheel over the tab bar the other way round: up is the next tab
+    /// and down the one before.
+    pub tab_wheel_reversed: bool,
     /// Keys that can be pressed again without the prefix, and for how long
     /// (milliseconds) after the last one.
     pub repeat: Vec<String>,
@@ -116,6 +119,7 @@ impl Default for Config {
             scrollback: 2000,
             split_inherits_route: true,
             mouse: true,
+            tab_wheel_reversed: false,
             repeat: ["C-Up", "C-Down", "C-Left", "C-Right", "M-Up", "M-Down", "M-Left", "M-Right"].map(String::from).to_vec(),
             repeat_time: 500,
             copy_command: cfg!(target_os = "macos").then(|| "pbcopy".to_string()),

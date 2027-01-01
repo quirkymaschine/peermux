@@ -334,6 +334,8 @@ pub fn parse(words: &[String]) -> Result<Command> {
             match args.strip_prefix(&["-g"]).unwrap_or(&args) {
                 ["mouse"] => Ok(Command::SetOption { name: "mouse".into(), value: None }),
                 ["mouse", v] => Ok(Command::SetOption { name: "mouse".into(), value: value(v)? }),
+                ["tab-wheel-reversed"] => Ok(Command::SetOption { name: "tab-wheel-reversed".into(), value: None }),
+                ["tab-wheel-reversed", v] => Ok(Command::SetOption { name: "tab-wheel-reversed".into(), value: value(v)? }),
                 ["prefix"] => Ok(Command::SetPrefix(None)),
                 ["prefix", key] if crate::keys::key_bytes(key).is_some() => Ok(Command::SetPrefix(Some(key.to_string()))),
                 ["prefix", key] => fail!("config.bad_prefix", key = key),
@@ -444,6 +446,8 @@ mod tests {
         assert_eq!(parse_str("resize-pane -L 5").unwrap(), Command::ResizePane(Dir::Left, 5));
         assert_eq!(parse_str("set -g mouse off").unwrap(), Command::SetOption { name: "mouse".into(), value: Some(false) });
         assert_eq!(parse_str("set-option mouse").unwrap(), Command::SetOption { name: "mouse".into(), value: None });
+        assert_eq!(parse_str("set tab-wheel-reversed on").unwrap(), Command::SetOption { name: "tab-wheel-reversed".into(), value: Some(true) });
+        assert_eq!(parse_str("set-option tab-wheel-reversed").unwrap(), Command::SetOption { name: "tab-wheel-reversed".into(), value: None });
         assert!(parse_str("set mouse maybe").is_err() && parse_str("set status off").is_err());
         assert_eq!(parse_str("set -g prefix C-a").unwrap(), Command::SetPrefix(Some("C-a".into())));
         assert_eq!(parse_str("set-option prefix '`'").unwrap(), Command::SetPrefix(Some("`".into())));
