@@ -6,16 +6,31 @@
 # The Linux binaries are static (musl) and linked with the linker that comes
 # with Rust, so no cross toolchain is needed; only the targets:
 #   rustup target add aarch64-unknown-linux-musl x86_64-unknown-linux-musl
+#
+# The same source gives the same binaries, byte for byte, on any machine with
+# the same Rust: the paths a build would leave in them (this directory, the
+# home directory, Rust's own sources) are replaced by fixed ones, and
+# Cargo.lock is used as it is. So a release can be checked by building it.
 set -eu
 cd "$(dirname "$0")/.."
 out=${1:-dist}
 mkdir -p "$out"
 
+home=${CARGO_HOME:-$HOME/.cargo}
+rust_src=$(rustc --print sysroot)/lib/rustlib/src/rust
+rust_commit=$(rustc -vV | sed -n 's/^commit-hash: //p')
+# Of several that fit a path the last one given is used, so the widest comes
+# first. (A directory with a space in its name cannot be written here.)
+RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$HOME=/home --remap-path-prefix=$home=/cargo"
+RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$rust_src=/rustc/$rust_commit"
+RUSTFLAGS="$RUSTFLAGS --remap-path-prefix=$PWD=/peermux"
+export RUSTFLAGS
+
 build() { # <rust target> <name in dist>
   var=CARGO_TARGET_$(echo "$1" | tr 'a-z-' 'A-Z_')_LINKER
   case $1 in
-    *-linux-musl) env "$var=rust-lld" cargo build --release --target "$1" ;;
-    *) cargo build --release --target "$1" ;;
+    *-linux-musl) env "$var=rust-lld" cargo build --locked --release --target "$1" ;;
+    *) cargo build --locked --release --target "$1" ;;
   esac
   cp "target/$1/release/peermux" "$out/$2"
   echo "$out/$2"
