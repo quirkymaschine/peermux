@@ -2477,6 +2477,44 @@ fn the_settings_are_changed_inside_and_read_again() {
 }
 
 #[test]
+fn tabs_are_numbered_again_without_gaps() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    for n in 1..=4 {
+        c.send(&format!("{PREFIX}c"));
+        c.wait_for(&format!("▸{n} sh "));
+    }
+    // Tabs 1 and 3 close: 0, 2 and 4 are left, and 2 was used before 4.
+    c.send(&format!("{PREFIX}3"));
+    c.wait_for("▸3 sh ");
+    c.send("exit\r");
+    c.wait("tab 3 gone", |t| !t.contains("3 sh "));
+    c.send(&format!("{PREFIX}1"));
+    c.wait_for("▸1 sh ");
+    c.send("exit\r");
+    c.wait("tab 1 gone", |t| !t.contains("1 sh "));
+    c.send(&format!("{PREFIX}2{PREFIX}4"));
+    c.wait_for(" 0 sh ·2 sh ▸4 sh ");
+    c.send(&format!("{PREFIX}:renumber-windows\r"));
+    c.wait_for(" 0 sh ·1 sh ▸2 sh ");
+    // The tab used before is still that one, and a new one is the next number.
+    c.send(&format!("{PREFIX}l"));
+    c.wait_for(" 0 sh ▸1 sh ·2 sh ");
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for(" 2 sh ▸3 sh ");
+    // As tmux has it, and for a session by its name; one that is not there is said.
+    c.send(&format!("{PREFIX}0"));
+    c.wait_for("▸0 sh ");
+    c.send("exit\r");
+    c.wait("tab 0 gone", |t| !t.contains("0 sh "));
+    c.send(&format!("{PREFIX}:move-window -r -t 0\r"));
+    c.wait("from 0 again", |t| t.contains("0 sh ") && t.contains("2 sh ") && !t.contains("3 sh "));
+    c.send(&format!("{PREFIX}:renumber-windows -t nowhere\r"));
+    c.wait_for("nowhere");
+}
+
+#[test]
 fn without_a_holder_local_panes_are_the_servers_own() {
     let env = Env::new("");
     // Nothing can listen where a directory is.

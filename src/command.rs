@@ -168,6 +168,11 @@ pub enum Command {
     EditConfigFile {
         editor: String,
     },
+    /// The tabs of a session (the client's, for none) are numbered from 0
+    /// again, in the order they are in.
+    RenumberWindows {
+        session: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -358,6 +363,9 @@ pub fn parse(words: &[String]) -> Result<Command> {
                 rest => (false, rest),
             };
             match rest {
+                // As in tmux: the numbers again, without gaps.
+                ["-r"] if !first => Ok(Command::RenumberWindows { session: None }),
+                ["-r", "-t", s] if !first => Ok(Command::RenumberWindows { session: Some(s.trim_end_matches(':').to_string()) }),
                 ["-s", s, "-t", to] => {
                     let (session, index) = window_target(s)?;
                     Ok(Command::MoveWindowTo { session, index, to: to.to_string(), first })
@@ -365,6 +373,11 @@ pub fn parse(words: &[String]) -> Result<Command> {
                 _ => fail!("command.usage.move_window"),
             }
         }
+        "renumber-windows" | "renumber-tabs" => match args.as_slice() {
+            [] => Ok(Command::RenumberWindows { session: None }),
+            ["-t", s] => Ok(Command::RenumberWindows { session: Some(s.trim_end_matches(':').to_string()) }),
+            _ => fail!("command.usage.renumber_windows"),
+        },
         "swap-pane" | "swapp" => match args.as_slice() {
             ["-U"] => Ok(Command::SwapPane { up: true }),
             ["-D"] => Ok(Command::SwapPane { up: false }),
@@ -570,6 +583,12 @@ mod tests {
             Command::MoveWindowTo { session: Some("a".into()), index: 0, to: "b".into(), first: true }
         );
         assert!(parse_str("swap-window").is_err() && parse_str("move-window -t work").is_err() && parse_str("swap-window -s x -t 1").is_err());
+        // The tabs' numbers again, without gaps.
+        assert_eq!(parse_str("renumber-windows").unwrap(), Command::RenumberWindows { session: None });
+        assert_eq!(parse_str("renumber-tabs -t work").unwrap(), Command::RenumberWindows { session: Some("work".into()) });
+        assert_eq!(parse_str("move-window -r").unwrap(), Command::RenumberWindows { session: None });
+        assert_eq!(parse_str("movew -r -t work:").unwrap(), Command::RenumberWindows { session: Some("work".into()) });
+        assert!(parse_str("renumber-windows 3").is_err() && parse_str("move-window -b -r").is_err());
         // The settings: changed, read again, taken from another file.
         assert_eq!(parse_str("edit-config").unwrap(), Command::EditConfig { file: false });
         assert_eq!(parse_str("edit-config -f").unwrap(), Command::EditConfig { file: true });

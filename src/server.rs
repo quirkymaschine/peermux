@@ -2135,6 +2135,20 @@ impl Server {
                     });
                 }
             }
+            Command::RenumberWindows { session } => {
+                let si = match &session {
+                    Some(s) => self.sessions.iter().position(|x| x.name == *s).ok_or_else(|| err!("server.no_session", name = s))?,
+                    None => self.cur,
+                };
+                // In the order they are in; the current tab, and the one
+                // before it, stay the same tabs.
+                let s = &mut self.sessions[si];
+                let last = s.last_active.and_then(|n| s.windows.iter().position(|w| w.index == n));
+                for (n, w) in s.windows.iter_mut().enumerate() {
+                    w.index = n;
+                }
+                s.last_active = last;
+            }
             Command::MoveWindowTo { session, index, to, first } => {
                 let si = match &session {
                     Some(s) => self.sessions.iter().position(|x| x.name == *s).ok_or_else(|| err!("server.no_session", name = s))?,

@@ -10,7 +10,7 @@ pub const PROTO_VERSION: u32 = 2;
 /// What a server says of itself in its `Hello`. A client sends the requests
 /// added since `PROTO_VERSION` (`InputTo`, `MoveDivider`) only to a server
 /// that says at least this: an older one would hang up on them.
-pub const SERVER_LEVEL: u32 = 8;
+pub const SERVER_LEVEL: u32 = 9;
 /// From this level a server knows `InputTo` and `MoveDivider`.
 pub const LEVEL_MOUSE: u32 = 3;
 /// From this one, `Command::KillWindowAt`.
@@ -27,6 +27,8 @@ pub const LEVEL_RESTART: u32 = 8;
 /// From this one, the settings are read again while it runs:
 /// `Command::ReloadConfig`, `LoadConfig` and `EditConfigFile`.
 pub const LEVEL_CONFIG: u32 = 8;
+/// From this one, `Command::RenumberWindows`.
+pub const LEVEL_RENUMBER: u32 = 9;
 /// What the holder of local panes speaks: the agent's frames, with
 /// `PaneReq::SpawnWith` and `PaneEvt::Cwd`. In its socket's name, so one
 /// of another version is never spoken to.

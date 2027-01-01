@@ -1760,6 +1760,7 @@ impl Ui {
                 self.message = Some(msg!("ui.old_server"))
             }
             Command::RestartServer if self.server_level < LEVEL_RESTART => self.message = Some(msg!("ui.old_server_restart")),
+            Command::RenumberWindows { .. } if self.server_level < LEVEL_RENUMBER => self.message = Some(msg!("ui.old_server")),
             // The settings are read again by a server that knows how.
             Command::EditConfig { .. } | Command::ReloadConfig | Command::LoadConfig(_) if self.server_level < LEVEL_CONFIG => {
                 self.message = Some(msg!("ui.old_server"))
