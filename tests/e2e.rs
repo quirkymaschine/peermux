@@ -2048,6 +2048,36 @@ fn tabs_are_named_by_the_user_or_by_their_program() {
 }
 
 #[test]
+fn the_tab_bar_follows_the_current_tab() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // More tabs, with longer names, than the bar is wide.
+    for i in 0..6 {
+        if i > 0 {
+            c.send(&format!("{PREFIX}c"));
+            c.wait_for(&format!("▸{i} sh "));
+        }
+        c.send(&format!("printf '\\033]2;a tab with a long title {i}\\007'\r"));
+        c.wait_for(&format!("▸{i} a tab with a long"));
+    }
+    let bar = |t: &str| t.lines().find(|l| l.contains('▸')).unwrap_or_default().to_string();
+    // The current one is the last: it is there, the first is not, and a
+    // mark says there are more before it. The pane's state still shows.
+    c.wait("the last tab and a mark", |t| bar(t).contains("▸5 a tab with a long") && bar(t).contains('‹') && !bar(t).contains('›'));
+    let line = bar(&c.text());
+    assert!(!line.contains(" 0 a tab") && line.contains('…') && line.trim_end().ends_with("● local"), "{line}");
+    // Back to the first: the bar goes with it, and the mark is at the
+    // other end.
+    for i in (0..5).rev() {
+        c.send(&format!("{PREFIX}p"));
+        c.wait_for(&format!("▸{i} a tab with a long"));
+    }
+    c.wait("the first tab and a mark", |t| bar(t).contains("▸0 a tab with a long") && bar(t).contains('›') && !bar(t).contains('‹'));
+    assert!(!bar(&c.text()).contains("5 a tab"), "{}", bar(&c.text()));
+}
+
+#[test]
 fn a_new_server_picks_up_panes_held_by_agents() {
     let env = Env::new("");
     env.touch("agent.omega");

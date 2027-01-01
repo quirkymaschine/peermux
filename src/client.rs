@@ -6,7 +6,7 @@ use crate::keys::Scanner;
 use crate::proto::*;
 use crate::route::Route;
 use crate::server::socket_path;
-use crate::ui::{Act, Confirming, Effect, Mode, Ui, WebAsk, WebDo, WebPanel, status_left};
+use crate::ui::{Act, Confirming, Effect, Mode, Ui, WebAsk, WebDo, WebPanel, tab_bar};
 use anyhow::{Context, Result, bail};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::Duration;
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 use vt100::MouseProtocolMode;
 
 pub async fn connect(path: &Path, start: Option<&str>) -> Result<UnixStream> {
@@ -1039,6 +1039,8 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
         x
     };
+    // The tabs, where this frame shows them.
+    let mut drawn = None;
     match &ui.mode {
         Mode::Prompt { label, input, .. } => {
             let x = row(buf, 0, &[(&format!(" {label} "), chip), (" ", bar), (input, bright)]);
@@ -1073,28 +1075,6 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             row(buf, 0, &[(" ", bar), (ui.message.as_deref().unwrap(), Style::default().fg(WARN).bg(BAR_BG))]);
         }
         mode => {
-            let (left, spans) = status_left(&ui.view);
-            let lw = left.width() as u16;
-            put(buf, 0, y, &left, bar);
-            // What of it is in these columns.
-            let cut = |a: u16, b: u16| {
-                let mut x = 0u16;
-                let within = |c: &char| {
-                    let at = x;
-                    x += c.width().unwrap_or(0) as u16;
-                    at >= a && at < b
-                };
-                left.chars().filter(within).collect::<String>()
-            };
-            if let Some((first, _, _)) = spans.first() {
-                put(buf, 0, y, &cut(0, *first), chip);
-            }
-            for ((a, b, _), win) in spans.iter().zip(&ui.view.windows) {
-                if win.active {
-                    let tab = cut(*a, *b);
-                    put(buf, *a, y, &tab, Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD));
-                }
-            }
             // What peermux is doing with the keys, then the focused pane's
             // host and how it is held.
             let note = match (mode, ui.focused_screen()) {
@@ -1119,16 +1099,31 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 parts.push(("●", dot));
                 parts.push((&state, bar));
             }
-            // The pane's state always shows; the tabs give way, and before
-            // them the note and the host's name.
+            // The pane's state always shows. The tabs have what is left of
+            // that; where the screen is narrow the note and the host's name
+            // give way to them.
             let width = |parts: &[(&str, Style)]| parts.iter().map(|(t, _)| t.chars().count() as u16).sum::<u16>();
-            while parts.len() > 2 && width(&parts) + lw > w {
+            while parts.len() > 2 && width(&parts) > w / 2 {
                 parts.remove(0);
             }
             let rw = width(&parts).min(w);
+            let tabs = tab_bar(&ui.view, w - rw);
+            put(buf, 0, y, &tabs.session, chip);
+            for tab in &tabs.tabs {
+                let style = if tab.active { Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD) } else { bar };
+                put(buf, tab.x0, y, &tab.text, style);
+            }
+            // After the tabs, so that no name is over a mark.
+            for (at, mark) in [(tabs.before, "‹"), (tabs.after, "›")] {
+                if let Some(x) = at {
+                    put(buf, x, y, mark, bright);
+                }
+            }
             row(buf, w - rw, &parts);
+            drawn = Some(tabs);
         }
     }
+    *ui.tabs_drawn.borrow_mut() = drawn;
     if hints {
         let y = h - 1;
         let bg = Color::Indexed(234);

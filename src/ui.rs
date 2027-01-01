@@ -375,6 +375,9 @@ pub struct Ui {
     /// The mode that frame was drawn in: a click that comes after the mode
     /// changed and before the next frame is on nothing.
     pub zones_mode: std::cell::Cell<Option<std::mem::Discriminant<Mode>>>,
+    /// The tab bar as it was last drawn, if it was: a press on it is on
+    /// what is on screen.
+    pub tabs_drawn: std::cell::RefCell<Option<TabBar>>,
 }
 
 fn forward(out: &mut Vec<Effect>, bytes: &[u8]) {
@@ -385,26 +388,138 @@ fn forward(out: &mut Vec<Effect>, bytes: &[u8]) {
     }
 }
 
-/// The left of the status line: the session, then one tab per window, the
-/// active one marked `▸` and the one before it `·`. Also where each tab sits
-/// (start column, end column, window index); the session takes what is
-/// before the first.
-pub fn status_left(view: &View) -> (String, Vec<(u16, u16, usize)>) {
-    let mut left = format!(" {} ", view.session);
-    let mut spans = Vec::new();
-    for win in &view.windows {
-        let mark = match (win.active, win.last) {
+/// One tab as the bar shows it: its columns, which window it is, and its
+/// words, the name cut short where the bar is too narrow for all of it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Tab {
+    pub x0: u16,
+    pub x1: u16,
+    pub index: usize,
+    pub text: String,
+    pub active: bool,
+}
+
+/// The left of the status line: the session, then the tabs there is room
+/// for, the active one marked `▸` and the one before it `·`. Where not
+/// all of them are shown, `before` and `after` are the columns of the
+/// marks that say so, `‹` and `›`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TabBar {
+    pub session: String,
+    pub tabs: Vec<Tab>,
+    pub before: Option<u16>,
+    pub after: Option<u16>,
+}
+
+/// The least of a name that is kept when names are cut to make room: of
+/// the current tab's, and of another's.
+const NAME_KEEPS: (usize, usize) = (20, 12);
+
+/// `text` in at most `width` columns, its end given up for `…` if it is
+/// longer. Never half of a wide character.
+fn cut_to(text: &str, width: usize) -> String {
+    if text.width() <= width {
+        return text.to_string();
+    }
+    let mut out = String::new();
+    for c in text.chars() {
+        if out.width() + unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) + 1 > width {
+            break;
+        }
+        out.push(c);
+    }
+    if width > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// The tab bar in `room` columns. Every tab whole if they fit; else their
+/// names cut short, the longest first and the current tab's last; and if
+/// that is not enough, only the tabs around the current one, which is
+/// always there.
+pub fn tab_bar(view: &View, room: u16) -> TabBar {
+    let session = format!(" {} ", view.session);
+    let avail = (room as usize).saturating_sub(session.width());
+    let mut keep: Vec<usize> = view.windows.iter().map(|w| w.name.width()).collect();
+    // What a tab takes beside its name: the mark, the number, two spaces.
+    let around = |w: &WinInfo| 3 + w.index.to_string().len();
+    let total = |keep: &[usize]| view.windows.iter().zip(keep).map(|(w, k)| around(w) + k).sum::<usize>();
+    while total(&keep) > avail {
+        let longest = |active: bool, least: usize| {
+            view.windows.iter().enumerate().filter(|(i, w)| w.active == active && keep[*i] > least).max_by_key(|(i, _)| keep[*i]).map(|(i, _)| i)
+        };
+        match longest(false, NAME_KEEPS.1).or_else(|| longest(true, NAME_KEEPS.0)) {
+            Some(i) => keep[i] -= 1,
+            None => break,
+        }
+    }
+    let text = |i: usize, keep: usize| {
+        let w = &view.windows[i];
+        let mark = match (w.active, w.last) {
             (true, _) => '▸',
             (_, true) => '·',
             _ => ' ',
         };
-        // In columns, as they are on screen: a name may be wider than its
-        // characters are many.
-        let start = left.width() as u16;
-        left.push_str(&format!("{mark}{} {} ", win.index, win.name));
-        spans.push((start, left.width() as u16, win.index));
+        format!("{mark}{} {} ", w.index, cut_to(&w.name, keep))
+    };
+    let mut texts: Vec<String> = keep.iter().enumerate().map(|(i, k)| text(i, *k)).collect();
+    // Which of them are shown: all, or those around the current one, with
+    // a column kept for the mark at each end that has more.
+    let (mut lo, mut hi) = (0, texts.len());
+    if texts.iter().map(|t| t.width()).sum::<usize>() > avail {
+        let at = view.windows.iter().position(|w| w.active).unwrap_or(0);
+        let avail = avail.saturating_sub((at > 0) as usize + (at + 1 < texts.len()) as usize);
+        if texts[at].width() > avail {
+            // Alone, and still too long: less of its name yet, and where
+            // there is hardly room for the number, what fits of it.
+            let name = avail.saturating_sub(around(&view.windows[at]));
+            texts[at] = if name >= 2 {
+                text(at, name)
+            } else {
+                let mut kept = String::new();
+                for c in texts[at].chars() {
+                    if kept.width() + unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) > avail {
+                        break;
+                    }
+                    kept.push(c);
+                }
+                kept
+            };
+        }
+        (lo, hi) = (at, at + 1);
+        let mut used = texts[at].width();
+        let take = |i: usize, used: &mut usize| {
+            let fits = *used + texts[i].width() <= avail;
+            if fits {
+                *used += texts[i].width();
+            }
+            fits
+        };
+        // The one before it first, then on to the right, then further back.
+        if lo > 0 && take(lo - 1, &mut used) {
+            lo -= 1;
+        }
+        while hi < view.windows.len() && take(hi, &mut used) {
+            hi += 1;
+        }
+        while lo > 0 && take(lo - 1, &mut used) {
+            lo -= 1;
+        }
     }
-    (left, spans)
+    // A mark only where it is on the bar: one that is past its room is
+    // under what is drawn there, and is not to be pressed.
+    let mut x = session.width().min(u16::MAX as usize) as u16;
+    let before = (lo > 0 && x < room).then_some(x);
+    x = x.saturating_add(before.is_some() as u16);
+    let mut tabs = Vec::new();
+    for (w, text) in view.windows.iter().zip(texts).take(hi).skip(lo) {
+        let end = x.saturating_add(text.width() as u16);
+        tabs.push(Tab { x0: x, x1: end, index: w.index, text, active: w.active });
+        x = end;
+    }
+    let after = (hi < view.windows.len() && x < room).then_some(x);
+    TabBar { session, tabs, before, after }
 }
 
 /// What a cell shows, for copying and word motion.
@@ -450,6 +565,7 @@ impl Ui {
             web_running: None,
             zones: Default::default(),
             zones_mode: Default::default(),
+            tabs_drawn: Default::default(),
         }
     }
 
@@ -1801,11 +1917,11 @@ impl Ui {
 
     fn pressed(&mut self, x: u16, y: u16, under: Option<PaneInfo>, out: &mut Vec<Effect>) {
         if y.checked_add(1) == Some(self.view.rows) {
-            let tabs = status_left(&self.view).1;
-            if let Some((_, _, index)) = tabs.iter().find(|(a, b, _)| x >= *a && x < *b) {
+            let bar = self.tabs_drawn.borrow().clone().unwrap_or_else(|| tab_bar(&self.view, self.view.cols));
+            if let Some(index) = bar.tabs.iter().find(|t| x >= t.x0 && x < t.x1).map(|t| t.index) {
                 let now = Instant::now();
-                let twice = self.tab_click.take().is_some_and(|(i, at)| i == *index && now.duration_since(at) < DOUBLE_CLICK);
-                let (index, name) = (*index, self.view.windows.iter().find(|w| w.index == *index).map(|w| w.name.clone()));
+                let twice = self.tab_click.take().is_some_and(|(i, at)| i == index && now.duration_since(at) < DOUBLE_CLICK);
+                let name = self.view.windows.iter().find(|w| w.index == index).map(|w| w.name.clone());
                 match name {
                     // The first press went there; the second names it.
                     Some(was) if twice => {
@@ -1817,7 +1933,10 @@ impl Ui {
                         out.push(Effect::Send(C2S::Command(Command::SelectWindow(index))));
                     }
                 }
-            } else if tabs.first().is_none_or(|t| x < t.0) {
+            } else if bar.before == Some(x) || bar.after == Some(x) {
+                // The mark that there are more tabs that way: one on.
+                out.push(Effect::Send(C2S::Command(if bar.before == Some(x) { Command::PreviousWindow } else { Command::NextWindow })));
+            } else if (x as usize) < bar.session.width() {
                 // The session's name: the sessions and their tabs.
                 self.leave_copy();
                 self.exec(Command::ChooseTree, out);
@@ -2426,12 +2545,13 @@ mod tests {
         let mut ui = ui();
         // A click in the other pane focuses it; on a window name, selects it.
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;5;3M\x1b[<0;5;3m"]), [cmd(Command::SelectPane(PaneSel::Id(2)))]);
-        assert_eq!(status_left(&ui.view).0, " 0 ·0 sh ▸1 db ");
+        let words = |bar: &TabBar| format!("{}{}", bar.session, bar.tabs.iter().map(|t| t.text.as_str()).collect::<String>());
+        assert_eq!(words(&tab_bar(&ui.view, 100)), " 0 ·0 sh ▸1 db ");
         // Where a tab is, in columns: a name with wide characters in it
         // takes more of them than it has characters.
         let mut wide = ui.view.clone();
         wide.windows[0].name = "日本".into();
-        assert_eq!(status_left(&wide).1, [(3, 11, 0), (11, 17, 1)]);
+        assert_eq!(tab_bar(&wide, 100).tabs.iter().map(|t| (t.x0, t.x1, t.index)).collect::<Vec<_>>(), [(3, 11, 0), (11, 17, 1)]);
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;6;11M"]), [cmd(Command::SelectWindow(0))]);
         assert_eq!(feed(&mut ui, &[b"\x1b[<0;11;11M"]), [cmd(Command::SelectWindow(1))]);
         // The session name opens the list of sessions and tabs.
@@ -3225,6 +3345,83 @@ mod tests {
         assert_eq!(feed(&mut ui, &[b"jj\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "work".into(), window: Some(0) }))]);
         assert_eq!(feed(&mut ui, &[b"\x02skkkkkk\r"]), [cmd(Command::SwitchClient(SwitchTo::Target { session: "0".into(), window: None }))]);
         assert_eq!(feed(&mut ui, &[b"\x02sq"]), []);
+    }
+
+    #[test]
+    fn the_tab_bar_makes_room_and_keeps_the_current_tab() {
+        let view = |names: &[&str], active: usize| View {
+            session: "0".into(),
+            windows: names.iter().enumerate().map(|(i, n)| WinInfo { index: i, name: n.to_string(), active: i == active, last: false }).collect(),
+            ..View::default()
+        };
+        let words = |bar: &TabBar| format!("{}{}", bar.session, bar.tabs.iter().map(|t| t.text.as_str()).collect::<String>());
+        // Room for all: every name whole, no marks.
+        let names = ["a long name for a tab", "another long name here", "sh"];
+        let all = tab_bar(&view(&names, 1), 80);
+        assert_eq!(words(&all), " 0  0 a long name for a tab ▸1 another long name here  2 sh ");
+        assert_eq!((all.before, all.after), (None, None));
+        // Less: the longest names are cut, the current tab's last.
+        let cut = tab_bar(&view(&names, 1), 56);
+        assert_eq!(words(&cut), " 0  0 a long name for … ▸1 another long name here  2 sh ");
+        assert!(cut.tabs.last().unwrap().x1 <= 56 && (cut.before, cut.after) == (None, None));
+        let cut = tab_bar(&view(&names, 1), 50);
+        assert_eq!(words(&cut), " 0  0 a long name… ▸1 another long name he…  2 sh ");
+        assert!(cut.tabs.last().unwrap().x1 <= 50 && (cut.before, cut.after) == (None, None));
+        // Never half of a wide character.
+        assert_eq!(cut_to("日本語のタブ", 6), "日本…");
+        assert_eq!((cut_to("abc", 3), cut_to("abcd", 3), cut_to("abcd", 0)), ("abc".to_string(), "ab…".to_string(), String::new()));
+
+        // Too many for any cutting: the current tab is there whichever it
+        // is, with its neighbours, and a mark on each side that has more.
+        let many: Vec<String> = (0..12).map(|i| format!("a tab with a long title {i}")).collect();
+        let many: Vec<&str> = many.iter().map(String::as_str).collect();
+        for active in 0..12 {
+            let bar = tab_bar(&view(&many, active), 80);
+            let shown: Vec<usize> = bar.tabs.iter().map(|t| t.index).collect();
+            assert!(shown.contains(&active) && shown.len() >= 3, "{active}: {shown:?}");
+            assert!(shown.windows(2).all(|w| w[1] == w[0] + 1), "{shown:?}");
+            assert_eq!((bar.before.is_some(), bar.after.is_some()), (shown[0] > 0, *shown.last().unwrap() < 11), "{active}: {shown:?}");
+            // In order, none over another, nothing past the room.
+            let mut x = bar.before.map_or(3, |x| x + 1);
+            for t in &bar.tabs {
+                assert_eq!((t.x0, t.x1 as usize), (x, x as usize + t.text.width()), "{active}");
+                x = t.x1;
+            }
+            assert!(bar.after.unwrap_or(x) < 80 && bar.after.is_none_or(|a| a == x), "{active}");
+            assert_eq!(bar.tabs.iter().filter(|t| t.active).map(|t| t.index).collect::<Vec<_>>(), [active]);
+        }
+        // The one before the current tab stays in view.
+        assert_eq!(tab_bar(&view(&many, 6), 80).tabs[0].index, 5);
+        // One tab, and no room for it: as much of it as there is.
+        let one = tab_bar(&view(&["a name that is much too long for this"], 0), 20);
+        assert!(words(&one).starts_with(" 0 ▸0 a name that") && words(&one).ends_with("… "), "{:?}", words(&one));
+        assert!(one.tabs[0].x1 <= 20);
+        // Hardly room for its number: what fits, and no mark for more.
+        let tiny = tab_bar(&view(&["sh"], 0), 6);
+        assert_eq!((words(&tiny).as_str(), tiny.before, tiny.after), (" 0 ▸0 ", None, None));
+        // No mark past the room: what is drawn there is something else.
+        let tight = tab_bar(&view(&names, 1), 4);
+        assert!(tight.before.is_none_or(|x| x < 4) && tight.after.is_none_or(|x| x < 4), "{tight:?}");
+        let long = tab_bar(&View { session: "a session with a long name".into(), ..view(&names, 1) }, 10);
+        assert_eq!((long.before, long.after), (None, None));
+        assert_eq!(tab_bar(&view(&[], 0), 20).tabs, []);
+        assert_eq!(tab_bar(&view(&names, 0), 0).tabs.len(), 1);
+    }
+
+    #[test]
+    fn the_marks_for_more_tabs_go_one_on() {
+        let mut ui = ui();
+        ui.view.windows = (0..12).map(|i| WinInfo { index: i, name: format!("a tab with a long title {i}"), active: i == 6, last: false }).collect();
+        let bar = tab_bar(&ui.view, 100);
+        let (before, after, first) = (bar.before.unwrap() + 1, bar.after.unwrap() + 1, bar.tabs[0].clone());
+        *ui.tabs_drawn.borrow_mut() = Some(bar);
+        let press = |x: u16| format!("\x1b[<0;{x};11M\x1b[<0;{x};11m").into_bytes();
+        assert_eq!(feed(&mut ui, &[&press(before)]), [cmd(Command::PreviousWindow)]);
+        assert_eq!(feed(&mut ui, &[&press(after)]), [cmd(Command::NextWindow)]);
+        // A tab is the one drawn there, not the one that would be there
+        // if the bar began with the first.
+        assert_eq!(feed(&mut ui, &[&press(first.x0 + 2)]), [cmd(Command::SelectWindow(first.index))]);
+        assert!(first.index > 0);
     }
 
     #[test]
