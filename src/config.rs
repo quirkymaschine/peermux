@@ -25,6 +25,11 @@ pub struct Config {
     /// The wheel over the tab bar the other way round: up is the next tab
     /// and down the one before.
     pub tab_wheel_reversed: bool,
+    /// Where the tabs are: "bottom", on the status line; "top", on a line
+    /// of their own there; "left" or "right", one to a line in a column
+    /// of `tabs_width` at that side.
+    pub tabs: String,
+    pub tabs_width: u16,
     /// Keys that can be pressed again without the prefix, and for how long
     /// (milliseconds) after the last one.
     pub repeat: Vec<String>,
@@ -120,6 +125,8 @@ impl Default for Config {
             split_inherits_route: true,
             mouse: true,
             tab_wheel_reversed: false,
+            tabs: "bottom".into(),
+            tabs_width: 24,
             repeat: ["C-Up", "C-Down", "C-Left", "C-Right", "M-Up", "M-Down", "M-Left", "M-Right"].map(String::from).to_vec(),
             repeat_time: 500,
             copy_command: cfg!(target_os = "macos").then(|| "pbcopy".to_string()),
@@ -225,6 +232,12 @@ impl Config {
     pub fn parse(text: &str) -> Result<Self> {
         let cfg: Config = toml::from_str(text)?;
         cfg.prefix_bytes()?;
+        if !["bottom", "top", "left", "right"].contains(&cfg.tabs.as_str()) {
+            fail!("config.bad_tabs", value = &cfg.tabs);
+        }
+        if !(8..=60).contains(&cfg.tabs_width) {
+            fail!("config.bad_tabs_width", value = cfg.tabs_width);
+        }
         for (k, v) in &cfg.keys {
             if !v.trim().is_empty() {
                 crate::command::parse_str(v).with_context(|| msg!("config.binding", key = k))?;

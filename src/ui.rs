@@ -43,6 +43,30 @@ enum Press {
     Tab { index: usize, sent: bool },
 }
 
+/// The tabs in a column at a side of the screen, this wide with the line
+/// that parts it from the rest.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Side {
+    pub left: bool,
+    pub width: u16,
+}
+
+/// The least of the screen that is left to the panes beside such a column:
+/// on a narrower one the tabs are on the status line.
+const BESIDE_TABS: u16 = 40;
+
+/// What the mouse is over on a screen with the tabs on a line at the top.
+#[derive(PartialEq, Clone, Copy)]
+enum Over {
+    Tabs,
+    Status,
+    Rest,
+}
+
+/// The least lines of a screen that has the tabs on one of their own at
+/// the top: on a lower one they are on the status line.
+const UNDER_TABS: u16 = 6;
+
 /// Two clicks on a cell within this are a double click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
@@ -377,6 +401,15 @@ pub struct Ui {
     pub mouse_on: bool,
     /// The wheel over the tab bar goes the other way round.
     pub tab_wheel_reversed: bool,
+    /// Where the settings have the tabs, if at a side; and where they are
+    /// on this screen (`lay`).
+    side_wanted: Option<Side>,
+    pub side: Option<Side>,
+    /// The same for a line of their own at the top.
+    top_wanted: bool,
+    pub top: bool,
+    /// The tab on each line of that column as it was last drawn.
+    pub side_drawn: std::cell::RefCell<Vec<Option<usize>>>,
     press: Option<Press>,
     /// The last click: where, when, and how many in a row it made.
     last_click: Option<(u16, u16, Instant, u8)>,
@@ -438,6 +471,11 @@ pub struct Tab {
     pub active: bool,
 }
 
+/// Where the settings have the tabs, if that is at a side.
+fn side_of(cfg: &Config) -> Option<Side> {
+    matches!(cfg.tabs.as_str(), "left" | "right").then(|| Side { left: cfg.tabs == "left", width: cfg.tabs_width })
+}
+
 /// The left of the status line: the session, then the tabs there is room
 /// for, the active one marked `▸` and the one before it `·`. Where not
 /// all of them are shown, `before` and `after` are the columns of the
@@ -456,7 +494,7 @@ const NAME_KEEPS: (usize, usize) = (20, 12);
 
 /// `text` in at most `width` columns, its end given up for `…` if it is
 /// longer. Never half of a wide character.
-fn cut_to(text: &str, width: usize) -> String {
+pub fn cut_to(text: &str, width: usize) -> String {
     if text.width() <= width {
         return text.to_string();
     }
@@ -586,6 +624,11 @@ impl Ui {
             repeat_seq: 0,
             mouse_on: cfg.mouse,
             tab_wheel_reversed: cfg.tab_wheel_reversed,
+            side_wanted: side_of(cfg),
+            top_wanted: cfg.tabs == "top",
+            top: false,
+            side: None,
+            side_drawn: Default::default(),
             press: None,
             last_click: None,
             tab_click: None,
@@ -611,6 +654,17 @@ impl Ui {
         }
     }
 
+    /// The screen has this size: whether the tabs are at a side of it or
+    /// on a line at the top, and how much of it is the rest's, which is
+    /// what is said.
+    pub fn lay(&mut self, rows: u16, cols: u16) -> (u16, u16) {
+        self.side = self.side_wanted.filter(|s| cols >= s.width + BESIDE_TABS);
+        self.top = self.top_wanted && rows >= UNDER_TABS;
+        let inner = cols - self.side.map_or(0, |s| s.width);
+        self.screen_cols = Some(inner);
+        (rows - self.top as u16, inner)
+    }
+
     /// The settings were read again: what this client has of them.
     pub fn apply_config(&mut self, cfg: &Config) {
         self.prefix = key_bytes(&cfg.prefix).unwrap_or_else(|| vec![2]);
@@ -623,6 +677,8 @@ impl Ui {
         self.mouse_on = cfg.mouse;
         self.press = None;
         self.tab_wheel_reversed = cfg.tab_wheel_reversed;
+        self.side_wanted = side_of(cfg);
+        self.top_wanted = cfg.tabs == "top";
         self.scrollback = cfg.scrollback;
         // What was drawn to be clicked may be another key now.
         self.zones.borrow_mut().clear();
@@ -1148,8 +1204,29 @@ impl Ui {
             return;
         }
         if let Some(m) = parse_mouse(unit) {
-            if self.click(m, out) {
-            } else if matches!(self.mode, Mode::Normal | Mode::Copy(_) | Mode::Repeat) {
+            let Some(m) = self.side_mouse(m, out) else { return };
+            let plain = matches!(self.mode, Mode::Normal | Mode::Copy(_) | Mode::Repeat);
+            // Let go where a list or a question is: nothing is held there.
+            if m.release && !plain {
+                self.press = None;
+            }
+            // Where the tabs are on a line at the top, that line is the
+            // tabs' only, and the status line is not theirs at all.
+            let (m, over) = if self.top { self.top_mouse(m) } else { (m, Over::Rest) };
+            let going_on = m.release || (m.b & 32 != 0 && m.b & 64 == 0);
+            let tab_held = matches!(self.press, Some(Press::Tab { .. }));
+            if over == Over::Tabs {
+                if plain {
+                    self.mouse(m, out);
+                }
+            } else if self.click(m, out) {
+            } else if plain && over == Over::Status && !(going_on && !tab_held) {
+                // No tab is there to be pressed, turned to with the wheel
+                // or moved over.
+                if m.release || !going_on {
+                    self.press = None;
+                }
+            } else if plain {
                 self.mouse(m, out);
             } else if m.b & 64 != 0 && self.mouse_on {
                 // The wheel in a list: as its arrow keys.
@@ -2084,26 +2161,114 @@ impl Ui {
         }
     }
 
+    /// A mouse report where the tabs are at a side: what of it is for
+    /// that column is done here; the rest goes on as if the column were
+    /// not there.
+    fn side_mouse(&mut self, mut m: Mouse, out: &mut Vec<Effect>) -> Option<Mouse> {
+        let Some(side) = self.side else { return Some(m) };
+        let inner = self.screen_cols.unwrap_or(self.view.cols);
+        let (x, y) = (m.x.wrapping_sub(1), m.y.wrapping_sub(1));
+        let (on_side, beside) = if side.left { (x < side.width, x.saturating_sub(side.width)) } else { (x >= inner, x.min(inner.saturating_sub(1))) };
+        // A tab that is held stays the column's wherever the pointer goes,
+        // and anything else that is held goes on at the nearest column,
+        // until the button is let go. A press or the wheel is for what
+        // is under it, whatever was held and never let go.
+        let tab_held = matches!(self.press, Some(Press::Tab { .. }));
+        let going_on = m.release || (m.b & 32 != 0 && m.b & 64 == 0);
+        let mine = if going_on { tab_held || on_side && self.press.is_none() } else { on_side };
+        if !mine {
+            m.x = beside + 1;
+            return Some(m);
+        }
+        if m.release {
+            self.press = None;
+            return None;
+        }
+        if !self.mouse_on || !matches!(self.mode, Mode::Normal | Mode::Copy(_) | Mode::Repeat) {
+            return None;
+        }
+        let at = if on_side { self.side_drawn.borrow().get(y as usize).copied().flatten() } else { None };
+        if m.b & 64 != 0 {
+            // The wheel: as over the tabs on the status line.
+            let before = match m.b & 3 {
+                0 => !self.tab_wheel_reversed,
+                1 => self.tab_wheel_reversed,
+                _ => return None,
+            };
+            out.push(Effect::Send(C2S::Command(if before { Command::PreviousWindow } else { Command::NextWindow })));
+        } else if m.b & 32 != 0 {
+            // Held and moved over another tab: they change places. One
+            // change at a time, as on the status line.
+            if let (Some(Press::Tab { index, sent: false }), Some(over)) = (self.press, at)
+                && over != index
+                && self.server_level >= LEVEL_MOVE
+            {
+                self.tab_click = None;
+                self.press = Some(Press::Tab { index: over, sent: true });
+                out.push(Effect::Send(C2S::Command(Command::SwapWindows { session: Some(self.view.session.clone()), a: index, b: over })));
+            }
+        } else {
+            self.message = None;
+            self.press = None;
+            self.pending_wheel = None;
+            match (m.b & 3, at) {
+                (0, Some(index)) => self.tab_pressed(index, out),
+                // The session's name, at the top: the sessions and their tabs.
+                (0, None) if y == 0 => {
+                    self.leave_copy();
+                    self.exec(Command::ChooseTree, out);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// A mouse report where the tabs are on a line at the top, as one
+    /// for the screen without that line, and what it is over. On that
+    /// line it is given the place the status line has, where the tabs
+    /// are looked for.
+    fn top_mouse(&self, mut m: Mouse) -> (Mouse, Over) {
+        let tab_held = matches!(self.press, Some(Press::Tab { .. }));
+        let going_on = m.release || (m.b & 32 != 0 && m.b & 64 == 0);
+        let bar = self.view.rows;
+        if m.y <= 1 {
+            // What is held in a pane goes on at the pane's first line.
+            if going_on && self.press.is_some() && !tab_held {
+                return (m, Over::Rest);
+            }
+            m.y = bar;
+            return (m, Over::Tabs);
+        }
+        m.y -= 1;
+        (m, if m.y == bar { Over::Status } else { Over::Rest })
+    }
+
+    /// The button went down on the tab with this number.
+    fn tab_pressed(&mut self, index: usize, out: &mut Vec<Effect>) {
+        let now = Instant::now();
+        let twice = self.tab_click.take().is_some_and(|(i, at)| i == index && now.duration_since(at) < DOUBLE_CLICK);
+        let name = self.view.windows.iter().find(|w| w.index == index).map(|w| w.name.clone());
+        match name {
+            // The first press went there; the second names it.
+            Some(was) if twice => {
+                self.leave_copy();
+                self.rename_tab(self.view.session.clone(), index, was);
+            }
+            _ => {
+                self.tab_click = Some((index, now));
+                // Held and moved along the tabs, it goes along.
+                self.press = Some(Press::Tab { index, sent: false });
+                out.push(Effect::Send(C2S::Command(Command::SelectWindow(index))));
+            }
+        }
+    }
+
     fn pressed(&mut self, x: u16, y: u16, under: Option<PaneInfo>, out: &mut Vec<Effect>) {
         if y.checked_add(1) == Some(self.view.rows) {
             let bar = self.tabs_drawn.borrow().clone().unwrap_or_else(|| tab_bar(&self.view, self.view.cols));
             if let Some(index) = bar.tabs.iter().find(|t| x >= t.x0 && x < t.x1).map(|t| t.index) {
-                let now = Instant::now();
-                let twice = self.tab_click.take().is_some_and(|(i, at)| i == index && now.duration_since(at) < DOUBLE_CLICK);
-                let name = self.view.windows.iter().find(|w| w.index == index).map(|w| w.name.clone());
-                match name {
-                    // The first press went there; the second names it.
-                    Some(was) if twice => {
-                        self.leave_copy();
-                        self.rename_tab(self.view.session.clone(), index, was);
-                    }
-                    _ => {
-                        self.tab_click = Some((index, now));
-                        // Held and moved along the bar, it goes along.
-                        self.press = Some(Press::Tab { index, sent: false });
-                        out.push(Effect::Send(C2S::Command(Command::SelectWindow(index))));
-                    }
-                }
+                self.tab_pressed(index, out);
             } else if bar.before == Some(x) || bar.after == Some(x) {
                 // The mark that there are more tabs that way: one on.
                 out.push(Effect::Send(C2S::Command(if bar.before == Some(x) { Command::PreviousWindow } else { Command::NextWindow })));
@@ -3657,6 +3822,71 @@ mod tests {
         // if the bar began with the first.
         assert_eq!(feed(&mut ui, &[&press(first.x0 + 2)]), [cmd(Command::SelectWindow(first.index))]);
         assert!(first.index > 0);
+    }
+
+    #[test]
+    fn tabs_at_a_side_take_the_mouse_there_and_nowhere_else() {
+        let mut ui = ui_with("tabs = \"left\"\ntabs_width = 16\n");
+        let select = |i| Effect::Send(C2S::Command(Command::SelectWindow(i)));
+        // On a screen too narrow for it there is no column.
+        assert_eq!((ui.lay(12, 50), ui.side), ((12, 50), None));
+        assert_eq!((ui.lay(12, 97), ui.side), ((12, 81), Some(Side { left: true, width: 16 })));
+        *ui.side_drawn.borrow_mut() = vec![None, Some(0), Some(1)];
+        // A press on a tab goes there; let go, nothing more.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;3;2M"]), [select(0)]);
+        assert_eq!(ui.press, Some(Press::Tab { index: 0, sent: false }));
+        // Moved over the other, wherever the pointer was meanwhile: they change places.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<32;40;2M"]), []);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<32;3;3M"]), [Effect::Send(C2S::Command(Command::SwapWindows { session: Some("0".into()), a: 0, b: 1 }))]);
+        assert_eq!(feed(&mut ui, &[b"\x1b[<0;3;3m"]), []);
+        assert_eq!(ui.press, None);
+        // The wheel there is the tabs'; the session's name opens the list.
+        assert_eq!(feed(&mut ui, &[b"\x1b[<65;3;9M"]), [Effect::Send(C2S::Command(Command::NextWindow))]);
+        // One held and never let go does not keep the next press, which
+        // is for the pane beside the column, at its own column.
+        feed(&mut ui, &[b"\x1b[<0;3;2M"]);
+        assert!(matches!(ui.press, Some(Press::Tab { .. })));
+        feed(&mut ui, &[b"\x1b[<0;21;3M"]);
+        assert_eq!(ui.press, Some(Press::Pane { id: 2, row: 2, col: 4, moved: false }), "{:?}", ui.press);
+        feed(&mut ui, &[b"\x1b[<0;21;3m"]);
+        // Let go in a list, the tab is let go all the same.
+        feed(&mut ui, &[b"\x1b[<0;3;2M", b"\x02w", b"\x1b[<0;3;2m"]);
+        assert_eq!(ui.press, None);
+    }
+
+    #[test]
+    fn tabs_on_a_line_at_the_top_take_the_mouse_there() {
+        let mut ui = ui_with("tabs = \"top\"\n");
+        let select = |i| Effect::Send(C2S::Command(Command::SelectWindow(i)));
+        // On a screen too low for it they are on the status line.
+        assert_eq!((ui.lay(5, 81), ui.top), ((5, 81), false));
+        assert_eq!((ui.lay(12, 81), ui.top), ((11, 81), true));
+        let bar = tab_bar(&ui.view, 81);
+        let (x0, x1) = (bar.tabs[0].x0 + 2, bar.tabs[1].x0 + 2);
+        *ui.tabs_drawn.borrow_mut() = Some(bar);
+        let at = |b: u32, x: u16, y: u16, up: bool| format!("\x1b[<{b};{x};{y}{}", if up { 'm' } else { 'M' }).into_bytes();
+        // A press on a tab of the first line goes there; on the same
+        // place of the status line, which has no tabs then, nothing.
+        assert_eq!(feed(&mut ui, &[&at(0, x0, 1, false), &at(0, x0, 1, true)]), [select(0)]);
+        assert_eq!(ui.press, None);
+        assert_eq!(feed(&mut ui, &[&at(0, x1, 12, false), &at(0, x1, 12, true), &at(65, x1, 12, false)]), []);
+        // The wheel over the first line: the next tab.
+        assert_eq!(feed(&mut ui, &[&at(65, x0, 1, false)]), [Effect::Send(C2S::Command(Command::NextWindow))]);
+        // A press in the pane under it is a line up from where it is on
+        // the screen: the second line of the screen is the pane's first.
+        feed(&mut ui, &[&at(0, 5, 2, false)]);
+        assert_eq!(ui.press, Some(Press::Pane { id: 2, row: 0, col: 4, moved: false }), "{:?}", ui.press);
+        feed(&mut ui, &[&at(0, 5, 2, true)]);
+        // A question on the status line is answered there, by a click on
+        // its own line and not by one on the line of tabs above.
+        feed(&mut ui, &[b"\x02x"]);
+        assert!(matches!(ui.mode, Mode::Confirm { .. }));
+        ui.zones.borrow_mut().clear();
+        ui.zones_mode.set(Some(std::mem::discriminant(&ui.mode)));
+        ui.zone(10, 13, 10, Act::Key(b"y".to_vec()));
+        assert_eq!(feed(&mut ui, &[&at(0, 12, 1, false), &at(0, 12, 1, true)]), []);
+        assert!(matches!(ui.mode, Mode::Confirm { .. }));
+        assert_eq!(feed(&mut ui, &[&at(0, 12, 12, false)]), [cmd(Command::KillPane)]);
     }
 
     #[test]

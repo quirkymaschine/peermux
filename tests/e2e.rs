@@ -2366,7 +2366,7 @@ fn the_settings_are_changed_inside_and_read_again() {
     c.wait("the settings again", |t| t.contains("[general]") && !t.contains("Keys in the settings"));
     // A switch is turned; nothing happens to the file or the screen until
     // it is saved, and leaving asks first.
-    c.send("jjjjj ");
+    c.send("jjjjjjj ");
     c.wait("hints off, in the list only", |t| {
         t.lines().any(|l| l.contains("* hints") && l.contains("off")) && t.contains("not saved") && bar(t).contains("s save")
     });
@@ -2512,6 +2512,64 @@ fn tabs_are_numbered_again_without_gaps() {
     c.wait("from 0 again", |t| t.contains("0 sh ") && t.contains("2 sh ") && !t.contains("3 sh "));
     c.send(&format!("{PREFIX}:renumber-windows -t nowhere\r"));
     c.wait_for("nowhere");
+}
+
+#[test]
+fn tabs_in_a_column_at_the_side() {
+    let env = Env::new("tabs = \"left\"\ntabs_width = 16\n");
+    let path = env.dir.join("config.toml");
+    let line = |t: &str, n: usize| t.lines().nth(n).unwrap_or("").to_string();
+    let cut = |l: &str, from: usize, n: usize| l.chars().skip(from).take(n).collect::<String>();
+    let mut c = env.attach();
+    // The session, then a tab to a line; the pane is beside them, and the
+    // status line has no tabs.
+    c.wait("the column", |t| line(t, 0).starts_with(" 0 ") && cut(&line(t, 1), 0, 16) == "▸0 sh          │" && !line(t, 23).contains("0 sh"));
+    c.wait("the status line beside it", |t| line(t, 23).trim_end().ends_with("local ● local") && cut(&line(t, 23), 15, 1) == "│");
+    c.send("echo wide-$(tput cols)-$((1+1))\r");
+    c.wait("the pane knows its width", |t| cut(&line(t, 1), 16, 84).contains("wide-84-2") || t.contains("wide-84-2"));
+    c.send(&format!("{PREFIX}c"));
+    c.wait("a second tab under the first", |t| line(t, 1).starts_with("·0 sh") && line(t, 2).starts_with("▸1 sh"));
+    c.send("echo in-one-$((2+2))\r");
+    c.wait_for("in-one-4");
+    // A click on a tab goes there; in the pane beside it, it is the pane's.
+    c.send("\x1b[<0;3;2M\x1b[<0;3;2m");
+    c.wait("the first tab", |t| line(t, 1).starts_with("▸0 sh") && t.contains("wide-84-2") && !t.contains("in-one-4"));
+    // The wheel over the column: the next tab. Held and moved down: the
+    // tabs change places.
+    c.send("\x1b[<65;3;5M");
+    c.wait("the second tab", |t| line(t, 2).starts_with("▸1 sh") && t.contains("in-one-4"));
+    c.send(&format!("{PREFIX}:rename-window two\r"));
+    c.wait("named", |t| line(t, 2).starts_with("▸1 two"));
+    c.send("\x1b[<0;3;3M\x1b[<32;3;2M\x1b[<0;3;2m");
+    c.wait("moved up", |t| line(t, 1).starts_with("▸0 two") && line(t, 2).starts_with("·1 sh"));
+    // The session's name: the list of sessions and tabs, beside the column.
+    c.send("\x1b[<0;2;1M\x1b[<0;2;1m");
+    c.wait("the list", |t| cut(&line(t, 0), 0, 16) == " 0             │" && t.contains("0: 2 tabs") && t.contains("0: two"));
+    c.send("q");
+    // At the other side, and on the status line again, when the settings say so.
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("\"left\"", "\"right\"")).unwrap();
+    c.send(&format!("{PREFIX}:reload-config\r"));
+    c.wait("at the right", |t| cut(&line(t, 1), 84, 16) == "│▸0 two         " && cut(&line(t, 2), 84, 6) == "│·1 sh");
+    c.send("\x1b[<0;90;3M\x1b[<0;90;3m");
+    c.wait("a click there", |t| cut(&line(t, 2), 84, 6) == "│▸1 sh");
+    // On a line of their own at the top: the pane is under it, a line lower.
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("\"right\"", "\"top\"")).unwrap();
+    c.send(&format!("{PREFIX}:reload-config\r"));
+    c.wait("at the top", |t| line(t, 0).starts_with(" 0 ·0 two ▸1 sh ") && !line(t, 23).contains("1 sh") && !line(t, 1).contains("│"));
+    c.send("\rclear; echo high-$(tput lines)-$(tput cols)\r");
+    c.wait("the pane knows its height", |t| line(t, 1).contains("high-22-100") || line(t, 2).contains("high-22-100"));
+    c.send("\x1b[<0;6;1M\x1b[<0;6;1m");
+    c.wait("a click there", |t| line(t, 0).starts_with(" 0 ▸0 two ·1 sh "));
+    c.send(&format!("{PREFIX}1"));
+    c.wait_for("·0 two ▸1 sh ");
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("\"top\"", "\"bottom\"")).unwrap();
+    c.send(&format!("{PREFIX}:reload-config\r"));
+    c.wait("read again", |t| line(t, 23).contains("the settings were read again") && !line(t, 1).contains("│"));
+    // A key ends what the status line was saying.
+    c.send("\r");
+    c.wait("on the status line", |t| line(t, 23).contains("·0 two ▸1 sh ") && !line(t, 1).contains("│"));
+    c.send("clear; echo full-$(tput cols)\r");
+    c.wait_for("full-100");
 }
 
 #[test]

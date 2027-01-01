@@ -26,6 +26,7 @@ Supported architectures: macOS and Linux (arm64 and x86-64), and on Windows insi
 - File transfer to, from and between hosts, through any chain (`peermux cp`, or `prefix U` / `prefix D` in a pane)
 - Sessions that outlive the server: programs keep running across `restart-server` (an upgrade) or a crash, and the layout comes back after a reboot
 - Settings changed inside peermux (`prefix e`) or in your editor (`edit-config -f`), in force when saved; `reload-config` and `load-config FILE` for a file changed elsewhere
+- Tabs on the status line, on a line at the top, or in a column at the left or right (`tabs = "top"`, `"left"`, `"right"`)
 - Mouse support
 - Web UI (with authentication)
 - MCP server

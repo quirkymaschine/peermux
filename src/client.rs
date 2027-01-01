@@ -683,10 +683,12 @@ pub async fn drive(
         )
     };
     let mut terminal = screen(opts.rows, opts.cols)?;
+    let mut ui = Ui::new(&cfg);
     let hello = C2S::Hello {
         proto: PROTO_VERSION,
-        rows: server_rows(opts.hints, opts.rows),
-        cols: opts.cols,
+        // Less a line or a column of tabs, if they are not on the status line.
+        rows: server_rows(opts.hints, ui.lay(opts.rows, opts.cols).0),
+        cols: ui.lay(opts.rows, opts.cols).1,
         kitty: opts.kitty,
         session: opts.session.clone(),
     };
@@ -701,9 +703,7 @@ pub async fn drive(
         }
     });
 
-    let mut ui = Ui::new(&cfg);
     ui.hints_on = opts.hints;
-    ui.screen_cols = Some(opts.cols);
     if opts.welcome {
         ui.hosts = crate::config::ssh_hosts();
         ui.aliases = crate::alias::listed();
@@ -747,8 +747,8 @@ pub async fn drive(
                     // new size (wrapped, scrolled) goes. Not its history:
                     // in a terminal that is the user's own scrollback.
                     frame.0.lock().unwrap().extend_from_slice(b"\x1b[r\x1b[H\x1b[2J");
-                    ui.screen_cols = Some(cols);
-                    effects.push(Effect::Send(C2S::Resize { rows: server_rows(opts.hints, rows), cols }));
+                    let (under, beside) = ui.lay(rows, cols);
+                    effects.push(Effect::Send(C2S::Resize { rows: server_rows(opts.hints, under), cols: beside }));
                 }
                 Some(In::Command(cmd)) => ui.run(&cmd, &mut effects),
                 Some(In::Prefix) => ui.press_prefix(&mut effects),
@@ -761,7 +761,7 @@ pub async fn drive(
             msg = srv_rx.recv() => {
                 let Some(msg) = msg else {
                     // It said it would be back: to the one in its place.
-                    let next = if restarting { reattach(&opts, rows, cols, &ui.view.session).await } else { None };
+                    let next = if restarting { reattach(&opts, rows - ui.top as u16, ui.screen_cols.unwrap_or(cols), &ui.view.session).await } else { None };
                     let Some((w, rx)) = next else { bye = msg!("client.bye.lost_server"); break };
                     (wr, srv_rx, restarting) = (w, rx, false);
                     // A server that has just come up takes its settings
@@ -781,8 +781,8 @@ pub async fn drive(
                         (rows, cols) = (r, c);
                         terminal = screen(rows, cols)?;
                         frame.0.lock().unwrap().extend_from_slice(b"\x1b[r\x1b[H\x1b[2J");
-                        ui.screen_cols = Some(cols);
-                        effects.push(Effect::Send(C2S::Resize { rows: server_rows(opts.hints, rows), cols }));
+                        let (under, beside) = ui.lay(rows, cols);
+                        effects.push(Effect::Send(C2S::Resize { rows: server_rows(opts.hints, under), cols: beside }));
                     }
                     continue 'main;
                 };
@@ -860,12 +860,16 @@ pub async fn drive(
                             // A screen that was told to have no hints bar
                             // whatever the settings say keeps having none.
                             let hints = if opts.hints == cfg.hints { new.hints } else { opts.hints };
+                            let was = (rows - ui.top as u16, ui.screen_cols.unwrap_or(cols));
                             ui.apply_config(&new);
                             ui.hints_on = hints;
-                            if hints != opts.hints {
+                            // The bar of hints, or a line or a column of
+                            // tabs, came or went: the rest has another size.
+                            let (under, beside) = ui.lay(rows, cols);
+                            if hints != opts.hints || was != (under, beside) {
                                 opts.hints = hints;
                                 if !restarting {
-                                    write_frame(&mut wr, &C2S::Resize { rows: server_rows(hints, rows), cols }).await?;
+                                    write_frame(&mut wr, &C2S::Resize { rows: server_rows(hints, under), cols: beside }).await?;
                                 }
                             }
                             sink(Out::Config(Box::new(new.clone())))?;
@@ -1018,6 +1022,98 @@ fn blank(buf: &mut Buffer, w: u16, rows: u16) {
 
 /// Draw the whole screen; returns where the cursor belongs, if visible.
 pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
+    let (w, h) = (area.width, area.height);
+    if ui.top && h > 1 && w > 0 {
+        // Everything else as it is without that line, under it.
+        ui.side_drawn.borrow_mut().clear();
+        let mut rest = Buffer::empty(Rect::new(0, 0, w, h - 1));
+        let cursor = draw_main(ui, rest.area, &mut rest);
+        for y in 0..h - 1 {
+            for x in 0..w {
+                buf[(x, y + 1)] = rest[(x, y)].clone();
+            }
+        }
+        let bar = Style::default().fg(BAR_FG).bg(BAR_BG);
+        put(buf, 0, 0, &" ".repeat(w as usize), bar);
+        let tabs = tab_bar(&ui.view, w);
+        put(buf, 0, 0, &tabs.session, Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD));
+        for tab in &tabs.tabs {
+            let style = if tab.active { Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD) } else { bar };
+            put(buf, tab.x0, 0, &tab.text, style);
+        }
+        for (at, mark) in [(tabs.before, "‹"), (tabs.after, "›")] {
+            if let Some(x) = at {
+                put(buf, x, 0, mark, Style::default().fg(Color::White).bg(BAR_BG));
+            }
+        }
+        // Where the mouse finds them.
+        *ui.tabs_drawn.borrow_mut() = Some(tabs);
+        return cursor.map(|p| Position::new(p.x, p.y + 1));
+    }
+    let Some(side) = ui.side.filter(|s| s.width >= 2 && w > s.width && h > 0) else {
+        ui.side_drawn.borrow_mut().clear();
+        return draw_main(ui, area, buf);
+    };
+    // Everything else as it is without the column, beside it.
+    let inner = w - side.width;
+    let mut rest = Buffer::empty(Rect::new(0, 0, inner, h));
+    let cursor = draw_main(ui, rest.area, &mut rest);
+    let (x0, sx) = if side.left { (side.width, 0) } else { (0, inner) };
+    for y in 0..h {
+        for x in 0..inner {
+            buf[(x0 + x, y)] = rest[(x, y)].clone();
+        }
+    }
+    // The column: the session, then a tab to a line, and a line between
+    // it and the rest.
+    let bar = Style::default().fg(BAR_FG).bg(BAR_BG);
+    let (tx, lx, room) = if side.left { (sx, sx + side.width - 1, side.width - 1) } else { (sx + 1, sx, side.width - 1) };
+    let fill = " ".repeat(room as usize);
+    let line = Style::default().fg(Color::Indexed(240));
+    for y in 0..h {
+        put(buf, tx, y, &fill, bar);
+        put(buf, lx, y, "│", line);
+    }
+    let chip = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
+    // By width, not by letters: a wide one takes two columns, and none
+    // of a name is over the line or the pane.
+    let fit = |text: &str| {
+        let text = crate::ui::cut_to(text, room as usize);
+        format!("{text}{}", " ".repeat((room as usize).saturating_sub(text.width())))
+    };
+    put(buf, tx, 0, &fit(&format!(" {}", ui.view.session)), chip);
+    // Those around the current one, where there are more than lines.
+    let wins = &ui.view.windows;
+    let lines = h.saturating_sub(1) as usize;
+    let at = wins.iter().position(|w| w.active).unwrap_or(0);
+    let first = at.saturating_sub(lines / 2).min(wins.len().saturating_sub(lines));
+    let mut drawn = vec![None; h as usize];
+    for (row, win) in wins.iter().enumerate().skip(first).take(lines) {
+        let y = (row - first) as u16 + 1;
+        let mark = match (win.active, win.last) {
+            (true, _) => '▸',
+            (_, true) => '·',
+            _ => ' ',
+        };
+        let head = format!("{mark}{} ", win.index);
+        let text = format!("{head}{}", crate::ui::cut_to(&win.name, (room as usize).saturating_sub(head.width())));
+        let style = if win.active { Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD) } else { bar };
+        put(buf, tx, y, &fit(&text), style);
+        drawn[y as usize] = Some(win.index);
+    }
+    // More of them above or below: said on the line between.
+    if first > 0 && h > 1 {
+        put(buf, lx, 1, "▲", line);
+    }
+    if first + lines < wins.len() && h > 1 {
+        put(buf, lx, h - 1, "▼", line);
+    }
+    *ui.side_drawn.borrow_mut() = drawn;
+    cursor.map(|p| Position::new(p.x + x0, p.y))
+}
+
+/// The screen without a column of tabs at its side.
+fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     ui.zones.borrow_mut().clear();
     ui.zones_mode.set(Some(std::mem::discriminant(&ui.mode)));
     let (w, h) = (area.width, area.height);
@@ -1373,7 +1469,8 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 parts.remove(0);
             }
             let rw = width(&parts).min(w);
-            let tabs = tab_bar(&ui.view, w - rw);
+            // At a side of the screen they are not here as well.
+            let tabs = if ui.side.is_some() || ui.top { Default::default() } else { tab_bar(&ui.view, w - rw) };
             put(buf, 0, y, &tabs.session, chip);
             for tab in &tabs.tabs {
                 let style = if tab.active { Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD) } else { bar };

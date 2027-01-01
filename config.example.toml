@@ -16,6 +16,10 @@ split_inherits_route = true  # a split opens on the focused pane's host
 mouse = true                 # click, drag, wheel and middle button (README: Mouse); false leaves the mouse to your terminal
 tab_wheel_reversed = false   # the wheel over the tab bar: up is the tab before, down the next; true is
                              # the other way round. `set-option tab-wheel-reversed` changes it while running
+tabs = "bottom"              # where the tabs are: "bottom" on the status line; "top" on a line of their
+                             # own at the top; "left" or "right" in a column at that side, one tab to a
+                             # line (on a screen wide enough for it)
+tabs_width = 24              # how wide that column is
 hints = true                 # a second bar that says what the keys do right now
                              # Which keys it shows is chosen in the list of keys (prefix ?, or ? in
                              # copy mode and the other lists): t shows the ticks, Space ticks one. Peermux writes

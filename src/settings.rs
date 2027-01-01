@@ -62,6 +62,8 @@ const ITEMS: &[Item] = &[
     Item { table: "", name: "split_inherits_route", get: |c| Value::Bool(c.split_inherits_route) },
     Item { table: "", name: "mouse", get: |c| Value::Bool(c.mouse) },
     Item { table: "", name: "tab_wheel_reversed", get: |c| Value::Bool(c.tab_wheel_reversed) },
+    Item { table: "", name: "tabs", get: |c| Value::Text(c.tabs.clone()) },
+    Item { table: "", name: "tabs_width", get: |c| Value::Number(c.tabs_width as u64) },
     Item { table: "", name: "hints", get: |c| Value::Bool(c.hints) },
     Item { table: "", name: "welcome", get: |c| Value::Bool(c.welcome) },
     Item { table: "", name: "repeat", get: |c| Value::List(c.repeat.clone()) },
@@ -91,6 +93,8 @@ fn about(table: &str, name: &str) -> String {
         ("", "split_inherits_route") => msg!("settings.about.split_inherits_route"),
         ("", "mouse") => msg!("settings.about.mouse"),
         ("", "tab_wheel_reversed") => msg!("settings.about.tab_wheel_reversed"),
+        ("", "tabs") => msg!("settings.about.tabs"),
+        ("", "tabs_width") => msg!("settings.about.tabs_width"),
         ("", "hints") => msg!("settings.about.hints"),
         ("", "welcome") => msg!("settings.about.welcome"),
         ("", "repeat") => msg!("settings.about.repeat"),
@@ -704,7 +708,7 @@ mod tests {
         assert_eq!(s.shown(s.sel).0, "prefix");
         keys(&mut s, &["Up", "k"]);
         assert_eq!(s.shown(s.sel).0, "prefix");
-        for _ in 0..10 {
+        for _ in 0..12 {
             keys(&mut s, &["Down"]);
         }
         assert_eq!(s.shown(s.sel).0, "command");
