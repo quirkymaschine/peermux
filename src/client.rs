@@ -1001,8 +1001,10 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             } else {
                 (Style::default(), Style::default().fg(Color::Indexed(245)))
             };
-            // A click on an entry is its key; on its tick, the tick.
-            if sel.is_some() {
+            // A click on an entry is its key; on its tick, the tick. The
+            // way to this list has none: it is on the bar whatever is
+            // ticked, so there is nothing to tick.
+            if sel.is_some() && !entry.always {
                 ui.zone(x, x + ticks, y, Act::Tick(i));
                 put(buf, x, y, if entry.on { "[x]" } else { "[ ]" }, plain);
             }
@@ -1365,6 +1367,12 @@ mod tests {
         draw(&ui, area, &mut buf);
         let after = lines(&buf);
         assert!(after.iter().any(|l| l.contains("[x]")) && after.iter().any(|l| l.contains("[ ]")));
+        // Every key has a tick but the one that lists the keys.
+        let ticks = |l: &String| l.matches("[x]").count() + l.matches("[ ]").count();
+        assert_eq!(after.iter().map(ticks).sum::<usize>() + 1, ui.rows(crate::ui::Level::Copy).len());
+        let line = after.iter().find(|l| l.contains("all keys")).unwrap();
+        let entry: String = line[..line.find("all keys").unwrap()].chars().rev().take(12).collect();
+        assert!(!entry.contains(']'), "{line:?}");
         assert_eq!(after.iter().map(|l| l.replace("[x]", "   ").replace("[ ]", "   ")).collect::<Vec<_>>(), before);
         assert_eq!(
             click(&mut ui, area, None, "[ ]"),
