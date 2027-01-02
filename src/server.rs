@@ -6,11 +6,12 @@ use crate::config::Config;
 use crate::layout::{LAYOUTS, Node, Rect, neighbor};
 use crate::proto::*;
 use crate::pty::{Pty, shell_argv};
+use crate::record::Recorder;
 use crate::route::Route;
 use crate::ssh::{Ssh, ensure_masters, run_quiet};
 use crate::term::Term;
 use anyhow::{Context, Result};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -117,6 +118,8 @@ struct Pane {
     /// besides what every pane is: a local pane only.
     argv: Option<Vec<String>>,
     env: Vec<(String, String)>,
+    /// What it prints is being written down.
+    rec: Option<Recorder>,
 }
 
 struct Window {
@@ -128,6 +131,13 @@ struct Window {
     zoomed: bool,
     /// Where `next-layout` is in its cycle.
     layout: usize,
+    /// What happened in it while it was not shown (`MARK_OUTPUT`…).
+    marks: u8,
+    /// When it was last left: what its programs print right after that
+    /// (they are told they lost the focus, or draw once more) is not news.
+    left: Option<Instant>,
+    /// What is typed goes into all its panes.
+    sync: bool,
 }
 
 struct Session {
@@ -138,6 +148,9 @@ struct Session {
     last_active: Option<usize>,
     /// Made for tabs opened from outside; only such a session takes them.
     outside: bool,
+    /// A pane of the tab that was the current one when the clients were
+    /// last told how things are: a tab's number may change.
+    shown: Option<PaneId>,
 }
 
 /// What is written down so that a new server has the sessions, tabs and
@@ -179,6 +192,14 @@ struct SavedWindow {
     /// Where the shells of local panes were last seen.
     #[serde(default)]
     cwd: Vec<(PaneId, String)>,
+    /// The panes among them that are being recorded: the file, whether
+    /// as text alone, and when the recording began.
+    #[serde(default)]
+    recording: Vec<(PaneId, String, bool, f64)>,
+    /// The panes among them in which the file of the settings is open in
+    /// an editor.
+    #[serde(default)]
+    editing: Vec<PaneId>,
 }
 
 struct Client {
@@ -186,7 +207,21 @@ struct Client {
     attached: bool,
     visible: HashSet<PaneId>,
     session: u64,
+    /// What it said it understands (`C2S::Level`); 0 for one that did not.
+    level: u32,
+    /// The marks it was last sent, of tabs and of panes.
+    marks: Marks,
 }
+
+/// What is said of tabs, by their numbers, and of panes.
+type Marks = (Vec<(usize, u8)>, Vec<(PaneId, u8)>);
+
+/// How many copies are kept to be pasted again, and how long one may be.
+const MAX_BUFFERS: usize = 20;
+const MAX_BUFFER: usize = 1 << 20;
+
+/// How long after a tab was left what it prints is not news of it.
+const QUIET_AFTER_LEAVING: Duration = Duration::from_secs(1);
 
 /// A pane's stage as the status line and `ls --json` name it.
 fn state_name(p: &Pane) -> &'static str {
@@ -273,6 +308,10 @@ struct Server {
     watching: bool,
     /// Leaving to be started again.
     restart: bool,
+    /// What was copied in the clients, newest first, each with a number
+    /// it is known by. In memory only: gone with the server.
+    buffers: VecDeque<(u64, String)>,
+    buffer_ids: u64,
 }
 
 /// How often at most the clients are told of a title that changed.
@@ -357,6 +396,8 @@ pub async fn run(name: &str) -> Result<()> {
         config_seen: None,
         watching: false,
         restart: false,
+        buffers: VecDeque::new(),
+        buffer_ids: 0,
     };
     s.restore();
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -503,7 +544,7 @@ impl Server {
     fn handle(&mut self, ev: Event) {
         match ev {
             Event::ClientNew(id, tx) => {
-                self.clients.insert(id, Client { tx, attached: false, visible: HashSet::new(), session: 0 });
+                self.clients.insert(id, Client { tx, attached: false, visible: HashSet::new(), session: 0, level: 0, marks: Default::default() });
             }
             Event::ClientGone(id) => {
                 self.clients.remove(&id);
@@ -636,7 +677,7 @@ impl Server {
         self.check_session_name(&name)?;
         self.next_id += 1;
         let id = self.next_id;
-        self.sessions.push(Session { id, name, windows: Vec::new(), active: 0, last_active: None, outside: false });
+        self.sessions.push(Session { id, name, windows: Vec::new(), active: 0, last_active: None, outside: false, shown: None });
         self.cur = self.sessions.len() - 1;
         self.add_window(route);
         Ok(id)
@@ -694,6 +735,12 @@ impl Server {
                     }
                 }
                 self.sync();
+            }
+            C2S::Level(level) => {
+                if let Some(c) = self.clients.get_mut(&id) {
+                    c.level = level;
+                }
+                self.marks();
             }
             C2S::Open { proto, target, relative, from_pane } => {
                 let res = check_proto(proto).and_then(|_| {
@@ -763,14 +810,30 @@ impl Server {
                     .collect();
                 self.send(id, S2C::Sessions(lines));
             }
+            // Whatever version asks: what is said names this one.
+            C2S::Doctor { .. } => self.send(id, S2C::Doctor(self.doctor())),
             C2S::KillServer { .. } => self.quit = true,
             C2S::RestartServer { .. } => (self.restart, self.quit) = (true, true),
             C2S::Input(data) => {
                 if self.enter_client(id) {
-                    let s = &self.sessions[self.cur];
-                    let focus = s.windows[s.active].focus;
-                    self.pane_input(focus, &data);
+                    for pane in self.typing_into() {
+                        self.pane_input(pane, &data);
+                    }
                 }
+            }
+            C2S::Copied(text) => {
+                let attached = self.clients.get(&id).is_some_and(|c| c.attached);
+                if attached && !text.is_empty() && text.len() <= MAX_BUFFER && self.buffers.front().is_none_or(|(_, t)| *t != text) {
+                    self.buffer_ids += 1;
+                    self.buffers.push_front((self.buffer_ids, text));
+                    self.buffers.truncate(MAX_BUFFERS);
+                }
+            }
+            C2S::Layout { proto, name } => {
+                let res = check_proto(proto).and_then(|_| self.load_layout(&name));
+                let res = res.map(|sid| self.sessions.iter().find(|s| s.id == sid).map(|s| s.name.clone()).unwrap_or_default());
+                self.send(id, S2C::OpenResult(res.map_err(|e| format!("{e:#}"))));
+                self.sync();
             }
             // Only into a pane this client is looking at.
             C2S::InputTo { pane, data } => {
@@ -796,7 +859,8 @@ impl Server {
                 if self.enter_client(id)
                     && let Err(e) = self.command(id, cmd)
                 {
-                    self.send(id, S2C::Message(e.to_string()));
+                    // With why, on one line: it is said on a bar.
+                    self.send(id, S2C::Message(format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" ")));
                 }
                 self.sync();
             }
@@ -948,8 +1012,44 @@ impl Server {
                 };
                 w.name = name;
             }
+            ControlOp::Record { text, file } => return Ok(ControlOut::File(self.record(pane, text, file, false, false)?.1)),
+            ControlOp::RecordStop => return Ok(ControlOut::File(self.record(pane, false, None, true, false)?.1)),
         }
         Ok(ControlOut::Done)
+    }
+
+    /// How this server is, for `peermux doctor`.
+    fn doctor(&self) -> String {
+        let links: Vec<serde_json::Value> = self
+            .routes
+            .iter()
+            .filter(|r| !r.is_local() && self.panes.values().any(|p| p.route == **r))
+            .map(|r| {
+                let link = self.links.get(r).is_some_and(|l| l.up);
+                let agent = link || self.panes.values().any(|p| p.route == *r && p.stage == Stage::Agent);
+                let up = link || self.panes.values().any(|p| p.route == *r && p.stage == Stage::Ssh);
+                serde_json::json!({ "route": r.label(), "agent": agent, "up": up })
+            })
+            .collect();
+        let recordings: Vec<serde_json::Value> = self
+            .panes
+            .iter()
+            .filter_map(|(id, p)| p.rec.as_ref().map(|r| serde_json::json!({ "pane": id, "file": r.path.to_string_lossy() })))
+            .collect();
+        serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "level": SERVER_LEVEL,
+            "pid": std::process::id(),
+            "config": crate::config::config_path().map(|p| p.to_string_lossy().into_owned()),
+            "config_error": Config::load().err().map(|e| format!("{e:#}")),
+            "held": !self.hold_off,
+            "sessions": self.sessions.len(),
+            "panes": self.panes.len(),
+            "clients": self.clients.values().filter(|c| c.attached).count(),
+            "links": links,
+            "recordings": recordings,
+        })
+        .to_string()
     }
 
     fn area(&self) -> Rect {
@@ -980,6 +1080,10 @@ impl Server {
             return;
         }
         p.term.resize(rows, cols);
+        // If that cannot be written down, what is printed next says so.
+        if let Some(rec) = &p.rec {
+            let _ = rec.size(rows, cols);
+        }
         if let Some(pty) = &p.pty {
             pty.resize(rows, cols);
         }
@@ -1041,7 +1145,239 @@ impl Server {
             }
         }
         self.cur = keep;
+        self.marks();
         self.save_state();
+    }
+
+    /// Tell the clients what happened in the tabs they are not looking at,
+    /// where that is not what they were last told. A tab that is looked
+    /// at has nothing to be said of it.
+    fn marks(&mut self) {
+        for s in &mut self.sessions {
+            let now = s.windows.get(s.active).map(|w| w.focus);
+            let was = s.shown.and_then(|p| s.windows.iter().position(|w| w.root.contains(p)));
+            if was != Some(s.active)
+                && let Some(w) = was.and_then(|at| s.windows.get_mut(at))
+            {
+                w.left = Some(Instant::now());
+            }
+            s.shown = now;
+            if let Some(w) = s.windows.get_mut(s.active) {
+                w.marks = 0;
+            }
+        }
+        let panes = &self.panes;
+        let recorded = |w: &Window| w.root.panes().into_iter().filter(|id| panes.get(id).is_some_and(|p| p.rec.is_some())).collect::<Vec<_>>();
+        for c in self.clients.values_mut().filter(|c| c.attached && c.level >= LEVEL_MARKS) {
+            let Some(s) = self.sessions.iter().find(|s| s.id == c.session) else { continue };
+            let mut now = Marks::default();
+            for w in &s.windows {
+                let recorded = recorded(w);
+                let marks = w.marks | if w.sync { MARK_SYNC } else { 0 } | if recorded.is_empty() { 0 } else { MARK_REC };
+                if marks != 0 {
+                    now.0.push((w.index, marks));
+                }
+                now.1.extend(recorded.into_iter().map(|id| (id, MARK_REC)));
+            }
+            if now != c.marks {
+                c.marks = now.clone();
+                let _ = c.tx.send(S2C::Marks { tabs: now.0, panes: now.1 });
+            }
+        }
+    }
+
+    /// The panes that take what is typed: the focused one, and where the
+    /// tab says so every other one of it that runs. Not one that is gone
+    /// (a line's end would start it again) or still signing in (the keys
+    /// would be its password).
+    fn typing_into(&self) -> Vec<PaneId> {
+        let s = &self.sessions[self.cur];
+        let Some(w) = s.windows.get(s.active) else { return Vec::new() };
+        if !w.sync {
+            return vec![w.focus];
+        }
+        let runs = |id: &PaneId| self.panes.get(id).is_some_and(|p| matches!(p.stage, Stage::Local | Stage::Ssh | Stage::Agent));
+        w.root.panes().into_iter().filter(|id| *id == w.focus || runs(id)).collect()
+    }
+
+    /// Type a copy that was kept, as a terminal pastes: the ends of lines
+    /// as the Enter key, nothing that is not text, and marked as pasted
+    /// for a program that asked for that.
+    fn paste(&mut self, text: &str) {
+        let clean: String = text
+            .replace("\r\n", "\r")
+            .chars()
+            .map(|c| if c == '\n' { '\r' } else { c })
+            .filter(|c| matches!(c, '\t' | '\r') || !c.is_control())
+            .collect();
+        for id in self.typing_into() {
+            let marked = self.panes.get(&id).is_some_and(|p| p.term.bracketed_paste());
+            let bytes = if marked { format!("\x1b[200~{clean}\x1b[201~") } else { clean.clone() };
+            self.pane_input(id, bytes.as_bytes());
+        }
+    }
+
+    fn buffers_msg(&self) -> S2C {
+        let info = |(id, text): &(u64, String)| BufInfo {
+            id: *id,
+            chars: text.chars().count() as u64,
+            preview: text.chars().take(200).map(|c| if c.is_control() { ' ' } else { c }).collect(),
+        };
+        S2C::Buffers(self.buffers.iter().map(info).collect())
+    }
+
+    /// Start writing down what a pane prints, or stop. With `toggle`,
+    /// asked for with no more said: whichever it is not doing. Whether it
+    /// was started, and the file.
+    fn record(&mut self, id: PaneId, text: bool, file: Option<String>, stop: bool, toggle: bool) -> Result<(bool, String)> {
+        let place = self.sessions.iter().find_map(|s| Some((s.name.clone(), s.windows.iter().find(|w| w.root.contains(id))?.index)));
+        let (Some(p), Some((session, tab))) = (self.panes.get_mut(&id), place) else { fail!("control.no_pane", pane = id) };
+        if stop || (toggle && file.is_none() && !text && p.rec.is_some()) {
+            let Some(rec) = p.rec.take() else { fail!("record.not_recording") };
+            return Ok((false, rec.path.display().to_string()));
+        }
+        if let Some(rec) = &p.rec {
+            fail!("record.already", path = rec.path.display());
+        }
+        let rec = Recorder::start(file.map(PathBuf::from), (&session, tab, id), text, p.term.size(), p.term.picture())?;
+        let path = rec.path.display().to_string();
+        p.rec = Some(rec);
+        Ok((true, path))
+    }
+
+    /// A recording could not go on: it is over, and that is said to who
+    /// looks at the pane's session.
+    fn record_over(&mut self, id: PaneId, why: String) {
+        let Some(rec) = self.panes.get_mut(&id).and_then(|p| p.rec.take()) else { return };
+        let said = msg!("record.over", path = rec.path.display(), reason = why);
+        // Not waited for: the server never waits for the disk.
+        rec.abandon();
+        let sid = self.session_of(id).map(|i| self.sessions[i].id);
+        for c in self.clients.values().filter(|c| c.attached && Some(c.session) == sid) {
+            let _ = c.tx.send(S2C::Message(said.clone()));
+        }
+        self.marks();
+    }
+
+    /// The tabs of the current session, their splits and where their
+    /// panes are, written down under a name. Where.
+    fn save_layout(&mut self, name: &str) -> Result<PathBuf> {
+        use crate::layouts::{Layout, PaneSpec, Tab, Tree};
+        fn tree(node: &Node, ids: &[PaneId]) -> Tree {
+            match node {
+                Node::Leaf(id) => Tree::Pane { pane: ids.iter().position(|i| i == id).unwrap_or(0) },
+                Node::Split { horizontal, ratio, a, b } => Tree::Split {
+                    horizontal: *horizontal,
+                    ratio: ((f64::from(*ratio) * 1000.0).round() / 1000.0).clamp(0.05, 0.95),
+                    a: Box::new(tree(a, ids)),
+                    b: Box::new(tree(b, ids)),
+                },
+            }
+        }
+        let mut layout = Layout::default();
+        for w in &self.sessions[self.cur].windows {
+            let ids: Vec<PaneId> = w.root.panes().into_iter().filter(|id| self.panes.contains_key(id)).collect();
+            let Some(root) = w.root.filter(&|id| ids.contains(&id)) else { continue };
+            let spec = |id: &PaneId| {
+                let p = &self.panes[id];
+                PaneSpec {
+                    target: p.route.0.join(">"),
+                    cwd: p.cwd.clone().filter(|_| p.route.is_local()),
+                    // Not the editor of the settings: that is not a
+                    // program someone asked to have in a layout.
+                    command: p.argv.clone().filter(|_| p.route.is_local() && !self.editing.contains(id)),
+                }
+            };
+            layout.tab.push(Tab {
+                name: w.name.clone(),
+                focus: ids.iter().position(|id| *id == w.focus).unwrap_or(0),
+                pane: ids.iter().map(spec).collect(),
+                split: (ids.len() > 1).then(|| tree(&root, &ids)),
+            });
+        }
+        crate::layouts::save(name, &layout)
+    }
+
+    /// A new session as a layout says: named after it, with a number
+    /// after that if there is one of that name. It becomes the current one.
+    fn load_layout(&mut self, name: &str) -> Result<u64> {
+        use crate::layouts::Tree;
+        fn node(tree: &Tree, ids: &[PaneId]) -> Node {
+            match tree {
+                Tree::Pane { pane } => Node::Leaf(ids[*pane]),
+                Tree::Split { horizontal, ratio, a, b } => {
+                    Node::Split { horizontal: *horizontal, ratio: *ratio as f32, a: Box::new(node(a, ids)), b: Box::new(node(b, ids)) }
+                }
+            }
+        }
+        let layout = crate::layouts::load(name)?;
+        // All of it is looked at before anything is made.
+        let mut tabs = Vec::new();
+        for tab in &layout.tab {
+            let name = match &tab.name {
+                Some(n) => tab_name(n)?,
+                None => None,
+            };
+            let routes = tab.pane.iter().map(|p| Route::parse(&p.target)).collect::<Result<Vec<_>>>()?;
+            tabs.push((name, routes));
+        }
+        let session = (1..)
+            .map(|n| if n == 1 { name.to_string() } else { format!("{name}-{n}") })
+            .find(|n| self.sessions.iter().all(|s| s.name != *n))
+            .unwrap();
+        self.check_session_name(&session)?;
+        self.next_id += 1;
+        let sid = self.next_id;
+        let mut windows = Vec::new();
+        let mut made = Vec::new();
+        for (index, (tab, (name, routes))) in layout.tab.iter().zip(tabs).enumerate() {
+            let mut ids = Vec::new();
+            for (spec, route) in tab.pane.iter().zip(routes) {
+                let id = self.new_pane(route);
+                let p = self.panes.get_mut(&id).unwrap();
+                (p.cwd, p.argv) = (spec.cwd.clone(), spec.command.clone());
+                ids.push(id);
+            }
+            let root = match &tab.split {
+                Some(tree) => node(tree, &ids),
+                None => Node::preset("even-horizontal", &ids).unwrap(),
+            };
+            windows.push(Window {
+                index,
+                name,
+                root,
+                focus: ids[tab.focus],
+                last_focus: None,
+                zoomed: false,
+                layout: LAYOUTS.len() - 1,
+                marks: 0,
+                left: Some(Instant::now()),
+                sync: false,
+            });
+            made.extend(ids);
+        }
+        self.sessions.push(Session { id: sid, name: session, windows, active: 0, last_active: None, outside: false, shown: None });
+        self.cur = self.sessions.len() - 1;
+        self.started = true;
+        self.layout();
+        for id in made {
+            self.start_pane(id);
+        }
+        Ok(sid)
+    }
+
+    /// A pane printed something, and perhaps rang the bell: news of its
+    /// tab, if that is not the one its session shows.
+    fn mark(&mut self, id: PaneId, bell: bool) {
+        let Some(s) = self.sessions.iter_mut().find(|s| s.windows.iter().any(|w| w.root.contains(id))) else { return };
+        let active = s.active;
+        let Some((at, w)) = s.windows.iter_mut().enumerate().find(|(_, w)| w.root.contains(id)) else { return };
+        let add = if bell { MARK_OUTPUT | MARK_BELL } else { MARK_OUTPUT };
+        if at == active || w.marks & add == add || (!bell && w.left.is_some_and(|t| t.elapsed() < QUIET_AFTER_LEAVING)) {
+            return;
+        }
+        w.marks |= add;
+        self.marks();
     }
 
     /// Write down the sessions, their tabs and their panes.
@@ -1067,6 +1403,13 @@ impl Server {
                         outside: ids.iter().copied().filter(|id| pane(id).outside).collect(),
                         held: Some(ids.iter().copied().filter(|id| pane(id).agent_spawned).collect()),
                         cwd: ids.iter().filter_map(|id| Some((*id, pane(id).cwd.clone()?))).collect(),
+                        // Not of another file than the usual one: the
+                        // next server reads the usual one.
+                        editing: ids.iter().copied().filter(|id| self.editing.contains(id) && crate::config::other_path().is_none()).collect(),
+                        recording: ids
+                            .iter()
+                            .filter_map(|id| pane(id).rec.as_ref().map(|r| (*id, r.path.to_string_lossy().into_owned(), r.text, r.began)))
+                            .collect(),
                     })
                 })
                 .collect();
@@ -1126,6 +1469,21 @@ impl Server {
                     (p.agent_spawned, p.agent_live) = (held, held && !p.route.is_local());
                     p.outside = w.outside.contains(id);
                     p.cwd = w.cwd.iter().find(|(i, _)| i == id).map(|(_, d)| d.clone()).filter(|_| p.route.is_local());
+                    // The file of the settings is still open in it: what
+                    // is saved there still counts. (Only where the editor
+                    // itself is still there: a new shell is not one.)
+                    if w.editing.contains(id) && held && p.route.is_local() {
+                        self.editing.insert(*id);
+                    }
+                    let p = self.panes.get_mut(id).unwrap();
+                    // A recording goes on in its file, from a screen
+                    // that is drawn anew: the cast is right after the gap.
+                    if let Some((_, path, text, began)) = w.recording.iter().find(|r| r.0 == *id) {
+                        p.rec = Recorder::resume(PathBuf::from(path), *text, *began).ok();
+                        if let Some(rec) = &p.rec {
+                            let _ = rec.screen(p.term.picture());
+                        }
+                    }
                     ids.push(*id);
                 }
                 let focus = if panes.contains(&w.focus) { w.focus } else { panes[0] };
@@ -1137,6 +1495,10 @@ impl Server {
                     last_focus: None,
                     zoomed: false,
                     layout: LAYOUTS.len() - 1,
+                    marks: 0,
+                    // What the shells say as they come back is not news.
+                    left: Some(Instant::now()),
+                    sync: false,
                 });
             }
             if !windows.is_empty() {
@@ -1144,13 +1506,17 @@ impl Server {
                 self.next_id += 1;
                 let active = windows.iter().position(|w| Some(w.index) == ss.active).unwrap_or(0);
                 let last_active = ss.last_active.filter(|l| windows.iter().any(|w| w.index == *l) && Some(*l) != ss.active);
-                self.sessions.push(Session { id: self.next_id, name: ss.name, windows, active, last_active, outside: ss.outside });
+                self.sessions.push(Session { id: self.next_id, name: ss.name, windows, active, last_active, outside: ss.outside, shown: None });
             }
         }
         self.next_id = ids.iter().copied().max().unwrap_or(0).max(self.next_id);
         self.started = !self.sessions.is_empty();
         for id in ids {
             self.start_pane(id);
+        }
+        if !self.editing.is_empty() {
+            self.config_seen = config_stat();
+            self.watch_config();
         }
     }
 
@@ -1238,6 +1604,7 @@ impl Server {
                 laid: false,
                 argv: None,
                 env: Vec::new(),
+                rec: None,
             },
         );
         id
@@ -1251,7 +1618,18 @@ impl Server {
         }
         self.sessions[self.cur].windows.insert(
             pos,
-            Window { index, name: None, root: Node::Leaf(pane), focus: pane, last_focus: None, zoomed: false, layout: LAYOUTS.len() - 1 },
+            Window {
+                index,
+                name: None,
+                root: Node::Leaf(pane),
+                focus: pane,
+                last_focus: None,
+                zoomed: false,
+                layout: LAYOUTS.len() - 1,
+                marks: 0,
+                left: None,
+                sync: false,
+            },
         );
         self.sessions[self.cur].active = pos;
         self.started = true;
@@ -1414,6 +1792,9 @@ impl Server {
             p.title = None;
             let mut env = pane_env(&self.socket, id);
             env.extend(p.env.iter().cloned());
+            // As the settings are now, not as they were when the holder
+            // was started.
+            env.push((SCROLLBACK_ENV.to_string(), self.cfg.scrollback.to_string()));
             PaneReq::SpawnWith { id, rows, cols, argv: p.argv.clone().unwrap_or_default(), env, cwd: p.cwd.clone() }
         };
         p.agent_spawned = true;
@@ -1543,6 +1924,8 @@ impl Server {
         };
         p.out_bytes += data.len() as u64;
         let out = p.term.feed(data);
+        let bell = out.bell;
+        let failed = p.rec.as_ref().and_then(|r| r.output(data).err());
         if !out.replies.is_empty()
             && let Some(pty) = &p.pty
         {
@@ -1560,6 +1943,10 @@ impl Server {
         for req in out.requests {
             self.request(id, req);
         }
+        if let Some(why) = failed {
+            self.record_over(id, why);
+        }
+        self.mark(id, bell);
     }
 
     /// A pane's program gave its terminal a title, or took it away. The
@@ -1678,6 +2065,9 @@ impl Server {
                 // The agent already answered queries and reports requests itself.
                 p.out_bytes += data.len() as u64;
                 let out = p.term.feed(&data);
+                if let Some(why) = p.rec.as_ref().and_then(|r| r.output(&data).err()) {
+                    self.record_over(id, why);
+                }
                 self.to_viewers(id, S2C::Output { pane: id, data });
                 if let Some(title) = out.title {
                     self.pane_title(id, title);
@@ -1687,6 +2077,7 @@ impl Server {
                 {
                     self.to_viewers(id, m);
                 }
+                self.mark(id, out.bell);
             }
             PaneEvt::Snapshot { id, rows, cols, data } => {
                 let Some(p) = self.panes.get_mut(&id).filter(|p| p.stage == Stage::Agent) else {
@@ -1697,6 +2088,10 @@ impl Server {
                 let p = self.panes.get_mut(&id).unwrap();
                 p.term = fresh;
                 p.term.feed(&data);
+                // A cast goes on from this screen.
+                if let Some(rec) = &p.rec {
+                    let _ = rec.screen(p.term.picture());
+                }
                 p.agent_live = true;
                 let said = p.said.take();
                 self.to_viewers(id, S2C::Snapshot { pane: id, rows, cols, data });
@@ -1733,6 +2128,8 @@ impl Server {
                         // machine was restarted, say): a new shell, where
                         // the old one was, and that said.
                         p.said = Some(msg!("pane.program_gone"));
+                        // A new shell is not the editor of the settings.
+                        self.editing.remove(&id);
                         self.start_local(id);
                     } else {
                         self.die(id, &msg!("pane.session_gone"));
@@ -1764,6 +2161,10 @@ impl Server {
             // then, and that is said in them.
             self.hold_off = true;
             for id in ids {
+                // A shell started in its place is not the editor.
+                if self.panes[&id].argv.is_none() {
+                    self.editing.remove(&id);
+                }
                 self.start_local(id);
                 self.note(id, &msg!("pane.not_held"));
             }
@@ -2217,6 +2618,39 @@ impl Server {
                 w.layout = idx;
                 w.zoomed = false;
             }
+            Command::SyncPanes(on) => {
+                let w = self.win();
+                w.sync = on.unwrap_or(!w.sync);
+                let said = if w.sync { msg!("server.sync_on") } else { msg!("server.sync_off") };
+                self.send(client, S2C::Message(said));
+            }
+            Command::SaveLayout(name) => {
+                let path = self.save_layout(&name)?;
+                self.send(client, S2C::Message(msg!("layout.saved", path = path.display())));
+            }
+            Command::LoadLayout(name) => {
+                let sid = self.load_layout(&name)?;
+                if let Some(c) = self.clients.get_mut(&client) {
+                    c.session = sid;
+                }
+            }
+            Command::PasteBuffer(id) => {
+                let found = match id {
+                    None => self.buffers.front(),
+                    Some(id) => self.buffers.iter().find(|(i, _)| *i == id),
+                };
+                let text = found.map(|(_, t)| t.clone()).ok_or_else(|| err!("server.no_buffer"))?;
+                self.paste(&text);
+            }
+            Command::ChooseBuffer => self.send(client, self.buffers_msg()),
+            Command::DeleteBuffer(id) => {
+                self.buffers.retain(|(i, _)| *i != id);
+                self.send(client, self.buffers_msg());
+            }
+            Command::Record { text, file, stop } => {
+                let (started, path) = self.record(focus, text, file, stop, true)?;
+                self.send(client, S2C::Message(if started { msg!("record.started", path = path) } else { msg!("record.stopped", path = path) }));
+            }
             other => fail!("server.not_server_command", command = format!("{other:?}")),
         }
         Ok(())
@@ -2227,7 +2661,8 @@ impl Server {
     /// Read the settings again, and have every client do so. As they were
     /// if the file is not one that can be read.
     fn reload_config(&mut self) -> Result<()> {
-        let cfg = Config::load()?;
+        // With why, on one line: it is said on a bar.
+        let cfg = Config::load().map_err(|e| anyhow::anyhow!("{}", format!("{e:#}").split_whitespace().collect::<Vec<_>>().join(" ")))?;
         self.ssh = Ssh::new(&cfg, &self.runtime);
         self.cfg = cfg;
         self.config_seen = config_stat();
@@ -2243,6 +2678,12 @@ impl Server {
     fn load_config(&mut self, path: Option<String>) -> Result<String> {
         if let Some(p) = path.as_deref().filter(|p| !Path::new(p).is_absolute() || !Path::new(p).is_file()) {
             fail!("config.no_file", path = p);
+        }
+        // Not from under an editor: what it saves would go to the file
+        // that is no longer read.
+        self.editing.retain(|id| self.panes.contains_key(id));
+        if !self.editing.is_empty() {
+            fail!("config.being_edited");
         }
         // As it was, if the file is not one that can be read.
         let before = crate::config::other_path();

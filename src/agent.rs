@@ -199,6 +199,12 @@ impl Agent {
 
     /// A pane that is not there yet: a shell, in a terminal of this size.
     fn spawn(&mut self, key: &Key, rows: u16, cols: u16, argv: &[String], env: &[(String, String)], cwd: Option<&str>) -> bool {
+        // How much of what scrolls off is kept, if the server said: that
+        // is for this holder, not for the program.
+        let scrollback = env.iter().rev().find(|(k, _)| k == SCROLLBACK_ENV).and_then(|(_, v)| v.parse::<usize>().ok());
+        let scrollback = scrollback.map_or(self.scrollback, |n| n.min(crate::config::MAX_SCROLLBACK));
+        let env: Vec<(String, String)> = env.iter().filter(|(k, _)| k != SCROLLBACK_ENV).cloned().collect();
+        let env = &env[..];
         let (otx, etx, okey, ekey) = (self.tx.clone(), self.tx.clone(), key.clone(), key.clone());
         self.serial += 1;
         let serial = self.serial;
@@ -218,7 +224,7 @@ impl Agent {
         );
         match pty {
             Ok(pty) => {
-                let mut term = Term::new(rows, cols, self.scrollback);
+                let mut term = Term::new(rows, cols, scrollback);
                 term.set_kitty_ok(self.kitty.get(&key.0).copied().unwrap_or(false));
                 self.panes.insert(key.clone(), APane { term, pty, serial, cwd: None });
                 true

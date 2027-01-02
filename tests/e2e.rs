@@ -59,7 +59,12 @@ impl Env {
     }
 
     fn command(&self, args: &[&str]) -> CommandBuilder {
-        let mut cmd = CommandBuilder::new(BIN);
+        self.command_of(BIN, args)
+    }
+
+    /// The same, of another peermux than the one under test.
+    fn command_of(&self, bin: &str, args: &[&str]) -> CommandBuilder {
+        let mut cmd = CommandBuilder::new(bin);
         cmd.args(args);
         cmd.env_clear();
         let bin_dir = PathBuf::from(BIN).parent().unwrap().to_path_buf();
@@ -1859,7 +1864,7 @@ fn list_keys() {
     c.wait_for("before-2");
     c.send(&format!("{PREFIX}?"));
     c.wait("the key list", |t| {
-        t.contains("Keys after the prefix (C-b)") && t.contains("break-pane") && t.contains("swap-window -L") && t.contains("rows 1–22 of")
+        t.contains("Keys after the prefix (C-b)") && t.contains("break-pane") && t.contains("copy-mode -s") && t.contains("rows 1–22 of")
     });
     assert!(!c.text().contains("before-2"), "{}", c.text());
     // Every binding can be read in full, a page at a time.
@@ -2366,7 +2371,7 @@ fn the_settings_are_changed_inside_and_read_again() {
     c.wait("the settings again", |t| t.contains("[general]") && !t.contains("Keys in the settings"));
     // A switch is turned; nothing happens to the file or the screen until
     // it is saved, and leaving asks first.
-    c.send("jjjjjjj ");
+    c.send("jjjjjjjjj ");
     c.wait("hints off, in the list only", |t| {
         t.lines().any(|l| l.contains("* hints") && l.contains("off")) && t.contains("not saved") && bar(t).contains("s save")
     });
@@ -2512,6 +2517,137 @@ fn tabs_are_numbered_again_without_gaps() {
     c.wait("from 0 again", |t| t.contains("0 sh ") && t.contains("2 sh ") && !t.contains("3 sh "));
     c.send(&format!("{PREFIX}:renumber-windows -t nowhere\r"));
     c.wait_for("nowhere");
+}
+
+#[test]
+fn copy_mode_finds_what_was_printed() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.send("for i in $(seq 1 60); do echo row-$i-end; done\r");
+    c.wait_for("row-60-end");
+    // Asked for from outside copy mode: typed on the status line, and
+    // what is found is brought into view with the cursor on it.
+    c.send(&format!("{PREFIX}/"));
+    c.wait("asking", |t| t.lines().last().is_some_and(|l| l.starts_with(" / ")));
+    c.send("ROW-7-");
+    c.wait("typed", |t| t.lines().last().is_some_and(|l| l.starts_with(" /  ROW-7-")));
+    c.send("\r");
+    c.wait_for("is not there");
+    c.send("/row-7-\r");
+    c.wait_for("row-7-end");
+    c.send("v$y");
+    c.wait_for("copied 9 characters");
+    c.wait_raw("\x1b]52;c;cm93LTctZW5k\x07");
+}
+
+#[test]
+fn a_tab_not_shown_says_what_happened_in_it() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // Printed while another tab is shown: said on the tab, until it is looked at.
+    c.send("sleep 3; echo done-here\r");
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("+0 sh ▸1 sh ");
+    c.send(&format!("{PREFIX}0"));
+    c.wait_for("▸0 sh ·1 sh ");
+    c.wait_for("done-here");
+    // A bell is said louder than that.
+    c.send("sleep 3; printf '\\a'\r");
+    c.send(&format!("{PREFIX}1"));
+    c.wait_for("!0 sh ▸1 sh ");
+    c.send(&format!("{PREFIX}0"));
+    c.wait_for("▸0 sh ·1 sh ");
+    // Not where the settings say not to.
+    std::fs::write(env.dir.join("config.toml"), "activity = false\n").unwrap();
+    c.send(&format!("{PREFIX}:reload-config\r"));
+    c.wait_for("read again");
+    c.send("sleep 3; echo once-more\r");
+    c.send(&format!("{PREFIX}1"));
+    std::thread::sleep(std::time::Duration::from_secs(5));
+    c.wait_for("·0 sh ▸1 sh ");
+}
+
+#[test]
+fn colours_follow_the_settings() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // The session's name is on the accent colour, whatever that is now.
+    std::fs::write(env.dir.join("config.toml"), "[theme]\naccent = \"#102030\"\n").unwrap();
+    c.send(&format!("{PREFIX}:reload-config\r"));
+    c.wait_raw(";2;16;32;48");
+    // One that is no colour is said, and changes nothing.
+    std::fs::write(env.dir.join("config.toml"), "[theme]\naccent = \"mauve\"\n").unwrap();
+    c.send(&format!("{PREFIX}:reload-config\r"));
+    c.wait_for("mauve");
+}
+
+#[test]
+fn shells_complete_sessions_and_targets() {
+    let env = Env::new("");
+    let c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    assert!(env.output(&["alias", "add", "work", "alpha>db"]).contains("saved +work"));
+    // What the scripts ask for: a word to a line.
+    assert_eq!(env.output(&["complete-words", "sessions"]), "0\n");
+    assert!(env.output(&["complete-words", "targets"]).lines().any(|l| l == "+work"));
+    // Asking starts no server.
+    let idle = Env::new("");
+    assert_eq!(idle.output(&["complete-words", "sessions"]), "");
+    assert_eq!(std::fs::read_dir(idle.dir.join("rt")).unwrap().count(), 0);
+    assert!(env.output(&["man"]).contains(".TH peermux"));
+
+    // Each shell takes its script, and asks peermux where it should.
+    let file = |shell: &str| {
+        let script = env.output(&["completions", shell]);
+        // What is peermux's own business is not offered.
+        assert!(script.contains("complete-words") && script.contains("restart-server"), "{shell}: {script}");
+        for own in ["peermux,agent)", "(agent)", "-a \"agent\"", "peermux,server)", "(server)", "-a \"server\""] {
+            assert!(!script.contains(own), "{shell}: {own}");
+        }
+        let path = env.dir.join(format!("peermux.{shell}"));
+        std::fs::write(&path, script).unwrap();
+        path
+    };
+    let run = |shell: &str, args: &[&str]| {
+        let bin_dir = PathBuf::from(BIN).parent().unwrap().to_path_buf();
+        let out = std::process::Command::new(shell)
+            .args(args)
+            .arg(file(shell))
+            .arg(env.dir.join("zcompdump"))
+            .env_clear()
+            .env("PATH", format!("{}:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin", bin_dir.display()))
+            .env("HOME", env.dir.join("home"))
+            .env("PEERMUX_RUNTIME_DIR", env.dir.join("rt"))
+            .env("PEERMUX_CONFIG", env.dir.join("config.toml"))
+            .env("PEERMUX_STATE_DIR", env.dir.join("state"))
+            .output();
+        match out {
+            Ok(out) => Some(format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))),
+            Err(_) => {
+                eprintln!("no {shell} here: its script was made, not tried");
+                None
+            }
+        }
+    };
+    let bash = r#"source "$1" || exit 1
+        COMP_WORDS=(peermux attach -t ""); COMP_CWORD=3; _peermux_words peermux "" -t; printf '%s\n' "${COMPREPLY[@]}"
+        COMP_WORDS=(peermux open +w); COMP_CWORD=2; _peermux_words peermux +w open; printf '%s\n' "${COMPREPLY[@]}"
+        COMP_WORDS=(peermux open --absolute ""); COMP_CWORD=3; _peermux_words peermux "" --absolute; printf '%s\n' "${COMPREPLY[@]}" | grep -c '^+work$'
+        COMP_WORDS=(peermux run +work ""); COMP_CWORD=3; _peermux_words peermux "" +work; printf '%s\n' "${COMPREPLY[@]}" | grep -c '^+work$'
+        COMP_WORDS=(peermux -L nowhere attach -t ""); COMP_CWORD=5; _peermux_words peermux "" -t; echo "${#COMPREPLY[@]}"
+        COMP_WORDS=(peermux rest); COMP_CWORD=1; _peermux_words peermux rest peermux; printf '%s\n' "${COMPREPLY[@]}"
+        COMP_WORDS=(peermux comp); COMP_CWORD=1; _peermux_words peermux comp peermux; printf '%s\n' "${COMPREPLY[@]}""#;
+    assert_eq!(run("bash", &["-c", bash, "bash"]).as_deref().map(str::trim), Some("0\n+work\n1\n0\n0\nrestart-server\ncompletions"));
+    let zsh = r#"autoload -Uz compinit && compinit -u -d "$2" && source "$1" && print -r -- $_comps[peermux]"#;
+    if let Some(said) = run("zsh", &["-f", "-c", zsh, "zsh"]) {
+        assert_eq!(said.trim(), "_peermux_words");
+    }
+    if let Some(said) = run("fish", &["--no-config", "-c", "source $argv[1]; complete -C 'peermux attach -t '; complete -C 'peermux open +w'"]) {
+        assert!(said.lines().any(|l| l.split('\t').next() == Some("0")) && said.lines().any(|l| l.starts_with("+work")), "{said}");
+    }
 }
 
 #[test]
@@ -2949,4 +3085,515 @@ fn real_agent() {
 
     c.send(&format!("{PREFIX}:kill-server\r"));
     c.wait_exit();
+}
+
+#[test]
+fn typing_goes_into_every_pane_of_a_tab_when_asked() {
+    let env = Env::new("[ssh]\nreconnect = false\n");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // A second pane, on another host.
+    c.send(&format!("{PREFIX}:split-window -h plain\r"));
+    c.wait_for("plain password:");
+    c.send("secret\r");
+    c.wait_for("plain ● ssh");
+    c.send(&format!("{PREFIX}\x1b[D"));
+    c.wait("the first pane again", |t| !t.lines().last().unwrap_or("").contains("plain"));
+    c.send(&format!("{PREFIX}:sync-panes\r"));
+    c.wait_for("goes into every pane");
+    c.send("echo both-$((20+3))\r");
+    c.wait("in both", |t| t.matches("both-23").count() == 2);
+    // Said on the bar for as long as it is so.
+    c.wait("the chip", |t| t.lines().last().is_some_and(|l| l.contains(" sync ")));
+    // A pane that is gone is not started again by an Enter meant for the others.
+    let pid = env.read_when_written("ssh/shell.plain.pid");
+    std::fs::remove_file(env.dir.join("ssh/master.plain")).unwrap();
+    std::process::Command::new("kill").args(["-9", pid.trim()]).status().unwrap();
+    c.wait_for("connection lost");
+    let asked = c.text().matches("plain password:").count();
+    c.send("echo alone-$((30+3))\r");
+    c.wait("in the one that runs", |t| t.matches("alone-33").count() == 1);
+    std::thread::sleep(Duration::from_millis(1500));
+    let t = c.text();
+    assert!(t.matches("plain password:").count() == asked && t.matches("alone-33").count() == 1, "{t}");
+    // Off again: one pane.
+    c.send(&format!("{PREFIX}:sync-panes off\r"));
+    c.wait_for("goes into one pane again");
+    c.send("echo done\r");
+    c.wait("no chip", |t| t.lines().last().is_some_and(|l| !l.contains(" sync ")));
+}
+
+#[test]
+fn a_layout_is_saved_and_opened_again() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // A tab with a name and a split, its first pane in a directory of
+    // its own; and a second tab.
+    c.send("mkdir -p sub && cd sub && echo there-$((1+1))\r");
+    c.wait_for("there-2");
+    c.send(&format!("{PREFIX}:rename-window work\r"));
+    c.wait_for("▸0 work ");
+    c.send(&format!("{PREFIX}\""));
+    c.wait("split", |t| t.contains('─'));
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("·0 work ▸1 sh ");
+    // Saved, once the directory is known.
+    let file = env.dir.join("layouts/dev.toml");
+    let end = Instant::now() + Duration::from_secs(15);
+    loop {
+        c.send(&format!("{PREFIX}:save-layout dev\r"));
+        c.wait_for("layout saved");
+        let text = std::fs::read_to_string(&file).unwrap();
+        if text.contains("/sub\"") {
+            assert!(text.contains("name = \"work\"") && text.contains("ratio = 0.5") && text.matches("[[tab]]").count() == 2, "{text}");
+            break;
+        }
+        assert!(Instant::now() < end, "{text}");
+        std::thread::sleep(Duration::from_millis(300));
+        c.send("\r");
+    }
+    assert_eq!(env.output(&["layout"]).trim(), "dev");
+    // A name that is not one, and one that is not there.
+    c.send(&format!("{PREFIX}:load-layout ../dev\r"));
+    c.wait_for("letters, digits");
+    c.send(&format!("{PREFIX}:load-layout nope\r"));
+    c.wait_for("there is no layout nope");
+    // Opened as a session of its own, beside the one it was made from.
+    c.send(&format!("{PREFIX}:load-layout dev\r"));
+    c.wait("the new session", |t| t.lines().last().is_some_and(|l| l.starts_with(" dev ") && l.contains("▸0 work ") && l.contains("1 sh ")));
+    c.wait("its split", |t| t.contains('─'));
+    c.send(&format!("{PREFIX}\x1b[A"));
+    c.send("pwd\r");
+    c.wait("the directory", |t| t.lines().any(|l| l.trim_end().ends_with("/sub")));
+    assert!(env.output(&["ls"]).contains("dev: 2 tabs"), "{}", env.output(&["ls"]));
+    // Once more: under another name, as that one is taken.
+    c.send(&format!("{PREFIX}:load-layout dev\r"));
+    c.wait("the next session", |t| t.lines().last().is_some_and(|l| l.starts_with(" dev-2 ")));
+    // One written by hand, with a program in its pane.
+    std::fs::write(
+        env.dir.join("layouts/made.toml"),
+        "[[tab]]\nname = \"made\"\n[[tab.pane]]\ncommand = [\"/bin/sh\", \"-c\", \"echo made-$((40+2)); exec /bin/sh\"]\n",
+    )
+    .unwrap();
+    c.send(&format!("{PREFIX}:load-layout made\r"));
+    c.wait_for("made-42");
+    c.wait("its session", |t| t.lines().last().is_some_and(|l| l.starts_with(" made ") && l.contains("▸0 made ")));
+    // One that does not hold together opens nothing.
+    std::fs::write(env.dir.join("layouts/bad.toml"), "[[tab]]\nfocus = 3\n[[tab.pane]]\n").unwrap();
+    c.send(&format!("{PREFIX}:load-layout bad\r"));
+    c.wait_for("of the layout do not fit");
+    assert!(!env.output(&["ls"]).contains("bad"), "{}", env.output(&["ls"]));
+}
+
+#[test]
+fn what_was_copied_is_kept_and_pasted_again() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    // Nothing yet.
+    c.send(&format!("{PREFIX}]"));
+    c.wait_for("no such copy");
+    c.send(&format!("{PREFIX}="));
+    c.wait_for("nothing was copied yet");
+    c.send("echo first-word; echo second-word\r");
+    c.wait("printed", |t| t.lines().any(|l| l.trim_end() == "second-word"));
+    for (word, count) in [("first-word", 10), ("second-word", 11)] {
+        c.send(&format!("{PREFIX}/{word}\r"));
+        c.send("v$y");
+        c.wait_for(&format!("copied {count} characters"));
+    }
+    // The newest, with one key.
+    c.send("echo got-");
+    c.send(&format!("{PREFIX}]"));
+    c.send("\r");
+    c.wait("the newest", |t| t.lines().any(|l| l.trim_end() == "got-second-word"));
+    // An older one, from the list.
+    c.send("echo old-");
+    c.send(&format!("{PREFIX}="));
+    c.wait_for("Copies kept");
+    c.wait("both listed", |t| t.contains("11 characters") && t.contains("10 characters"));
+    c.send("j\r");
+    c.send("\r");
+    c.wait("the older", |t| t.lines().any(|l| l.trim_end() == "old-first-word"));
+    // Dropped from the list, one by one.
+    c.send(&format!("{PREFIX}="));
+    c.wait_for("Copies kept");
+    c.send("d");
+    c.wait("one left", |t| !t.contains("11 characters") && t.contains("10 characters"));
+    c.send("d");
+    c.wait_for("nothing was copied yet");
+}
+
+#[test]
+fn what_a_pane_prints_is_recorded() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let read = |p: &std::path::Path| std::fs::read_to_string(p).unwrap();
+    // As a cast, in a file the server names.
+    c.send(&format!("{PREFIX}:record\r"));
+    c.wait_for("recording to");
+    c.send("stty -echo; read x; stty echo; echo shown-$((1+1))\r");
+    // Once the shell no longer shows what is typed: before that, the
+    // terminal itself prints it.
+    c.wait_for("echo shown-$((1+1))");
+    std::thread::sleep(Duration::from_millis(1000));
+    c.send("hidden-word\r");
+    c.wait_for("shown-2");
+    c.wait("said on the bar", |t| t.lines().last().is_some_and(|l| l.contains(" rec ")));
+    // Said on its tab while another is shown.
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("●0 sh ▸1 sh ");
+    c.send(&format!("{PREFIX}0"));
+    c.wait_for("▸0 sh ");
+    c.send(&format!("{PREFIX}:record\r"));
+    c.wait_for("recording stopped");
+    let folder = env.dir.join("state/recordings");
+    let casts: Vec<_> = std::fs::read_dir(&folder).unwrap().map(|e| e.unwrap().path()).collect();
+    assert_eq!((casts.len(), mode(&folder)), (1, 0o700), "{casts:?}");
+    let cast = read(&casts[0]);
+    assert!(casts[0].extension().is_some_and(|e| e == "cast") && mode(&casts[0]) == 0o600, "{casts:?}");
+    assert!(cast.starts_with("{\"") && cast.contains("\"version\":2") && cast.contains("shown-2"), "{cast}");
+    // What was typed is not in it, only what was printed.
+    assert!(!cast.contains("hidden-word"), "{cast}");
+    c.send("x\r");
+    c.wait("no longer", |t| t.lines().last().is_some_and(|l| !l.contains(" rec ")));
+    // As text, in a file that is named; not over one that is there.
+    let log = env.dir.join("log.txt");
+    c.send(&format!("{PREFIX}:record --text {}\r", log.display()));
+    c.wait_for("recording to");
+    c.send("printf '\\033[31mline-%s\\033[m\\n' $((3+4))\r");
+    c.wait_for("line-7");
+    c.send(&format!("{PREFIX}:record --stop\r"));
+    c.wait_for("recording stopped");
+    let text = read(&log);
+    assert!(text.lines().any(|l| l == "line-7") && !text.contains('\x1b') && mode(&log) == 0o600, "{text:?}");
+    c.send(&format!("{PREFIX}:record --text {}\r", log.display()));
+    c.wait_for("could not record to");
+    c.send(&format!("{PREFIX}:record --stop\r"));
+    c.wait_for("is not being recorded");
+    // A file named as it is typed is where it was typed; and the
+    // recording goes on when the server starts again.
+    c.send(&format!("{PREFIX}:record kept.cast\r"));
+    c.wait_for("recording to");
+    c.send("echo before-$((1+1))\r");
+    c.wait_for("before-2");
+    c.send(&format!("{PREFIX}:restart-server\r"));
+    c.wait_for("the server was started again");
+    c.send("echo after-$((2+2))\r");
+    c.wait_for("after-4");
+    c.wait("still said", |t| t.lines().last().is_some_and(|l| l.contains(" rec ")));
+    c.send(&format!("{PREFIX}:record --stop\r"));
+    c.wait_for("recording stopped");
+    let kept = env.dir.join("kept.cast");
+    let cast = read(&kept);
+    assert!(cast.contains("before-2") && cast.contains("after-4"), "{cast}");
+    assert!(cast.lines().skip(1).all(|l| serde_json::from_str::<(f64, String, String)>(l).is_ok()), "{cast}");
+    // Read again as text.
+    let played = env.output(&["play", "--text", &kept.to_string_lossy()]);
+    assert!(played.lines().any(|l| l.trim_end().ends_with("after-4")) && !played.contains('\x1b'), "{played:?}");
+    assert!(env.output(&["play", &log.to_string_lossy()]).contains("not a recording"));
+    // From outside: only a pane that was opened from outside.
+    let own = env.output(&["open", "--detached", "local"]);
+    let own = own.trim();
+    assert!(own.starts_with('%'), "{own}");
+    let path = env.output(&["record", "-t", own]);
+    assert!(path.trim().ends_with(".cast") && std::path::Path::new(path.trim()).exists(), "{path}");
+    assert!(env.output(&["record", "-t", own]).contains("already being recorded"));
+    assert_eq!(env.output(&["record", "-t", own, "--stop"]).trim(), path.trim());
+    let theirs = env.output(&["ls", "--json"]);
+    let tree: serde_json::Value = serde_json::from_str(&theirs).unwrap();
+    let user =
+        tree["sessions"].as_array().unwrap().iter().flat_map(|s| s["windows"].as_array().unwrap()).flat_map(|w| w["panes"].as_array().unwrap());
+    let user = user.filter(|p| !p["outside"].as_bool().unwrap()).map(|p| p["id"].as_u64().unwrap()).next().unwrap();
+    let refused = env.output(&["record", "-t", &format!("%{user}")]);
+    assert!(!refused.contains(".cast"), "{refused}");
+}
+
+#[test]
+fn the_doctor_says_how_things_are() {
+    let env = Env::new("");
+    env.touch("known.alpha");
+    // Nothing running: said, and no server is started to say it.
+    let (code, out, _) = run_plain(&env, &["doctor"]);
+    assert!(code == 0 && out.contains("no server is running") && out.contains("read well") && out.ends_with("nothing is wrong\n"), "{out}");
+    assert!(!env.dir.join("rt/default.sock").exists());
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.send(&format!("{PREFIX}:record\r"));
+    c.wait_for("recording to");
+    c.send(&format!("{PREFIX}:open alpha\r"));
+    c.wait_for("▸1 alpha ");
+    let (code, out, _) = run_plain(&env, &["doctor"]);
+    assert!(code == 0, "{out}");
+    for said in [
+        concat!("ok    peermux ", env!("CARGO_PKG_VERSION")),
+        "1 session, 2 panes, 1 client attached",
+        "hold-1.sock: holds the panes of this machine",
+        "alpha: plain ssh",
+        "peermux install alpha",
+        "is being recorded to",
+        "nothing is wrong",
+    ] {
+        assert!(out.contains(said), "{said}: {out}");
+    }
+    let (code, out, _) = run_plain(&env, &["doctor", "--json"]);
+    let json: serde_json::Value = serde_json::from_str(&out).unwrap_or_else(|e| panic!("{e}: {out}"));
+    assert!(code == 0 && json["problems"] == 0, "{out}");
+    let checks = json["checks"].as_array().unwrap();
+    assert!(checks.iter().any(|c| c["check"] == "server" && c["status"] == "ok"), "{out}");
+    assert!(checks.iter().any(|c| c["check"] == "host" && c["status"] == "note" && c["advice"].is_string()), "{out}");
+    // Settings that cannot be read: said once, with what to do, and the
+    // exit status says so too.
+    let path = env.dir.join("config.toml");
+    let good = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("scrollback = \"many\"\n{good}")).unwrap();
+    let (code, out, _) = run_plain(&env, &["doctor"]);
+    assert!(code == 1 && out.contains("cannot be used") && out.contains("edit-config -f") && out.ends_with("1 thing is wrong\n"), "{out}");
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(run_plain(&env, &["doctor"]).0, 0);
+    assert_eq!(run_plain(&env, &["kill-server"]).0, 0);
+}
+
+#[test]
+fn the_holder_keeps_as_many_lines_as_the_settings_say_now() {
+    // The holder is started while little is kept.
+    let env = Env::new("scrollback = 10\n");
+    let path = env.dir.join("config.toml");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    std::fs::write(&path, std::fs::read_to_string(&path).unwrap().replace("scrollback = 10\n", "")).unwrap();
+    c.send(&format!("{PREFIX}:reload-config\r"));
+    c.wait_for("the settings were read again");
+    // A pane started after that: what it prints is all there for the next
+    // server, which has it from the holder.
+    c.send(&format!("\r{PREFIX}c"));
+    c.wait_for("▸1 sh ");
+    c.send("for i in $(seq 300); do echo L-$i-; done\r");
+    c.wait_for("L-300-");
+    c.send(&format!("{PREFIX}:restart-server\r"));
+    c.wait_for("the server was started again");
+    c.wait_for("L-300-");
+    c.send(&format!("\r{PREFIX}[g"));
+    c.wait("the first line printed", |t| t.contains("L-1-") && !t.contains("L-300-"));
+    c.send("q");
+    assert_eq!(run_plain(&env, &["kill-server"]).0, 0);
+}
+
+#[test]
+fn the_settings_in_an_editor_are_still_watched_after_a_restart() {
+    let env = Env::new("welcome = false\n");
+    let path = env.dir.join("config.toml");
+    let hints = |t: &str| t.lines().last().unwrap_or("").contains("% \" split");
+    let good = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(env.dir.join("two.toml"), format!("hints = false\n{good}")).unwrap();
+    std::fs::write(env.dir.join("home/other.toml"), &good).unwrap();
+    let script = env.dir.join("ed.sh");
+    let d = env.dir.display();
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho editing-$1\nwhile [ ! -e {d}/go ]; do sleep 0.1; done\ncp {d}/two.toml \"$1\"\nwhile [ ! -e {d}/end ]; do sleep 0.1; done\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let mut cmd = env.command(&[]);
+    cmd.env("EDITOR", &script);
+    let mut c = env.spawn(cmd);
+    c.wait("the hints bar", |t| t.contains(" 0 ▸0 sh ") && hints(t));
+    c.send(&format!("{PREFIX}:edit-config -f\r"));
+    c.wait("the editor in a tab", |t| t.contains("editing-") && t.contains("▸1 config "));
+    // Not another file while this one is open: what the editor saves
+    // would no longer count.
+    c.send(&format!("{PREFIX}:load-config ~/other.toml\r"));
+    c.wait_for("open in an editor");
+    c.send(&format!("\r{PREFIX}:restart-server\r"));
+    c.wait_for("the server was started again");
+    c.send("\r");
+    c.wait("the editor is still there", |t| t.contains("editing-") && t.contains("▸1 config ") && hints(t));
+    // What it saves now counts, as before the restart.
+    std::fs::write(env.dir.join("go"), "").unwrap();
+    c.wait("what it saved counts", |t| !hints(t));
+    std::fs::write(env.dir.join("end"), "").unwrap();
+    c.send("\r");
+    c.wait("the tab closes", |t| t.contains("▸0 sh ") && !t.contains(" config "));
+    // And then another file can be read.
+    c.send(&format!("\r{PREFIX}:load-config ~/other.toml\r"));
+    c.wait("the other file", hints);
+    c.send(&format!("\r{PREFIX}d"));
+    c.wait_exit();
+    assert_eq!(run_plain(&env, &["kill-server"]).0, 0);
+}
+
+#[test]
+fn a_web_terminal_goes_through_a_restart_and_shows_the_lists() {
+    use tungstenite::client::IntoClientRequest;
+    let env = Env::new(QUIET);
+    let path = env.dir.join("config.toml");
+    let (mut child, lines) = web_start(&env, None);
+    let addr = web_addr(&lines);
+    let addr = addr.as_str();
+    let origin = format!("http://{addr}");
+    let pass = format!(r#"{{"passphrase":"{}"}}"#, web_passphrase(&lines, 1));
+    let (status, _, body) = http(addr, "POST", "/api/login", &[("Host", addr), ("Origin", &origin)], &pass);
+    assert_eq!(status, 200, "{body}");
+    let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["session"].as_str().unwrap().to_string();
+    let mut req = format!("ws://{addr}/ws?rows=24&cols=80").into_client_request().unwrap();
+    req.headers_mut().insert("Origin", origin.parse().unwrap());
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
+    let mut ws = tungstenite::client(req, stream).unwrap().0;
+    ws.send(tungstenite::Message::text(format!(r#"{{"type":"auth","session":"{id}"}}"#))).unwrap();
+    let mut screen = vt100::Parser::new(24.try_into().unwrap(), 80.try_into().unwrap(), 0);
+    let until = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, screen: &mut vt100::Parser, what: &str, done: &dyn Fn(&str) -> bool| {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = screen.screen().contents();
+            if done(&text) {
+                return;
+            }
+            assert!(Instant::now() < end, "{what}: not reached; screen:\n{text}");
+            match ws.read() {
+                Ok(tungstenite::Message::Binary(b)) => screen.process(&b),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e)) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) => panic!("{what}: {e}; screen:\n{text}"),
+            }
+        }
+    };
+    let say = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, text: &str| {
+        ws.send(tungstenite::Message::text(format!(r#"{{"type":"command","text":"{text}"}}"#))).unwrap();
+    };
+    let keys = |ws: &mut tungstenite::WebSocket<std::net::TcpStream>, after_prefix: bool, keys: &str| {
+        if after_prefix {
+            ws.send(tungstenite::Message::text(r#"{"type":"prefix"}"#)).unwrap();
+        }
+        ws.send(tungstenite::Message::binary(keys.as_bytes().to_vec())).unwrap();
+    };
+    let line = |t: &str, n: usize| t.lines().nth(n).unwrap_or("").to_string();
+    until(&mut ws, &mut screen, "a shell", &|t| t.contains(" 0 ▸0 sh ") && t.contains('$'));
+    keys(&mut ws, false, "KEEP=kept; echo web-$((20+3))\r");
+    until(&mut ws, &mut screen, "typed", &|t| t.contains("web-23"));
+
+    // The server is started again: the page's terminal is with the next
+    // one by itself, and the shell is the one it was.
+    say(&mut ws, "restart-server");
+    until(&mut ws, &mut screen, "the next server", &|t| t.contains("the server was started again") && t.contains("web-23"));
+    keys(&mut ws, false, "\recho again-$KEEP-$((30+3))\r");
+    until(&mut ws, &mut screen, "the same shell", &|t| t.contains("again-kept-33"));
+
+    // The settings, as a list.
+    keys(&mut ws, true, "e");
+    until(&mut ws, &mut screen, "the settings", &|t| t.contains(" Settings ") && t.contains("[general]") && t.contains("scrollback"));
+    keys(&mut ws, false, "q");
+    until(&mut ws, &mut screen, "the pane again", &|t| !t.contains("[general]") && t.contains("again-kept-33"));
+
+    // The tabs in a column at a side, and on a line at the top.
+    say(&mut ws, "new-window");
+    until(&mut ws, &mut screen, "two tabs", &|t| t.contains(" 0 ·0 sh ▸1 sh "));
+    let good = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("tabs = \"left\"\ntabs_width = 16\n{good}")).unwrap();
+    say(&mut ws, "reload-config");
+    until(&mut ws, &mut screen, "the column", &|t| line(t, 1).starts_with("·0 sh") && line(t, 2).starts_with("▸1 sh") && line(t, 1).contains('│'));
+    keys(&mut ws, false, "\recho wide-$(tput cols)-$((1+1))\r");
+    until(&mut ws, &mut screen, "the pane beside it", &|t| t.contains("wide-64-2"));
+    std::fs::write(&path, format!("tabs = \"top\"\n{good}")).unwrap();
+    say(&mut ws, "reload-config");
+    until(&mut ws, &mut screen, "the line at the top", &|t| line(t, 0).starts_with(" 0 ·0 sh ▸1 sh ") && !line(t, 1).contains('│'));
+    keys(&mut ws, false, "\rclear; echo high-$(tput lines)-$(tput cols)\r");
+    until(&mut ws, &mut screen, "the pane under it", &|t| t.contains("high-22-80"));
+
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(run_plain(&env, &["kill-server"]).0, 0);
+}
+
+/// From the release before to this one, with `PEERMUX_OLD` naming that
+/// release's binary: what runs goes on, and each pair of an old and a new
+/// client and server either works or says what to do.
+#[test]
+#[ignore]
+fn an_upgrade_keeps_what_runs() {
+    let old = std::env::var("PEERMUX_OLD").expect("PEERMUX_OLD: the binary of the release before");
+    let env = Env::new("");
+    // Installed where it can be replaced, as on a user's machine.
+    let bin = env.dir.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let installed = bin.join("peermux");
+    std::fs::copy(&old, &installed).unwrap();
+    let installed_str = installed.to_string_lossy().into_owned();
+    let pid_of = |file: &str| std::fs::read_to_string(env.dir.join("rt").join(file)).unwrap_or_default().trim().to_string();
+
+    // The old server, by the old client: a named tab with a split, and a
+    // second tab.
+    let mut c = env.spawn(env.command_of(&installed_str, &[]));
+    c.wait_for(" 0 ▸0 sh ");
+    c.send("KEEP=kept; echo shell-$$-is\r");
+    let shell = shell_id(&c);
+    c.send(&format!("{PREFIX},"));
+    c.wait_for("Rename tab");
+    c.send("\x15work\r");
+    c.wait_for("▸0 work ");
+    c.send(&format!("{PREFIX}\""));
+    c.wait("split", |t| t.contains('─'));
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("·0 work ▸1 sh ");
+    c.send(&format!("{PREFIX}0"));
+    c.wait_for("▸0 work ");
+    c.send(&format!("{PREFIX}\x1b[A"));
+    c.send("echo first-$KEEP-$$\r");
+    c.wait_for(&format!("first-kept-{shell}"));
+
+    // The new client with the old server: it works, and what the server
+    // cannot do yet is said, with what to do.
+    let mut n = env.attach();
+    n.wait_for(&format!("first-kept-{shell}"));
+    n.send(&format!("{PREFIX}:sync-panes\r"));
+    n.wait("what to do", |t| t.contains("older than this client: restart it"));
+    n.send(&format!("\r{PREFIX}d"));
+    n.wait_exit();
+
+    // The program is replaced, and the server started again from it: the
+    // old client is with the new server, and everything is as it was.
+    let next = bin.join("peermux.new");
+    std::fs::copy(BIN, &next).unwrap();
+    std::fs::rename(&next, &installed).unwrap();
+    let before = pid_of("default.pid");
+    let mut r = std::process::Command::new(&installed);
+    r.arg("restart-server")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", env.dir.join("home"))
+        .env("PEERMUX_RUNTIME_DIR", env.dir.join("rt"))
+        .env("PEERMUX_CONFIG", env.dir.join("config.toml"))
+        .env("PEERMUX_STATE_DIR", env.dir.join("state"));
+    assert!(r.status().unwrap().success());
+    let end = Instant::now() + Duration::from_secs(10);
+    while pid_of("default.pid").is_empty() || pid_of("default.pid") == before {
+        assert!(Instant::now() < end, "no new server");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    c.wait_for("the server was started again");
+    c.send("\r");
+    c.wait("the old client, the new server", |t| t.contains(&format!("first-kept-{shell}")) && t.contains('─'));
+    c.send("echo again-$KEEP-$$\r");
+    c.wait_for(&format!("again-kept-{shell}"));
+    assert!(c.status().contains("▸0 work ") && c.status().contains("1 sh "), "{}", c.text());
+    let (code, out, _) = run_plain(&env, &["doctor"]);
+    assert!(code == 0 && out.contains(concat!("the server is peermux ", env!("CARGO_PKG_VERSION"))), "{out}");
+
+    // The new client and the new server: what is new works.
+    let mut n = env.attach();
+    n.wait_for(&format!("again-kept-{shell}"));
+    n.send(&format!("{PREFIX}:sync-panes on\r"));
+    n.wait_for("what is typed goes into every pane of this tab");
+    n.send(&format!("{PREFIX}:sync-panes off\r{PREFIX}d"));
+    n.wait_exit();
+    c.send(&format!("{PREFIX}d"));
+    c.wait_exit();
+    assert_eq!(run_plain(&env, &["kill-server"]).0, 0);
 }

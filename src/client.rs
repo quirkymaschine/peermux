@@ -510,9 +510,10 @@ fn wrap(text: &str, w: usize) -> Vec<String> {
 
 /// The panel for `peermux web`: how it stands, and what the keys do.
 fn web_panel(ui: &Ui, panel: &WebPanel, w: u16, body: u16, buf: &mut Buffer) {
+    let t = theme(ui);
     use crate::web::Standing;
-    let dim = Style::default().fg(Color::Indexed(245));
-    let warn = Style::default().fg(WARN);
+    let dim = Style::default().fg(t.dim);
+    let warn = Style::default().fg(t.warn);
     let bold = Style::default().add_modifier(Modifier::BOLD);
     let mut lines: Vec<(String, Style)> = Vec::new();
     let mut say = |text: String, style: Style| {
@@ -561,7 +562,7 @@ fn web_panel(ui: &Ui, panel: &WebPanel, w: u16, body: u16, buf: &mut Buffer) {
         say(String::new(), dim);
         say(text, warn.add_modifier(Modifier::BOLD));
     }
-    put(buf, 0, 0, &format!(" {} ", msg!("ui.web.title")), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    put(buf, 0, 0, &format!(" {} ", msg!("ui.web.title")), Style::default().fg(t.accent).add_modifier(Modifier::BOLD));
     for (i, (line, style)) in lines.iter().enumerate().take(body.saturating_sub(2) as usize) {
         put(buf, 1, i as u16 + 2, line, *style);
         key_zones(ui, line, 1, i as u16 + 2);
@@ -707,6 +708,7 @@ pub async fn drive(
     if opts.welcome {
         ui.hosts = crate::config::ssh_hosts();
         ui.aliases = crate::alias::listed();
+        ui.layouts = crate::layouts::list();
         ui.welcome();
     }
     ui.local = opts.web.is_some();
@@ -819,6 +821,11 @@ pub async fn drive(
                 // To a server that is leaving to start again, nothing more
                 // is said: what is typed meanwhile is not for the next one.
                 Effect::Send(_) if restarting => {}
+                // A file to record into is where it was typed: the server
+                // is somewhere else.
+                Effect::Send(C2S::Command(Command::Record { text, file: Some(file), stop })) => {
+                    write_frame(&mut wr, &C2S::Command(Command::Record { text, file: Some(full_path(&file)), stop })).await?
+                }
                 Effect::Send(m) => write_frame(&mut wr, &m).await?,
                 Effect::Reattach => restarting = true,
                 Effect::OpenSettings => match crate::config::config_path() {
@@ -888,6 +895,7 @@ pub async fn drive(
                     }
                 }
                 Effect::Copy(text) => sink(Out::Copy(text))?,
+                Effect::Bell => sink(Out::Bytes(vec![7]))?,
                 Effect::Transfer(x) => {
                     xfer_up = x.up;
                     tokio::spawn(transfer(opts.server.clone(), x, xfer_tx.clone()));
@@ -980,19 +988,35 @@ fn color(c: vt100::Color) -> Color {
 
 /// Peermux's colours. The bar is dark with one blue accent; a host's state
 /// is a dot: grey local, blue ssh, green agent, yellow on its way, red dead.
-const ACCENT: Color = Color::Indexed(75);
-const BAR_BG: Color = Color::Indexed(236);
-const BAR_FG: Color = Color::Indexed(250);
-const TAB_BG: Color = Color::Indexed(239);
-const WARN: Color = Color::Indexed(221);
+/// The colours of peermux's own parts of the screen, as the settings
+/// have them.
+#[derive(Clone, Copy)]
+struct Theme {
+    accent: Color,
+    bar: Color,
+    bar_text: Color,
+    tab: Color,
+    warn: Color,
+    dim: Color,
+    line: Color,
+}
 
-fn state_color(state: &str) -> Color {
+fn theme(ui: &Ui) -> Theme {
+    let of = |c: crate::config::Colour| match c {
+        crate::config::Colour::Index(i) => Color::Indexed(i),
+        crate::config::Colour::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    };
+    let p = &ui.palette;
+    Theme { accent: of(p.accent), bar: of(p.bar), bar_text: of(p.bar_text), tab: of(p.tab), warn: of(p.warn), dim: of(p.dim), line: of(p.line) }
+}
+
+fn state_color(t: Theme, state: &str) -> Color {
     match state {
-        "local" => Color::Indexed(245),
-        "ssh" => ACCENT,
+        "local" => t.dim,
+        "ssh" => t.accent,
         "agent" => Color::Indexed(114),
         "dead" => Color::Indexed(203),
-        _ => WARN,
+        _ => t.warn,
     }
 }
 
@@ -1022,6 +1046,7 @@ fn blank(buf: &mut Buffer, w: u16, rows: u16) {
 
 /// Draw the whole screen; returns where the cursor belongs, if visible.
 pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
+    let t = theme(ui);
     let (w, h) = (area.width, area.height);
     if ui.top && h > 1 && w > 0 {
         // Everything else as it is without that line, under it.
@@ -1033,17 +1058,20 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 buf[(x, y + 1)] = rest[(x, y)].clone();
             }
         }
-        let bar = Style::default().fg(BAR_FG).bg(BAR_BG);
+        let bar = Style::default().fg(t.bar_text).bg(t.bar);
         put(buf, 0, 0, &" ".repeat(w as usize), bar);
         let tabs = tab_bar(&ui.view, w);
-        put(buf, 0, 0, &tabs.session, Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD));
+        put(buf, 0, 0, &tabs.session, Style::default().fg(Color::Black).bg(t.accent).add_modifier(Modifier::BOLD));
         for tab in &tabs.tabs {
-            let style = if tab.active { Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD) } else { bar };
+            let style = if tab.active { Style::default().fg(t.accent).bg(t.tab).add_modifier(Modifier::BOLD) } else { bar };
             put(buf, tab.x0, 0, &tab.text, style);
+            if let Some(mark) = ui.mark_of(tab.index).filter(|_| !tab.active && tab.x1 > tab.x0) {
+                put(buf, tab.x0, 0, mark, Style::default().fg(t.warn).bg(t.bar).add_modifier(Modifier::BOLD));
+            }
         }
         for (at, mark) in [(tabs.before, "‹"), (tabs.after, "›")] {
             if let Some(x) = at {
-                put(buf, x, 0, mark, Style::default().fg(Color::White).bg(BAR_BG));
+                put(buf, x, 0, mark, Style::default().fg(Color::White).bg(t.bar));
             }
         }
         // Where the mouse finds them.
@@ -1066,15 +1094,15 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     }
     // The column: the session, then a tab to a line, and a line between
     // it and the rest.
-    let bar = Style::default().fg(BAR_FG).bg(BAR_BG);
+    let bar = Style::default().fg(t.bar_text).bg(t.bar);
     let (tx, lx, room) = if side.left { (sx, sx + side.width - 1, side.width - 1) } else { (sx + 1, sx, side.width - 1) };
     let fill = " ".repeat(room as usize);
-    let line = Style::default().fg(Color::Indexed(240));
+    let line = Style::default().fg(t.line);
     for y in 0..h {
         put(buf, tx, y, &fill, bar);
         put(buf, lx, y, "│", line);
     }
-    let chip = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
+    let chip = Style::default().fg(Color::Black).bg(t.accent).add_modifier(Modifier::BOLD);
     // By width, not by letters: a wide one takes two columns, and none
     // of a name is over the line or the pane.
     let fit = |text: &str| {
@@ -1097,8 +1125,11 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         };
         let head = format!("{mark}{} ", win.index);
         let text = format!("{head}{}", crate::ui::cut_to(&win.name, (room as usize).saturating_sub(head.width())));
-        let style = if win.active { Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD) } else { bar };
+        let style = if win.active { Style::default().fg(t.accent).bg(t.tab).add_modifier(Modifier::BOLD) } else { bar };
         put(buf, tx, y, &fit(&text), style);
+        if let Some(mark) = ui.mark_of(win.index).filter(|_| !win.active && room > 0) {
+            put(buf, tx, y, mark, Style::default().fg(t.warn).bg(t.bar).add_modifier(Modifier::BOLD));
+        }
         drawn[y as usize] = Some(win.index);
     }
     // More of them above or below: said on the line between.
@@ -1114,6 +1145,7 @@ pub fn draw(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
 
 /// The screen without a column of tabs at its side.
 fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
+    let t = theme(ui);
     ui.zones.borrow_mut().clear();
     ui.zones_mode.set(Some(std::mem::discriminant(&ui.mode)));
     let (w, h) = (area.width, area.height);
@@ -1142,6 +1174,7 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         }
     }
     let open = |x: i32, y: i32| x >= 0 && y >= 0 && x < w as i32 && y < body as i32 && !covered[y as usize * w as usize + x as usize];
+    let sync = ui.sync_on();
     for y in 0..body {
         for x in 0..w {
             let i = y as usize * w as usize + x as usize;
@@ -1156,7 +1189,14 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 (false, true) => "─",
                 _ => "│",
             };
-            let fg = if near_focus[i] { ACCENT } else { Color::Indexed(240) };
+            // Where keys go into every pane, every line says so.
+            let fg = if sync {
+                t.warn
+            } else if near_focus[i] {
+                t.accent
+            } else {
+                t.line
+            };
             put(buf, x, y, glyph, Style::default().fg(fg));
         }
     }
@@ -1216,13 +1256,38 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     // Copy mode: the selection, and its own cursor.
     if let (Mode::Copy(st), Some(p), Some(screen)) = (&ui.mode, ui.focused(), ui.focused_screen()) {
         let top = screen.scrollback_len() - screen.scrollback();
+        // What was looked for, wherever it is on these rows.
+        if let Some(text) = &ui.find {
+            let (rows, cols) = (p.h.min(body.saturating_sub(p.y)), p.w.min(w.saturating_sub(p.x)));
+            let mut lines = Vec::new();
+            let mut line = crate::ui::Text::default();
+            for row in 0..rows {
+                for col in 0..p.w {
+                    line.push(crate::ui::cell_text(screen, row, col), (row, col));
+                }
+                if !screen.row_wrapped(row) {
+                    lines.push(std::mem::take(&mut line));
+                }
+            }
+            lines.push(line);
+            for (start, end) in crate::ui::find_in(&lines, text) {
+                for row in start.0..=end.0 {
+                    let (c0, c1) = (if row == start.0 { start.1 } else { 0 }, if row == end.0 { end.1 } else { p.w - 1 });
+                    for col in c0..=c1.min(cols.saturating_sub(1)) {
+                        if col < cols {
+                            buf[(p.x + col, p.y + row)].set_style(Style::default().fg(Color::Black).bg(t.warn));
+                        }
+                    }
+                }
+            }
+        }
         if let Some((start, end)) = Ui::copy_range(st) {
             for row in 0..p.h.min(body.saturating_sub(p.y)) {
                 for col in 0..p.w.min(w.saturating_sub(p.x)) {
                     let at = (top + row as usize, col);
                     if at >= start && at <= end {
                         let cell = &mut buf[(p.x + col, p.y + row)];
-                        cell.set_style(Style::default().fg(Color::Black).bg(ACCENT));
+                        cell.set_style(Style::default().fg(Color::Black).bg(t.accent));
                     }
                 }
             }
@@ -1237,17 +1302,39 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         // Keep the selection on screen.
         let first = sel.saturating_sub(body.saturating_sub(1) as usize);
         for (row, (i, item)) in items.iter().enumerate().skip(first).take(body as usize).enumerate() {
-            let style = if i == *sel { Style::default().fg(Color::Black).bg(ACCENT) } else { Style::default() };
+            let style = if i == *sel { Style::default().fg(Color::Black).bg(t.accent) } else { Style::default() };
             let line: String = format!("{:<1$}", item.text, w as usize).chars().take(w as usize).collect();
             put(buf, 0, row as u16, &line, style);
             ui.zone(0, w, row as u16, Act::Pick(i));
         }
     }
 
+    if let Mode::Buffers { items, sel } = &ui.mode {
+        blank(buf, w, body);
+        put(buf, 0, 0, &format!(" {} ", msg!("buffers.title")), Style::default().fg(t.accent).add_modifier(Modifier::BOLD));
+        let page = body.saturating_sub(1) as usize;
+        let first = (sel + 1).saturating_sub(page);
+        for (row, (i, item)) in items.iter().enumerate().skip(first).take(page).enumerate() {
+            let y = row as u16 + 1;
+            let style = if i == *sel { Style::default().fg(Color::Black).bg(t.accent) } else { Style::default() };
+            let text = format!(" {}  {}", msg!("buffers.line", id = item.id, count = item.chars), item.preview);
+            let mut line = String::new();
+            for c in text.chars() {
+                if line.width() + c.to_string().width() > w as usize {
+                    break;
+                }
+                line.push(c);
+            }
+            put(buf, 0, y, &" ".repeat(w as usize), style);
+            put(buf, 0, y, &line, style);
+            ui.zone(0, w, y, Act::Pick(i));
+        }
+    }
+
     if let Mode::Settings(st) = &ui.mode {
         blank(buf, w, body);
-        let dim = Style::default().fg(Color::Indexed(245));
-        let title = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+        let dim = Style::default().fg(t.dim);
+        let title = Style::default().fg(t.accent).add_modifier(Modifier::BOLD);
         put(buf, 0, 0, &format!(" {} ", msg!("settings.title")), title);
         let mut x = msg!("settings.title").width() as u16 + 3;
         if st.dirty() {
@@ -1271,7 +1358,7 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 continue;
             }
             let chosen = i == st.sel;
-            let lit = Style::default().fg(Color::Black).bg(ACCENT);
+            let lit = Style::default().fg(Color::Black).bg(t.accent);
             let (plain, soft) = if chosen { (lit, lit) } else { (Style::default(), dim) };
             if chosen {
                 put(buf, 0, y, &" ".repeat(w as usize), lit);
@@ -1342,10 +1429,10 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         let (_, colw, rows, keys) = ui.key_layout(*level, w);
         let page = body.saturating_sub(1) as usize;
         let scroll = (*scroll).min(rows.saturating_sub(page));
-        put(buf, 0, 0, &format!(" {} ", ui.keys_title(*level)), Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+        put(buf, 0, 0, &format!(" {} ", ui.keys_title(*level)), Style::default().fg(t.accent).add_modifier(Modifier::BOLD));
         if rows > page {
             let range = format!(" {} ", msg!("keys.range", first = scroll + 1, last = (scroll + page).min(rows), total = rows));
-            put(buf, w.saturating_sub(range.width() as u16), 0, &range, Style::default().fg(Color::Indexed(245)));
+            put(buf, w.saturating_sub(range.width() as u16), 0, &range, Style::default().fg(t.dim));
         }
         for (i, entry) in list.iter().enumerate() {
             let (col, row) = (i / rows.max(1), i % rows.max(1));
@@ -1355,11 +1442,11 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             let (x, y) = ((col * colw) as u16, (row - scroll) as u16 + 1);
             // The one the keys act on, where the ticks are.
             let (plain, dim) = if *sel == Some(i) {
-                let lit = Style::default().fg(Color::Black).bg(ACCENT);
+                let lit = Style::default().fg(Color::Black).bg(t.accent);
                 put(buf, x, y, &" ".repeat(colw.saturating_sub(1)), lit);
                 (lit, lit)
             } else {
-                (Style::default(), Style::default().fg(Color::Indexed(245)))
+                (Style::default(), Style::default().fg(t.dim))
             };
             // A click on an entry is its key; on its tick, the tick. The
             // way to this list has none: it is on the bar whatever is
@@ -1388,10 +1475,10 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
 
     // The bar.
     let y = body;
-    let bar = Style::default().fg(BAR_FG).bg(BAR_BG);
-    let chip = Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD);
-    let warn = Style::default().fg(Color::Black).bg(WARN).add_modifier(Modifier::BOLD);
-    let bright = Style::default().fg(Color::White).bg(BAR_BG);
+    let bar = Style::default().fg(t.bar_text).bg(t.bar);
+    let chip = Style::default().fg(Color::Black).bg(t.accent).add_modifier(Modifier::BOLD);
+    let warn = Style::default().fg(Color::Black).bg(t.warn).add_modifier(Modifier::BOLD);
+    let bright = Style::default().fg(Color::White).bg(t.bar);
     put(buf, 0, y, &" ".repeat(w as usize), bar);
     // Pieces in a row from `x`; returns where the next one goes.
     let row = |buf: &mut Buffer, mut x: u16, parts: &[(&str, Style)]| {
@@ -1406,6 +1493,10 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
     match &ui.mode {
         Mode::Prompt { label, input, .. } => {
             let x = row(buf, 0, &[(&format!(" {label} "), chip), (" ", bar), (input, bright)]);
+            cursor = Some(Position::new(x.min(w - 1), y));
+        }
+        Mode::Copy(_) if ui.find_typing.is_some() => {
+            let x = row(buf, 0, &[(" / ", chip), (" ", bar), (ui.find_typing.as_deref().unwrap_or(""), bright)]);
             cursor = Some(Position::new(x.min(w - 1), y));
         }
         // Never a question with its end cut off: what is asked is at
@@ -1434,7 +1525,7 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             row(buf, 0, &[(" ? ", warn), (" ", bar), (&ui.asking().unwrap(), bright)]);
         }
         _ if ui.message.is_some() => {
-            row(buf, 0, &[(" ", bar), (ui.message.as_deref().unwrap(), Style::default().fg(WARN).bg(BAR_BG))]);
+            row(buf, 0, &[(" ", bar), (ui.message.as_deref().unwrap(), Style::default().fg(t.warn).bg(t.bar))]);
         }
         mode => {
             // What peermux is doing with the keys, then the focused pane's
@@ -1448,13 +1539,22 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
                 _ => None,
             };
             let (label, state) = ui.focused().map(|p| (format!(" {} ", p.label), p.state.clone())).unwrap_or_default();
-            let dot = Style::default().fg(state_color(&state)).bg(BAR_BG);
+            let dot = Style::default().fg(state_color(t, &state)).bg(t.bar);
             // The state's name in the user's language; its colour goes by
             // the name the server uses.
             let state = format!(" {} ", crate::i18n::lookup(&format!("state.{state}"), &[]).unwrap_or(state));
+            // What must not be missed: keys go into every pane of the
+            // tab, and what this pane prints is written down.
+            let (sync, rec) = (format!(" {} ", msg!("bar.sync")), format!(" {} ", msg!("bar.rec")));
             let mut parts: Vec<(&str, Style)> = Vec::new();
             if let Some((text, style)) = &note {
                 parts.push((text, *style));
+            }
+            if ui.sync_on() {
+                parts.push((&sync, warn));
+            }
+            if ui.view.panes.iter().any(|p| ui.recorded(p.id)) {
+                parts.push((&rec, Style::default().fg(Color::White).bg(Color::Indexed(160)).add_modifier(Modifier::BOLD)));
             }
             parts.push((&label, bright));
             if !state.trim().is_empty() {
@@ -1473,8 +1573,11 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
             let tabs = if ui.side.is_some() || ui.top { Default::default() } else { tab_bar(&ui.view, w - rw) };
             put(buf, 0, y, &tabs.session, chip);
             for tab in &tabs.tabs {
-                let style = if tab.active { Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD) } else { bar };
+                let style = if tab.active { Style::default().fg(t.accent).bg(t.tab).add_modifier(Modifier::BOLD) } else { bar };
                 put(buf, tab.x0, y, &tab.text, style);
+                if let Some(mark) = ui.mark_of(tab.index).filter(|_| !tab.active && tab.x1 > tab.x0) {
+                    put(buf, tab.x0, y, mark, Style::default().fg(t.warn).bg(t.bar).add_modifier(Modifier::BOLD));
+                }
             }
             // After the tabs, so that no name is over a mark.
             for (at, mark) in [(tabs.before, "‹"), (tabs.after, "›")] {
@@ -1491,7 +1594,7 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         let y = h - 1;
         let bg = Color::Indexed(234);
         let key = Style::default().fg(Color::White).bg(bg).add_modifier(Modifier::BOLD);
-        let label = Style::default().fg(Color::Indexed(245)).bg(bg);
+        let label = Style::default().fg(t.dim).bg(bg);
         put(buf, 0, y, &" ".repeat(w as usize), label);
         let list = ui.hints();
         let mut x = 0u16;
@@ -1499,9 +1602,9 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
         if let Some(lead) = &list.lead {
             // Lit while peermux waits for the key after the prefix.
             let style = if matches!(ui.mode, Mode::Prefix | Mode::Over(_)) {
-                Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD)
+                Style::default().fg(Color::Black).bg(t.accent).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(ACCENT).bg(TAB_BG).add_modifier(Modifier::BOLD)
+                Style::default().fg(t.accent).bg(t.tab).add_modifier(Modifier::BOLD)
             };
             let text = format!(" {lead} ");
             put(buf, 0, y, &text, style);
@@ -1544,8 +1647,9 @@ fn draw_main(ui: &Ui, area: Rect, buf: &mut Buffer) -> Option<Position> {
 
 /// The welcome screen, over the panes; returns where its cursor is.
 fn welcome(ui: &Ui, input: &str, sel: usize, w: u16, body: u16, buf: &mut Buffer) -> Option<Position> {
+    let t = theme(ui);
     let plain = Style::default();
-    let dim = Style::default().fg(Color::Indexed(245));
+    let dim = Style::default().fg(t.dim);
     blank(buf, w, body);
     if w < 20 || body < 6 {
         return None;
@@ -1558,11 +1662,11 @@ fn welcome(ui: &Ui, input: &str, sel: usize, w: u16, body: u16, buf: &mut Buffer
     let room = body.saturating_sub(7).max(1) as usize;
     let shown = items.len().min(room);
     let top = (body.saturating_sub(shown as u16 + 7) / 3).min(6);
-    put(buf, x0, top, "peermux", Style::default().fg(ACCENT).add_modifier(Modifier::BOLD));
+    put(buf, x0, top, "peermux", Style::default().fg(t.accent).add_modifier(Modifier::BOLD));
     put(buf, x0 + 8, top, env!("CARGO_PKG_VERSION"), dim);
     put(buf, x0, top + 1, &msg!("welcome.tagline"), dim);
     let prompt = format!(" {} ", msg!("welcome.prompt"));
-    put(buf, x0, top + 3, &prompt, Style::default().fg(Color::Black).bg(ACCENT).add_modifier(Modifier::BOLD));
+    put(buf, x0, top + 3, &prompt, Style::default().fg(Color::Black).bg(t.accent).add_modifier(Modifier::BOLD));
     let ix = x0 + prompt.width() as u16 + 1;
     if input.is_empty() {
         put(buf, ix, top + 3, &msg!("welcome.placeholder"), dim);
@@ -1575,7 +1679,7 @@ fn welcome(ui: &Ui, input: &str, sel: usize, w: u16, body: u16, buf: &mut Buffer
         let y = top + 5 + row as u16;
         ui.zone(x0, x0 + width, y, Act::Pick(i));
         let on = i == sel;
-        let line = if on { Style::default().fg(Color::Black).bg(ACCENT) } else { plain };
+        let line = if on { Style::default().fg(Color::Black).bg(t.accent) } else { plain };
         let side = if on { line } else { dim };
         put(buf, x0, y, &" ".repeat(width as usize), line);
         put(buf, x0 + 1, y, &item.kind, side);
@@ -1738,7 +1842,9 @@ mod tests {
             click(&mut ui, area, None, "[ ]"),
             [Effect::SaveHints {
                 level: "copy",
-                ids: Some(["move", "page", "word", "line_ends", "top_bottom", "select", "copy", "quit", "all_keys"].map(String::from).to_vec()),
+                ids: Some(
+                    ["move", "page", "word", "line_ends", "top_bottom", "select", "copy", "quit", "find", "all_keys"].map(String::from).to_vec()
+                ),
             }]
         );
         assert!(matches!(ui.mode, Mode::Keys { level: crate::ui::Level::Copy, sel: Some(1), .. }), "{:?}", ui.mode);
@@ -1818,9 +1924,20 @@ mod tests {
         assert_eq!(line(1), "     │      ");
         assert_eq!(line(3), " 0 ▸0 ● ssh ");
         assert_eq!(buf[(6, 0)].fg, Color::Indexed(1));
-        assert_eq!(buf[(5, 0)].fg, ACCENT);
+        assert_eq!(buf[(5, 0)].fg, Color::Indexed(75));
         // The session chip, the active tab, the state dot.
-        assert_eq!((buf[(1, 3)].bg, buf[(3, 3)].fg, buf[(6, 3)].fg), (ACCENT, ACCENT, ACCENT));
+        assert_eq!((buf[(1, 3)].bg, buf[(3, 3)].fg, buf[(6, 3)].fg), (Color::Indexed(75), Color::Indexed(75), Color::Indexed(75)));
+        // By the settings, other colours for all of that.
+        let mut themed = Ui::new(&crate::config::Config::default());
+        std::mem::swap(&mut themed, &mut ui);
+        let cfg = "hints = false\n[theme]\naccent = \"#102030\"\nbar = \"red\"\nbar_text = \"bright-white\"\ntab = \"17\"\nline = \"3\"\n";
+        themed.apply_config(&crate::config::Config::parse(cfg).unwrap());
+        let mut buf = Buffer::empty(area);
+        draw(&themed, area, &mut buf);
+        let accent = Color::Rgb(16, 32, 48);
+        assert_eq!((buf[(5, 0)].fg, buf[(1, 3)].bg, buf[(3, 3)].fg, buf[(3, 3)].bg), (accent, accent, accent, Color::Indexed(17)));
+        assert_eq!((buf[(6, 3)].fg, buf[(6, 3)].bg, buf[(11, 3)].fg), (accent, Color::Indexed(1), Color::Indexed(15)));
+        std::mem::swap(&mut themed, &mut ui);
         // With room: tabs on the left, the host and its state on the right.
         let area = Rect::new(0, 0, 40, 4);
         let mut buf = Buffer::empty(area);

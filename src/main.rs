@@ -4,14 +4,18 @@ mod agent;
 mod alias;
 mod client;
 mod command;
+mod complete;
 mod config;
 mod control;
+mod doctor;
 mod install;
 mod keys;
 mod layout;
+mod layouts;
 mod mcp;
 mod proto;
 mod pty;
+mod record;
 mod route;
 mod run;
 mod server;
@@ -25,7 +29,7 @@ mod web;
 mod wordlist;
 mod words;
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 use proto::SessionReq;
 
 /// A terminal multiplexer where local shells, SSH hosts and hosts behind
@@ -290,6 +294,77 @@ enum Cmd {
         #[arg(value_name = "FILE")]
         path: Option<std::path::PathBuf>,
     },
+    /// Write down what a pane prints, until told to stop.
+    ///
+    /// A cast (asciicast v2) that `peermux play` shows again, or with
+    /// --text the printed lines alone. What is typed is not recorded. For
+    /// a pane opened with `open --detached` (or any pane, with `all_panes`
+    /// under `[control]`). Prints the file.
+    Record {
+        /// The pane id, such as %12. Without it, the pane this runs in.
+        #[arg(short = 't', value_name = "PANE")]
+        pane: Option<String>,
+        /// The printed text alone, a line at a time, without colours or
+        /// what full-screen programs draw.
+        #[arg(long)]
+        text: bool,
+        /// Stop the recording of that pane.
+        #[arg(long, conflicts_with_all = ["text", "file"])]
+        stop: bool,
+        /// The file to write, which must not exist (default: a new file
+        /// in the recordings folder of peermux's state directory).
+        #[arg(value_name = "FILE")]
+        file: Option<std::path::PathBuf>,
+    },
+    /// Show a recorded cast again.
+    ///
+    /// Nothing in the file can reach the clipboard, ask the terminal a
+    /// question or change how keys and the mouse are reported.
+    Play {
+        /// How many times as fast as it was.
+        #[arg(short = 's', long, value_name = "TIMES", default_value_t = 1.0)]
+        speed: f64,
+        /// Never wait longer than this many seconds between two pieces.
+        #[arg(short = 'i', long, value_name = "SECONDS")]
+        idle: Option<f64>,
+        /// Print what it printed as text alone, at once.
+        #[arg(long)]
+        text: bool,
+        /// A cast written by `record`.
+        #[arg(value_name = "FILE")]
+        file: std::path::PathBuf,
+    },
+    /// Open a saved layout as a new session and attach to it; without a
+    /// name, list the layouts (they are saved with `save-layout NAME`
+    /// inside peermux).
+    Layout {
+        /// The layout's name: letters, digits, - and _.
+        #[arg(value_name = "NAME")]
+        layout: Option<String>,
+        /// Attach even though this terminal is already a peermux pane.
+        #[arg(long)]
+        nest: bool,
+    },
+    /// Say how this installation is: the program, the running server,
+    /// what holds the panes, the settings and the folders; and for what
+    /// is wrong, what to do about it. Exits 1 if something is.
+    Doctor {
+        /// Print it as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a completion script for a shell.
+    ///
+    /// bash: `source <(peermux completions bash)` in ~/.bashrc (with bash
+    /// 3, as on a Mac, write it to a file and source that). zsh: the same
+    /// line in ~/.zshrc, after compinit. fish:
+    /// `peermux completions fish > ~/.config/fish/completions/peermux.fish`.
+    Completions { shell: complete::Shell },
+    /// Print the manual page (`peermux man > peermux.1`, then `man ./peermux.1`; or into a man1 folder).
+    Man,
+    /// The words a completion script asks for.
+    #[command(hide = true)]
+    CompleteWords { kind: complete::Words },
     /// Copy peermux to a host so its panes survive disconnects.
     Install {
         /// A host, user@host, a bastion>host chain or +alias.
@@ -393,6 +468,21 @@ async fn main() {
         Cmd::RestartServer => client::restart_server(&cli.name).await,
         Cmd::ReloadConfig => client::config(&cli.name, None).await,
         Cmd::LoadConfig { path } => client::config(&cli.name, Some(path.map(|p| client::full_path(&p.to_string_lossy())))).await,
+        Cmd::Record { pane, text, stop, file } => {
+            control::cli_record(&cli.name, pane, text, stop, file.map(|f| f.to_string_lossy().into_owned())).await
+        }
+        Cmd::Play { speed, idle, text, file } => record::play(&file, speed, idle, text).await,
+        Cmd::Layout { layout, nest } => control::cli_layout(&cli.name, layout, cli.nest || nest).await,
+        Cmd::Doctor { json } => match doctor::cli(&cli.name, json).await {
+            Ok(code) => std::process::exit(code),
+            Err(e) => Err(e),
+        },
+        Cmd::Completions { shell } => complete::script(shell, Cli::command()),
+        Cmd::Man => complete::man(Cli::command()),
+        Cmd::CompleteWords { kind } => {
+            complete::words(&cli.name, kind).await;
+            Ok(())
+        }
         Cmd::Install { target, binary } => install::install(&target, binary).await,
         Cmd::Server => server::run(&cli.name).await,
         Cmd::Agent { probe: true, .. } => {

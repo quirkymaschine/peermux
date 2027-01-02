@@ -173,6 +173,30 @@ pub enum Command {
     RenumberWindows {
         session: Option<String>,
     },
+    /// Handled by the client: copy mode, asking what to look for.
+    CopySearch,
+    /// What is typed goes into every pane of the tab, or into the focused
+    /// one alone again; the other of the two, for no word.
+    SyncPanes(Option<bool>),
+    /// Write down the tabs of the session, their panes and where those
+    /// are, under a name.
+    SaveLayout(String),
+    /// Open what was written down under a name as a new session.
+    LoadLayout(String),
+    /// Type a copy the server keeps into the focused pane: the newest,
+    /// for none.
+    PasteBuffer(Option<u64>),
+    /// The copies the server keeps, to choose one from.
+    ChooseBuffer,
+    DeleteBuffer(u64),
+    /// Write down what the focused pane prints, as a cast or (`text`) as
+    /// text alone, in this file or one the server names; or stop doing so.
+    /// With nothing said, the one of the two that it is not doing.
+    Record {
+        text: bool,
+        file: Option<String>,
+        stop: bool,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
@@ -447,6 +471,7 @@ pub fn parse(words: &[String]) -> Result<Command> {
         "copy-mode" => match args.as_slice() {
             [] => Ok(Command::CopyMode { page_up: false }),
             ["-u"] => Ok(Command::CopyMode { page_up: true }),
+            ["-s"] => Ok(Command::CopySearch),
             _ => fail!("command.usage.copy_mode"),
         },
         "command-prompt" => {
@@ -509,6 +534,46 @@ pub fn parse(words: &[String]) -> Result<Command> {
             [old, new] => Ok(Command::RenameAlias(old.to_string(), new.to_string())),
             _ => fail!("command.usage.rename_alias"),
         },
+        "sync-panes" | "synchronize-panes" => match args.as_slice() {
+            [] => Ok(Command::SyncPanes(None)),
+            ["on"] => Ok(Command::SyncPanes(Some(true))),
+            ["off"] => Ok(Command::SyncPanes(Some(false))),
+            _ => fail!("command.usage.sync_panes"),
+        },
+        "save-layout" => match args.as_slice() {
+            [n] => Ok(Command::SaveLayout(n.to_string())),
+            _ => fail!("command.usage.save_layout"),
+        },
+        "load-layout" => match args.as_slice() {
+            [n] => Ok(Command::LoadLayout(n.to_string())),
+            _ => fail!("command.usage.load_layout"),
+        },
+        "paste-buffer" | "pasteb" => match args.as_slice() {
+            [] => Ok(Command::PasteBuffer(None)),
+            ["-b", n] => Ok(Command::PasteBuffer(Some(n.parse().map_err(|_| err!("command.bad_index", value = *n))?))),
+            _ => fail!("command.usage.paste_buffer"),
+        },
+        "choose-buffer" => none(Command::ChooseBuffer),
+        "delete-buffer" | "deleteb" => match args.as_slice() {
+            ["-b", n] => Ok(Command::DeleteBuffer(n.parse().map_err(|_| err!("command.bad_index", value = *n))?)),
+            _ => fail!("command.usage.delete_buffer"),
+        },
+        "record" => {
+            let (mut text, mut stop, mut file) = (false, false, None);
+            for a in &args {
+                match *a {
+                    "--text" => text = true,
+                    "--stop" => stop = true,
+                    a if a.starts_with('-') => fail!("command.unknown_flag", command = name, flag = a),
+                    a if file.is_none() && !a.is_empty() => file = Some(a.to_string()),
+                    _ => fail!("command.usage.record"),
+                }
+            }
+            if stop && (text || file.is_some()) {
+                fail!("command.usage.record");
+            }
+            Ok(Command::Record { text, file, stop })
+        }
         "display-message" | "display" => Ok(Command::DisplayMessage(args.join(" "))),
         other => fail!("command.unknown", command = other),
     }
@@ -609,6 +674,20 @@ mod tests {
             Command::ConfirmBefore { prompt: Some("kill? (y/n)".into()), command: vec!["kill-pane".into()] }
         );
         assert!(parse_str("confirm-before nonsense").is_err());
+        // Typing into all panes, layouts, the copies kept, recording.
+        assert_eq!(parse_str("sync-panes").unwrap(), Command::SyncPanes(None));
+        assert_eq!(parse_str("synchronize-panes off").unwrap(), Command::SyncPanes(Some(false)));
+        assert_eq!(parse_str("save-layout work").unwrap(), Command::SaveLayout("work".into()));
+        assert_eq!(parse_str("load-layout work").unwrap(), Command::LoadLayout("work".into()));
+        assert_eq!(parse_str("paste-buffer").unwrap(), Command::PasteBuffer(None));
+        assert_eq!(parse_str("paste-buffer -b 3").unwrap(), Command::PasteBuffer(Some(3)));
+        assert_eq!(parse_str("choose-buffer").unwrap(), Command::ChooseBuffer);
+        assert_eq!(parse_str("delete-buffer -b 3").unwrap(), Command::DeleteBuffer(3));
+        assert_eq!(parse_str("record").unwrap(), Command::Record { text: false, file: None, stop: false });
+        assert_eq!(parse_str("record --text 'my log.txt'").unwrap(), Command::Record { text: true, file: Some("my log.txt".into()), stop: false });
+        assert_eq!(parse_str("record --stop").unwrap(), Command::Record { text: false, file: None, stop: true });
+        assert!(parse_str("sync-panes maybe").is_err() && parse_str("save-layout").is_err() && parse_str("paste-buffer 3").is_err());
+        assert!(parse_str("record --stop a").is_err() && parse_str("record a b").is_err() && parse_str("record -x").is_err());
         assert!(parse_str("frobnicate").is_err());
         assert!(parse_str("kill-pane extra").is_err());
     }

@@ -7,7 +7,7 @@ use crate::keys::{Mouse, ignorable, key_bytes, key_name, kitty_bytes, parse_mous
 use crate::proto::*;
 use crate::term::{Mirror, mirror};
 use crate::web::Standing;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::num::NonZeroU16;
 use std::time::{Duration, Instant};
 use unicode_width::UnicodeWidthStr;
@@ -139,6 +139,11 @@ pub enum Mode {
     },
     /// The settings, each on a line to be changed there.
     Settings(crate::settings::Settings),
+    /// The copies the server keeps, to paste one of or to drop one.
+    Buffers {
+        items: Vec<BufInfo>,
+        sel: usize,
+    },
 }
 
 /// A place where the keys have meanings of their own, and the hints bar
@@ -159,10 +164,12 @@ pub enum Level {
     Confirm,
     /// The list of settings.
     Settings,
+    /// The list of copies that are kept.
+    Buffers,
 }
 
 impl Level {
-    pub const ALL: [Level; 10] = [
+    pub const ALL: [Level; 11] = [
         Level::Prefix,
         Level::Copy,
         Level::Sessions,
@@ -173,6 +180,7 @@ impl Level {
         Level::Prompt,
         Level::Confirm,
         Level::Settings,
+        Level::Buffers,
     ];
 
     /// As `[hint_keys]` in the config names it.
@@ -188,6 +196,7 @@ impl Level {
             Level::Prompt => "prompt",
             Level::Confirm => "confirm",
             Level::Settings => "settings",
+            Level::Buffers => "buffers",
         }
     }
 
@@ -341,6 +350,8 @@ pub enum Effect {
     Exit(String),
     /// Text for the clipboard.
     Copy(String),
+    /// Ring the terminal's bell.
+    Bell,
     Web(WebDo),
     Transfer(Xfer),
     /// The keys the hints bar shows on a level were chosen: to the config.
@@ -422,6 +433,24 @@ pub struct Ui {
     tree_missed: bool,
     /// What was last copied here, for the middle button.
     last_copy: Option<String>,
+    /// What the server said happened in tabs that are not shown, by
+    /// their numbers (`MARK_OUTPUT`…); whether that is shown on them, and
+    /// whether a bell there rings this terminal's.
+    /// The colours of the bars, lines and lists.
+    pub palette: crate::config::Palette,
+    marks: HashMap<usize, u8>,
+    /// The panes the server says are being recorded.
+    recording: HashSet<PaneId>,
+    /// The layouts the welcome screen offers.
+    pub layouts: Vec<String>,
+    /// They are of the session that is shown now.
+    marks_known: bool,
+    activity: bool,
+    bell: bool,
+    /// What copy mode last looked for.
+    pub find: Option<String>,
+    /// What is being typed there to look for.
+    pub find_typing: Option<String>,
     /// A pane the wheel was turned over while another had the focus.
     pending_wheel: Option<PaneId>,
     /// What the server said of itself; see `SERVER_LEVEL`.
@@ -599,8 +628,50 @@ pub fn tab_bar(view: &View, room: u16) -> TabBar {
     TabBar { session, tabs, before, after }
 }
 
+/// Characters in a row, or in rows that run on, and where each one is.
+#[derive(Default)]
+pub struct Text<P> {
+    chars: Vec<char>,
+    at: Vec<P>,
+}
+
+impl<P: Copy> Text<P> {
+    pub fn push(&mut self, cell: &str, at: P) {
+        for c in cell.chars() {
+            self.chars.push(c);
+            self.at.push(at);
+        }
+    }
+}
+
+/// Where `text` is in these lines: the first and the last place of each
+/// time it is there. Small and capital letters are the same unless the
+/// text has a capital.
+pub fn find_in<P: Copy>(lines: &[Text<P>], text: &str) -> Vec<(P, P)> {
+    let fold = !text.chars().any(char::is_uppercase);
+    let norm = |c: char| if fold { c.to_lowercase().next().unwrap_or(c) } else { c };
+    let want: Vec<char> = text.chars().map(norm).collect();
+    let mut hits = Vec::new();
+    if want.is_empty() {
+        return hits;
+    }
+    for line in lines {
+        let have: Vec<char> = line.chars.iter().map(|c| norm(*c)).collect();
+        let mut i = 0;
+        while i + want.len() <= have.len() {
+            if have[i..i + want.len()] == want[..] {
+                hits.push((line.at[i], line.at[i + want.len() - 1]));
+                i += want.len();
+            } else {
+                i += 1;
+            }
+        }
+    }
+    hits
+}
+
 /// What a cell shows, for copying and word motion.
-fn cell_text(screen: &vt100::Screen, row: u16, col: u16) -> &str {
+pub fn cell_text(screen: &vt100::Screen, row: u16, col: u16) -> &str {
     match screen.cell(row, col) {
         Some(c) if c.is_wide_continuation() => "",
         Some(c) if c.has_contents() => c.contents(),
@@ -635,6 +706,15 @@ impl Ui {
             tree_follow: None,
             tree_missed: false,
             last_copy: None,
+            palette: cfg.theme.palette(),
+            marks: HashMap::new(),
+            recording: HashSet::new(),
+            layouts: Vec::new(),
+            marks_known: false,
+            activity: cfg.activity,
+            bell: cfg.bell,
+            find: None,
+            find_typing: None,
             pending_wheel: None,
             server_level: 0,
             scrollback: cfg.scrollback,
@@ -677,11 +757,36 @@ impl Ui {
         self.mouse_on = cfg.mouse;
         self.press = None;
         self.tab_wheel_reversed = cfg.tab_wheel_reversed;
+        self.activity = cfg.activity;
+        self.bell = cfg.bell;
+        self.palette = cfg.theme.palette();
         self.side_wanted = side_of(cfg);
         self.top_wanted = cfg.tabs == "top";
         self.scrollback = cfg.scrollback;
         // What was drawn to be clicked may be another key now.
         self.zones.borrow_mut().clear();
+    }
+
+    /// What is shown on a tab for what happened in it unseen: `!` for a
+    /// bell, `+` for something printed. And for what is going on in it,
+    /// seen or not: `●` while a pane of it is recorded.
+    pub fn mark_of(&self, index: usize) -> Option<&'static str> {
+        match self.marks.get(&index)? {
+            m if m & MARK_BELL != 0 && self.activity => Some("!"),
+            m if m & MARK_OUTPUT != 0 && self.activity => Some("+"),
+            m if m & MARK_REC != 0 => Some("●"),
+            _ => None,
+        }
+    }
+
+    /// What is typed goes into every pane of the tab that is shown.
+    pub fn sync_on(&self) -> bool {
+        self.view.windows.iter().find(|w| w.active).is_some_and(|w| self.marks.get(&w.index).is_some_and(|m| m & MARK_SYNC != 0))
+    }
+
+    /// What this pane prints is being written down.
+    pub fn recorded(&self, pane: PaneId) -> bool {
+        self.recording.contains(&pane)
     }
 
     /// The key that now does what `default_key` does out of the box.
@@ -712,6 +817,7 @@ impl Ui {
             Mode::Web(_) => Level::Web,
             Mode::Leave { .. } => Level::Leave,
             Mode::Settings(_) => Level::Settings,
+            Mode::Buffers { .. } => Level::Buffers,
         }
     }
 
@@ -820,6 +926,9 @@ impl Ui {
                 row("unselect", &[("Esc", b"\x1b")], "", msg!("hint.unselect"), false),
                 row("copy", &[("Enter", b"\r")], "", msg!("hint.copy"), true),
                 row("quit", &[("q", b"q")], "", msg!("hint.quit"), true),
+                // Last, and so the first that a narrow screen has no room for.
+                row("find", &[("/", b"/")], "", msg!("hint.find"), true),
+                row("find_next", &[("n", b"n"), ("N", b"N")], " ", msg!("hint.find_next"), false),
                 all(true),
             ],
             Level::Keys => vec![
@@ -845,6 +954,13 @@ impl Ui {
                 row("add", &[("a", b"a")], "", msg!("hint.settings_add"), true),
                 row("save", &[("s", b"s")], "", msg!("hint.settings_save"), true),
                 row("file", &[("e", b"e")], "", msg!("hint.settings_file"), true),
+                row("close", &[("q", b"q")], "", msg!("hint.close"), true),
+                all(true),
+            ],
+            Level::Buffers => vec![
+                row("move", &[("↑", up), ("↓", down)], "", msg!("hint.move"), true),
+                row("paste", &[("Enter", b"\r")], "", msg!("hint.paste"), true),
+                row("delete", &[("d", b"d")], "", msg!("hint.buffer_delete"), true),
                 row("close", &[("q", b"q")], "", msg!("hint.close"), true),
                 all(true),
             ],
@@ -927,8 +1043,10 @@ impl Ui {
             }
             return Hints { lead: None, pinned: self.list_key().is_some(), items };
         }
-        let level = Self::level_of(&self.mode);
-        let mut rows: Vec<Row> = self.rows(level).into_iter().filter(|r| r.on && !r.hidden).collect();
+        // Text to look for is typed as any other text is.
+        let typing = self.find_typing.is_some() && self.in_copy();
+        let level = if typing { Level::Prompt } else { Self::level_of(&self.mode) };
+        let mut rows: Vec<Row> = self.rows(level).into_iter().filter(|r| r.on && !r.hidden && !(typing && r.id == "all_keys")).collect();
         // The keys for the ticks are for when the ticks are there.
         if let Mode::Keys { sel: None, .. } = self.mode {
             rows.retain(|r| r.id != "tick" && r.id != "do");
@@ -964,6 +1082,7 @@ impl Ui {
             Level::Prompt => msg!("keys.title.prompt"),
             Level::Confirm => msg!("keys.title.confirm"),
             Level::Settings => msg!("keys.title.settings"),
+            Level::Buffers => msg!("keys.title.buffers"),
         }
     }
 
@@ -1055,7 +1174,7 @@ impl Ui {
                 self.bound(&key, out);
             }
             Act::Pick(i) => {
-                if let Mode::Tree { sel, .. } | Mode::Welcome { sel, .. } = &mut self.mode {
+                if let Mode::Tree { sel, .. } | Mode::Welcome { sel, .. } | Mode::Buffers { sel, .. } = &mut self.mode {
                     *sel = i;
                     self.on_unit(b"\r", out);
                 } else if let Mode::Settings(st) = &mut self.mode {
@@ -1113,6 +1232,7 @@ impl Ui {
         let mut items = Vec::new();
         let (session, local, ssh) = (msg!("welcome.kind.session"), msg!("welcome.kind.local"), msg!("welcome.kind.ssh"));
         let alias = msg!("welcome.kind.alias");
+        let layout = msg!("welcome.kind.layout");
         for s in &self.view.sessions {
             let here = s.name == self.view.session;
             items.push(WelcomeItem {
@@ -1146,6 +1266,15 @@ impl Ui {
                 command: Some(Command::NewWindow { target: Some(target), relative: false }),
             }
         }));
+        // After the sessions: what was saved to be opened as one.
+        if self.server_level >= LEVEL_SYNC {
+            items.extend(self.layouts.iter().map(|name| WelcomeItem {
+                kind: layout.clone(),
+                text: name.clone(),
+                note: msg!("welcome.layout"),
+                command: Some(Command::LoadLayout(name.clone())),
+            }));
+        }
         items.extend(self.hosts.iter().map(|h| open(h, msg!("welcome.from_ssh_config"))));
         let needle = input.trim().to_lowercase();
         if !needle.is_empty() {
@@ -1231,7 +1360,7 @@ impl Ui {
             } else if m.b & 64 != 0 && self.mouse_on {
                 // The wheel in a list: as its arrow keys.
                 let rows = match self.mode {
-                    Mode::Tree { .. } | Mode::Welcome { .. } => 1,
+                    Mode::Tree { .. } | Mode::Welcome { .. } | Mode::Buffers { .. } => 1,
                     Mode::Keys { .. } | Mode::Settings(_) => 3,
                     _ => 0,
                 };
@@ -1256,7 +1385,8 @@ impl Ui {
         // The list of a level's keys: `?` where that is not text or an
         // answer, and where it is, the prefix first.
         let lists = match &self.mode {
-            Mode::Copy(_) | Mode::Tree { .. } | Mode::Leave { .. } => true,
+            Mode::Copy(_) => self.find_typing.is_none(),
+            Mode::Tree { .. } | Mode::Leave { .. } | Mode::Buffers { .. } => true,
             Mode::Web(panel) => panel.ask.is_none(),
             Mode::Keys { level, .. } => *level != Level::Keys,
             Mode::Settings(s) => s.typing.is_none() && s.leaving.is_none(),
@@ -1531,6 +1661,29 @@ impl Ui {
                 Some("d") | Some("D") => out.push(Effect::Detach),
                 _ => {}
             },
+            Mode::Buffers { items, mut sel } => match key_name(unit).as_deref() {
+                Some("Enter") => {
+                    if let Some(it) = items.get(sel) {
+                        out.push(Effect::Send(C2S::Command(Command::PasteBuffer(Some(it.id)))));
+                    }
+                }
+                Some("q") | Some("Escape") | Some("C-c") => {}
+                // The list stays, and is shown again as the server has it.
+                Some("d") | Some("x") => {
+                    if let Some(it) = items.get(sel) {
+                        out.push(Effect::Send(C2S::Command(Command::DeleteBuffer(it.id))));
+                    }
+                    self.mode = Mode::Buffers { items, sel };
+                }
+                key => {
+                    match key {
+                        Some("Up") | Some("k") => sel = sel.saturating_sub(1),
+                        Some("Down") | Some("j") => sel = (sel + 1).min(items.len().saturating_sub(1)),
+                        _ => {}
+                    }
+                    self.mode = Mode::Buffers { items, sel };
+                }
+            },
             Mode::Tree { items, mut sel } => match key_name(unit).as_deref() {
                 Some("Enter") => {
                     if let Some(it) = items.get(sel) {
@@ -1742,6 +1895,13 @@ impl Ui {
                         let page = self.focused().map(|p| p.h as isize).unwrap_or(1);
                         self.copy_move(&mut state, page);
                     }
+                    self.find_typing = None;
+                    self.mode = Mode::Copy(state);
+                }
+            }
+            Command::CopySearch => {
+                if let Some(state) = self.copy_start() {
+                    self.find_typing = Some(String::new());
                     self.mode = Mode::Copy(state);
                 }
             }
@@ -1838,6 +1998,17 @@ impl Ui {
             }
             Command::RestartServer if self.server_level < LEVEL_RESTART => self.message = Some(msg!("ui.old_server_restart")),
             Command::RenumberWindows { .. } if self.server_level < LEVEL_RENUMBER => self.message = Some(msg!("ui.old_server")),
+            Command::SyncPanes(_)
+            | Command::SaveLayout(_)
+            | Command::LoadLayout(_)
+            | Command::PasteBuffer(_)
+            | Command::ChooseBuffer
+            | Command::DeleteBuffer(_)
+            | Command::Record { .. }
+                if self.server_level < LEVEL_SYNC =>
+            {
+                self.message = Some(msg!("ui.old_server"))
+            }
             // The settings are read again by a server that knows how.
             Command::EditConfig { .. } | Command::ReloadConfig | Command::LoadConfig(_) if self.server_level < LEVEL_CONFIG => {
                 self.message = Some(msg!("ui.old_server"))
@@ -1968,7 +2139,129 @@ impl Ui {
         }
     }
 
+    /// A row of the focused pane's history and screen, brought into view
+    /// to be read.
+    fn at_row<R>(&mut self, row: usize, read: impl FnOnce(&vt100::Screen, u16) -> R) -> Option<R> {
+        let len = self.copy_geom().0;
+        let p = self.parsers.get_mut(&self.view.focus)?;
+        let off = len.saturating_sub(row).min(len);
+        p.screen_mut().set_scrollback(off);
+        Some(read(p.screen(), (row - (len - off)) as u16))
+    }
+
+    /// The first row of the line that `row` is of: a row that ran on into
+    /// the next is one line with it.
+    fn line_start(&mut self, mut row: usize) -> usize {
+        while row > 0 && self.at_row(row - 1, |s, r| s.row_wrapped(r)) == Some(true) {
+            row -= 1;
+        }
+        row
+    }
+
+    /// The line that starts at `row`: each character and the row and
+    /// column it is at; and the row after it.
+    fn line_from(&mut self, mut row: usize, total: usize) -> (Text<(usize, u16)>, usize) {
+        let w = self.copy_geom().3;
+        let mut line = Text::default();
+        while row < total {
+            let wrapped = self.at_row(row, |s, r| {
+                for col in 0..w {
+                    line.push(cell_text(s, r, col), (row, col));
+                }
+                s.row_wrapped(r)
+            });
+            row += 1;
+            if wrapped != Some(true) {
+                break;
+            }
+        }
+        (line, row)
+    }
+
+    /// Go to where the text last looked for is next: up from the cursor,
+    /// or down from it. A line at a time, and no further than it is.
+    fn find_go(&mut self, st: &mut CopyState, down: bool) {
+        let Some(text) = self.find.clone() else {
+            self.message = Some(msg!("ui.find_nothing"));
+            return;
+        };
+        let (len, top, h, _) = self.copy_geom();
+        let (total, here) = (len + h, (st.row, st.col));
+        let first = self.line_start(st.row.min(total - 1));
+        // From the cursor's line that way, and round to it again.
+        let (mut at, mut round, mut found) = (first, false, None);
+        loop {
+            let (line, end) = self.line_from(at, total);
+            let hits = find_in(std::slice::from_ref(&line), &text);
+            let hit = match (down, !round && at == first) {
+                (true, true) => hits.iter().find(|(a, _)| *a > here),
+                (false, true) => hits.iter().rev().find(|(a, _)| *a < here),
+                (true, false) => hits.first(),
+                (false, false) => hits.last(),
+            };
+            if let Some(hit) = hit {
+                found = Some(hit.0);
+                break;
+            }
+            if round && at == first {
+                break;
+            }
+            if down {
+                at = end;
+                if at >= total {
+                    (at, round) = (0, true);
+                }
+            } else if at == 0 {
+                (at, round) = (self.line_start(total - 1), true);
+            } else {
+                at = self.line_start(at - 1);
+            }
+        }
+        self.set_scroll(len - top);
+        let Some(to) = found else {
+            self.message = Some(msg!("ui.find_none", text = text));
+            return;
+        };
+        if round {
+            self.message = Some(if down { msg!("ui.find_from_top") } else { msg!("ui.find_from_bottom") });
+        }
+        (st.row, st.col) = to;
+        // Into view, with some of what is around it.
+        if st.row < top || st.row >= top + h {
+            self.set_scroll(len.saturating_sub(st.row.saturating_sub(h / 2)).min(len));
+        }
+    }
+
     fn copy_key(&mut self, mut st: CopyState, key: Option<&str>, out: &mut Vec<Effect>) {
+        // Text to look for is being typed: every key is part of that.
+        if let Some(mut text) = self.find_typing.take() {
+            match key {
+                Some("Enter") => {
+                    // Nothing typed: what was looked for last.
+                    if !text.is_empty() {
+                        self.find = Some(text);
+                    }
+                    self.find_go(&mut st, false);
+                }
+                Some("Escape") | Some("C-c") => {}
+                // Taking away more than there is gives it up.
+                Some("BSpace") if text.is_empty() => {}
+                other => {
+                    match other {
+                        Some("BSpace") => {
+                            text.pop();
+                        }
+                        Some("C-u") => text.clear(),
+                        Some("Space") => text.push(' '),
+                        Some(k) if k.chars().count() == 1 => text.push_str(k),
+                        _ => {}
+                    }
+                    self.find_typing = Some(text);
+                }
+            }
+            self.mode = Mode::Copy(st);
+            return;
+        }
         let (_, _, h, w) = self.copy_geom();
         let page = h as isize;
         let blank = |s: &String| s.trim().is_empty();
@@ -2013,11 +2306,18 @@ impl Ui {
             }
             Some("Space") | Some("v") => st.sel = if st.sel.is_some() { None } else { Some((st.row, st.col)) },
             Some("Escape") if st.sel.is_some() => st.sel = None,
+            Some("/") => self.find_typing = Some(String::new()),
+            Some("n") => self.find_go(&mut st, false),
+            Some("N") => self.find_go(&mut st, true),
             Some("Enter") | Some("y") => {
                 if st.sel.is_some() {
                     let text = self.copy_text(&st);
                     self.message = Some(msg!("ui.copied", count = text.chars().count()));
                     self.last_copy = Some(text.clone());
+                    // The server keeps it too, to be pasted again.
+                    if self.server_level >= LEVEL_SYNC && text.len() <= 1 << 20 {
+                        out.push(Effect::Send(C2S::Copied(text.clone())));
+                    }
                     out.push(Effect::Copy(text));
                 }
                 stay = false;
@@ -2071,6 +2371,7 @@ impl Ui {
 
     fn leave_copy(&mut self) {
         if matches!(self.mode, Mode::Copy(_)) {
+            self.find_typing = None;
             self.set_scroll(0);
         }
         self.mode = Mode::Normal;
@@ -2079,7 +2380,9 @@ impl Ui {
     /// Input for a pane on screen: the focused one as keys are, another by
     /// name, which only a server that knows the request is sent.
     fn input_to(&self, pane: PaneId, bytes: &[u8], out: &mut Vec<Effect>) {
-        if pane == self.view.focus {
+        // Not as keys where keys go into every pane of the tab: what the
+        // mouse does is for the pane it is over.
+        if pane == self.view.focus && !(self.sync_on() && self.server_level >= LEVEL_SYNC) {
             forward(out, bytes);
         } else if self.server_level >= LEVEL_MOUSE {
             out.push(Effect::Send(C2S::InputTo { pane, data: bytes.to_vec() }));
@@ -2126,7 +2429,7 @@ impl Ui {
             && let Some(bytes) = self.report(p, m, x, y)
         {
             if !bytes.is_empty() {
-                forward(out, &bytes);
+                self.input_to(p.id, &bytes, out);
             }
             return;
         }
@@ -2471,8 +2774,45 @@ impl Ui {
 
     pub fn on_server(&mut self, msg: S2C, out: &mut Vec<Effect>) {
         match msg {
-            S2C::Hello { proto } => self.server_level = proto,
-            S2C::OpenResult(_) | S2C::Sessions(_) | S2C::Tree(_) | S2C::Opened(_) | S2C::Controlled(_) => {}
+            S2C::Hello { proto } => {
+                self.server_level = proto;
+                self.marks.clear();
+                self.recording.clear();
+                self.marks_known = false;
+                // It would not know what this is before that.
+                if proto >= LEVEL_MARKS {
+                    out.push(Effect::Send(C2S::Level(SERVER_LEVEL)));
+                }
+            }
+            S2C::Buffers(items) => {
+                let sel = match &self.mode {
+                    Mode::Buffers { sel, .. } => Some(*sel),
+                    Mode::Normal | Mode::Prefix | Mode::Repeat => Some(0),
+                    // Something else is being done by now.
+                    _ => None,
+                };
+                if items.is_empty() {
+                    if sel.is_some() {
+                        self.mode = Mode::Normal;
+                        self.message = Some(msg!("ui.no_buffers"));
+                    }
+                } else if let Some(sel) = sel {
+                    self.mode = Mode::Buffers { sel: sel.min(items.len() - 1), items };
+                }
+            }
+            S2C::Marks { tabs, panes } => {
+                self.recording = panes.into_iter().filter(|(_, m)| m & MARK_REC != 0).map(|(id, _)| id).collect();
+                let rang = |marks: &HashMap<usize, u8>, tab: &usize| marks.get(tab).is_some_and(|m| m & MARK_BELL != 0);
+                let now: HashMap<usize, u8> = tabs.into_iter().collect();
+                // Not for what rang before this client was there to hear
+                // it, or in the session it was in before.
+                if self.bell && self.marks_known && now.keys().any(|tab| rang(&now, tab) && !rang(&self.marks, tab)) {
+                    out.push(Effect::Bell);
+                }
+                self.marks_known = true;
+                self.marks = now;
+            }
+            S2C::OpenResult(_) | S2C::Sessions(_) | S2C::Tree(_) | S2C::Opened(_) | S2C::Controlled(_) | S2C::Doctor(_) => {}
             S2C::View(v) => {
                 self.parsers.retain(|id, _| v.panes.iter().any(|p| p.id == *id));
                 for p in &v.panes {
@@ -2485,7 +2825,11 @@ impl Ui {
                 let moved = v.focus != self.view.focus || v.session != self.view.session;
                 if moved && self.in_copy() {
                     self.set_scroll(0);
+                    self.find_typing = None;
                     self.mode = Mode::Normal;
+                }
+                if v.session != self.view.session {
+                    self.marks_known = false;
                 }
                 self.view = v;
                 // The list of sessions and tabs shows what there is now,
@@ -2525,6 +2869,7 @@ impl Ui {
             S2C::Snapshot { pane, rows, cols, data } => {
                 self.parsers.insert(pane, mirror(rows, cols, self.scrollback, &data));
                 if pane == self.view.focus && self.in_copy() {
+                    self.find_typing = None;
                     self.mode = Mode::Normal;
                 }
             }
@@ -2577,6 +2922,9 @@ fn describe(shown: &str) -> Option<String> {
         "detach-client" => msg!("keys.do.detach"),
         "copy-mode" => msg!("keys.do.copy_mode"),
         "copy-mode -u" => msg!("keys.do.page_up"),
+        "copy-mode -s" => msg!("keys.do.find"),
+        "paste-buffer" => msg!("keys.do.paste"),
+        "choose-buffer" => msg!("keys.do.buffers"),
         "command-prompt" => msg!("keys.do.command"),
         "rename-window …" => msg!("keys.do.rename_tab"),
         "rename-session …" => msg!("keys.do.rename_session"),
@@ -2657,6 +3005,14 @@ mod tests {
     }
 
     fn feed(ui: &mut Ui, chunks: &[&[u8]]) -> Vec<Effect> {
+        let mut out = feed_all(ui, chunks);
+        // What is copied is also sent to the server to keep: looked at
+        // where that is what a test is about.
+        out.retain(|e| !matches!(e, Effect::Send(C2S::Copied(_))));
+        out
+    }
+
+    fn feed_all(ui: &mut Ui, chunks: &[&[u8]]) -> Vec<Effect> {
         let mut s = Scanner::default();
         let mut out = vec![];
         for c in chunks {
@@ -2987,6 +3343,153 @@ mod tests {
     /// As if the last click was long ago.
     fn wait(ui: &mut Ui) {
         ui.last_click = ui.last_click.map(|(x, y, at, n)| (x, y, at - Duration::from_secs(1), n));
+    }
+
+    #[test]
+    fn marks_on_tabs_that_are_not_shown() {
+        let marks = || S2C::Marks { tabs: vec![(0, MARK_OUTPUT), (3, MARK_OUTPUT | MARK_BELL)], panes: vec![] };
+        let mut ui = ui();
+        let mut out = vec![];
+        // Said only to a server that would understand.
+        ui.on_server(S2C::Hello { proto: LEVEL_MARKS - 1 }, &mut out);
+        assert_eq!(out, []);
+        ui.on_server(S2C::Hello { proto: LEVEL_MARKS }, &mut out);
+        assert_eq!(std::mem::take(&mut out), [Effect::Send(C2S::Level(SERVER_LEVEL))]);
+        ui.on_server(marks(), &mut out);
+        assert_eq!((ui.mark_of(0), ui.mark_of(3), ui.mark_of(1), out.len()), (Some("+"), Some("!"), None, 0));
+        // Another server knows nothing of them.
+        ui.on_server(S2C::Hello { proto: LEVEL_MARKS }, &mut out);
+        assert_eq!(ui.mark_of(0), None);
+        // By the settings: not shown, and a bell rung here, once.
+        // Not one that rang before this client came.
+        let mut ui = ui_with("activity = false\nbell = true\n");
+        let mut out = vec![];
+        ui.on_server(marks(), &mut out);
+        assert_eq!((ui.mark_of(3), out.len()), (None, 0));
+        ui.on_server(S2C::Marks { tabs: vec![(0, MARK_OUTPUT | MARK_BELL), (3, MARK_OUTPUT | MARK_BELL)], panes: vec![] }, &mut out);
+        assert_eq!(std::mem::take(&mut out), [Effect::Bell]);
+        ui.on_server(marks(), &mut out);
+        ui.on_server(marks(), &mut out);
+        assert_eq!(out, []);
+    }
+
+    #[test]
+    fn copies_kept_are_chosen_from_a_list() {
+        let buf = |id, preview: &str| BufInfo { id, chars: preview.len() as u64, preview: preview.into() };
+        let mut ui = ui();
+        // An older server is not asked for what it does not know.
+        ui.on_server(S2C::Hello { proto: LEVEL_SYNC - 1 }, &mut vec![]);
+        for keys in [&b"\x02]"[..], b"\x02=", b"\x02:sync-panes\r", b"\x02:record\r", b"\x02:save-layout a\r", b"\x02:load-layout a\r"] {
+            assert_eq!(feed(&mut ui, &[keys]), [], "{keys:?}");
+            assert!(ui.message.take().is_some_and(|m| m.contains("older")));
+        }
+        ui.on_server(S2C::Hello { proto: SERVER_LEVEL }, &mut vec![]);
+        assert_eq!(feed(&mut ui, &[b"\x02]"]), [cmd(Command::PasteBuffer(None))]);
+        assert_eq!(feed(&mut ui, &[b"\x02="]), [cmd(Command::ChooseBuffer)]);
+        // None: said, and no list.
+        ui.on_server(S2C::Buffers(vec![]), &mut vec![]);
+        assert_eq!((&ui.mode, ui.message.take().as_deref()), (&Mode::Normal, Some("nothing was copied yet")));
+        // The list: down, and Enter pastes the one chosen.
+        let all = vec![buf(7, "newest"), buf(5, "older"), buf(2, "oldest")];
+        ui.on_server(S2C::Buffers(all.clone()), &mut vec![]);
+        assert_eq!(ui.mode, Mode::Buffers { items: all.clone(), sel: 0 });
+        assert_eq!(Ui::level_of(&ui.mode), Level::Buffers);
+        assert_eq!(feed(&mut ui, &[b"jj"]), []);
+        // One is dropped: the list stays, and is the server's again.
+        assert_eq!(feed(&mut ui, &[b"d"]), [cmd(Command::DeleteBuffer(2))]);
+        ui.on_server(S2C::Buffers(all[..2].to_vec()), &mut vec![]);
+        assert_eq!(ui.mode, Mode::Buffers { items: all[..2].to_vec(), sel: 1 });
+        assert_eq!(feed(&mut ui, &[b"\r"]), [cmd(Command::PasteBuffer(Some(5)))]);
+        assert_eq!(ui.mode, Mode::Normal);
+        // Not over something else that is being done by then.
+        feed(&mut ui, &[b"\x02:"]);
+        ui.on_server(S2C::Buffers(all.clone()), &mut vec![]);
+        assert!(matches!(ui.mode, Mode::Prompt { .. }), "{:?}", ui.mode);
+        feed(&mut ui, &[b"\x03"]);
+        // What is copied goes to the server as well as to the clipboard.
+        let mut ui = ui_with_lines();
+        ui.on_server(S2C::Hello { proto: SERVER_LEVEL }, &mut vec![]);
+        let copied = feed_all(&mut ui, &[b"\x02[0v$y"]);
+        let [Effect::Send(C2S::Copied(kept)), Effect::Copy(text)] = copied.as_slice() else { panic!("{copied:?}") };
+        assert!(kept == text && !text.is_empty());
+    }
+
+    #[test]
+    fn what_goes_on_in_a_tab_is_said_of_it() {
+        let mut ui = ui();
+        let mut out = vec![];
+        ui.on_server(S2C::Hello { proto: SERVER_LEVEL }, &mut out);
+        let active = ui.view.windows.iter().find(|w| w.active).map(|w| w.index).unwrap();
+        assert!(!ui.sync_on() && !ui.recorded(ui.view.focus));
+        ui.on_server(S2C::Marks { tabs: vec![(active, MARK_SYNC | MARK_REC), (9, MARK_REC)], panes: vec![(ui.view.focus, MARK_REC)] }, &mut out);
+        assert!(ui.sync_on() && ui.recorded(ui.view.focus) && !ui.recorded(999));
+        // A recording is shown on a tab whatever the settings say of
+        // what was printed unseen.
+        assert_eq!(ui.mark_of(9), Some("●"));
+        let mut quiet = ui_with("activity = false\n");
+        quiet.on_server(S2C::Marks { tabs: vec![(9, MARK_REC | MARK_OUTPUT)], panes: vec![] }, &mut out);
+        assert_eq!(quiet.mark_of(9), Some("●"));
+        // Gone when the server says so, and with the server.
+        ui.on_server(S2C::Marks { tabs: vec![], panes: vec![] }, &mut out);
+        assert!(!ui.sync_on() && !ui.recorded(ui.view.focus));
+    }
+
+    #[test]
+    fn copy_mode_finds_text() {
+        let at = |ui: &Ui| match &ui.mode {
+            Mode::Copy(st) => (st.row, st.col),
+            other => panic!("{other:?}"),
+        };
+        let mut ui = ui_with_lines();
+        // From outside: copy mode, asking at once.
+        feed(&mut ui, &[b"\x02/"]);
+        assert!(matches!(ui.mode, Mode::Copy(_)) && ui.find_typing.as_deref() == Some(""), "{:?}", ui.mode);
+        // Up from the cursor, and into view.
+        feed(&mut ui, &[b"line 7 \r"]);
+        assert_eq!((at(&ui), &ui.find_typing, ui.message.as_deref()), ((7, 0), &None, None));
+        let top = ui.focused_screen().unwrap().scrollback_len() - ui.focused_screen().unwrap().scrollback();
+        assert!(top <= 7 && 7 < top + 10, "{top}");
+        // The only one: found again, from the other end.
+        feed(&mut ui, &[b"n"]);
+        assert_eq!((at(&ui), ui.message.clone()), ((7, 0), Some(msg!("ui.find_from_bottom"))));
+        // The next one up, then back down; nothing typed is the same text again.
+        feed(&mut ui, &[b"/here\r"]);
+        assert_eq!(at(&ui), (6, 7));
+        feed(&mut ui, &[b"N"]);
+        assert_eq!(at(&ui), (7, 7));
+        feed(&mut ui, &[b"/\r"]);
+        assert_eq!(at(&ui), (6, 7));
+        feed(&mut ui, &[b"N"]);
+        // A capital makes capitals matter.
+        feed(&mut ui, &[b"/Here\r"]);
+        assert_eq!((at(&ui), ui.message.clone()), ((7, 7), Some(msg!("ui.find_none", text = "Here"))));
+        feed(&mut ui, &[b"/LINE 5\x7f3\r"]);
+        assert_eq!(ui.message, Some(msg!("ui.find_none", text = "LINE 3")));
+        // `?` is text there, not the list of keys; giving up leaves what was looked for.
+        feed(&mut ui, &[b"/?"]);
+        assert_eq!(ui.find_typing.as_deref(), Some("?"));
+        feed(&mut ui, &[b"\x7f\x7f"]);
+        assert_eq!((&ui.find_typing, ui.find.as_deref()), (&None, Some("LINE 3")));
+        feed(&mut ui, &[b"/x\x03"]);
+        assert!(matches!(ui.mode, Mode::Copy(_)) && ui.find_typing.is_none());
+        // A selection goes on to what is found.
+        feed(&mut ui, &[b"v/line 5\r"]);
+        assert_eq!(at(&ui), (5, 0));
+        assert_eq!(feed(&mut ui, &[b"y"]), [Effect::Copy("line 5 here\nline 6 here\nline 7 h".into())]);
+
+        // Over the end of a row that runs on, and after wide characters.
+        let mut ui = self::ui();
+        output(&mut ui, 1, format!("{}needle\r\n\u{65e5}\u{672c} abc Needle\r\n$ ", "x".repeat(38)).as_bytes());
+        feed(&mut ui, &[b"\x02[/needle\r"]);
+        assert_eq!(at(&ui), (2, 9));
+        feed(&mut ui, &[b"n"]);
+        assert_eq!(at(&ui), (0, 38));
+        feed(&mut ui, &[b"/abc\r"]);
+        assert_eq!(at(&ui), (2, 5));
+        let lines = [ui.line_from(0, 4).0, ui.line_from(2, 4).0];
+        ui.set_scroll(0);
+        assert_eq!(find_in(&lines, "needle"), [((0, 38), (1, 3)), ((2, 9), (2, 14))]);
+        assert_eq!(find_in(&lines, "Needle"), [((2, 9), (2, 14))]);
     }
 
     #[test]
@@ -3410,7 +3913,10 @@ mod tests {
         assert!(keys(&ui).starts_with("c new tab | S ssh host | F ssh from here | % \" split | "), "{}", keys(&ui));
         ui.view.focus = 1;
         feed(&mut ui, &[b"\x02["]);
-        assert_eq!(keys(&ui), "←↑↓→ hjkl move | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave | ? all keys");
+        assert_eq!(
+            keys(&ui),
+            "←↑↓→ hjkl move | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave | / find | ? all keys"
+        );
         feed(&mut ui, &[b"q\x02:"]);
         assert_eq!(keys(&ui), "Enter run | Esc cancel | C-u clear | C-b ? all keys");
         feed(&mut ui, &[b"\x03\x02x"]);
@@ -3599,7 +4105,7 @@ mod tests {
         to(&mut ui, Level::Copy, "half_page");
         assert_eq!(
             feed(&mut ui, &[b" "]),
-            [saved("copy", &["move", "half_page", "word", "line_ends", "top_bottom", "select", "copy", "quit", "all_keys"])]
+            [saved("copy", &["move", "half_page", "word", "line_ends", "top_bottom", "select", "copy", "quit", "find", "all_keys"])]
         );
         // The way to this list is not one of them: it stays on the bar.
         to(&mut ui, Level::Copy, "all_keys");
@@ -3624,7 +4130,7 @@ mod tests {
         assert_eq!(ui.mode, Mode::Copy(was));
         assert_eq!(
             bar(&ui),
-            "←↑↓→ hjkl move | C-u C-d half a page up/down | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave | ? all keys"
+            "←↑↓→ hjkl move | C-u C-d half a page up/down | w b word | 0 $ line start/end | g G top/bottom | Space select | Enter copy | q leave | / find | ? all keys"
         );
         // Unticked, the key still does it; and Enter on an entry is its key.
         feed(&mut ui, &[b"?t"]);

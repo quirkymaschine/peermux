@@ -27,6 +27,15 @@ Supported architectures: macOS and Linux (arm64 and x86-64), and on Windows insi
 - Sessions that outlive the server: programs keep running across `restart-server` (an upgrade) or a crash, and the layout comes back after a reboot
 - Settings changed inside peermux (`prefix e`) or in your editor (`edit-config -f`), in force when saved; `reload-config` and `load-config FILE` for a file changed elsewhere
 - Tabs on the status line, on a line at the top, or in a column at the left or right (`tabs = "top"`, `"left"`, `"right"`)
+- Search in what a pane printed (`prefix /`, or `/` in copy mode; `n` and `N` for the next one up and down)
+- Marks on tabs you are not looking at: `+` when something was printed there, `!` for a bell
+- Your own colours for the bars, lines and lists (`[theme]` in the settings)
+- Completions for bash, zsh and fish (`peermux completions`), with your sessions, hosts and aliases; a manual page (`peermux man`)
+- Typing into every pane of a tab at once (`sync-panes`)
+- Layouts: a session's tabs, splits, hosts and directories saved under a name and opened again (`save-layout`, `load-layout`, `peermux layout`)
+- Paste buffers: the last 20 copies are kept, to paste again (`prefix ]`) or choose from (`prefix =`)
+- Recording what a pane prints, as a cast to play again or as plain text (`record`, `peermux play`)
+- `peermux doctor`: what is running, what is wrong, and what to do about it
 - Mouse support
 - Web UI (with authentication)
 - MCP server

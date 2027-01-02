@@ -86,6 +86,8 @@ struct Cb {
     /// it gave one since the last `feed`.
     title: String,
     title_news: bool,
+    /// The bell was rung since the last `feed`.
+    bell: bool,
 }
 
 /// How long a title a program gives its terminal may be.
@@ -101,6 +103,10 @@ pub fn clean_title(raw: &[u8]) -> String {
 }
 
 impl vt100::Callbacks for Cb {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell = true;
+    }
+
     fn unhandled_csi(&mut self, screen: &mut vt100::Screen, i1: Option<u8>, _i2: Option<u8>, params: &[&[u16]], c: char) {
         let p0 = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
         if c == 'u' {
@@ -160,6 +166,8 @@ pub struct TermOut {
     /// The program gave its terminal a title: this one, cleaned. Empty
     /// when it took its title away.
     pub title: Option<String>,
+    /// The program rang the bell.
+    pub bell: bool,
 }
 
 pub struct Term {
@@ -186,6 +194,7 @@ impl Term {
             requests: std::mem::take(&mut cb.requests),
             resync: left_alt && self.resync_on_alt_exit,
             title: std::mem::take(&mut cb.title_news).then(|| cb.title.clone()),
+            bell: std::mem::take(&mut cb.bell),
         };
         if out.resync {
             self.resync_on_alt_exit = false;
@@ -237,6 +246,20 @@ impl Term {
             lines.pop();
         }
         lines.iter().map(|l| l.trim_end()).collect::<Vec<_>>().join("\n")
+    }
+
+    /// Does the program want what is pasted to be marked as that?
+    pub fn bracketed_paste(&self) -> bool {
+        self.parser.screen().bracketed_paste()
+    }
+
+    /// Escape sequences that draw the screen as it is now, without what
+    /// scrolled off it, over whatever a terminal shows.
+    pub fn picture(&self) -> Vec<u8> {
+        let screen = self.parser.screen();
+        let mut out = if screen.alternate_screen() { b"\x1b[?1049h".to_vec() } else { b"\x1b[?1049l".to_vec() };
+        out.extend_from_slice(screen.state_formatted().as_bytes());
+        out
     }
 
     /// Escape sequences that rebuild this pane, scrollback included, in a

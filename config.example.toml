@@ -16,6 +16,8 @@ split_inherits_route = true  # a split opens on the focused pane's host
 mouse = true                 # click, drag, wheel and middle button (README: Mouse); false leaves the mouse to your terminal
 tab_wheel_reversed = false   # the wheel over the tab bar: up is the tab before, down the next; true is
                              # the other way round. `set-option tab-wheel-reversed` changes it while running
+activity = true              # on a tab that is not shown: + when something was printed there, ! for a bell
+bell = false                 # ring this terminal's bell when one is rung in a tab that is not shown
 tabs = "bottom"              # where the tabs are: "bottom" on the status line; "top" on a line of their
                              # own at the top; "left" or "right" in a column at that side, one tab to a
                              # line (on a screen wide enough for it)
@@ -74,6 +76,21 @@ session = "programs"
 # By default those commands work only on panes opened that way. Set this to
 # true to let them type into and read every pane, including your own.
 all_panes = false
+
+[theme]
+# The colours of peermux's own bars, lines and lists (what a program in a
+# pane draws has its own). Each is a number from 0 to 255 (the terminal's
+# 256 colours), "#rrggbb", or a name: black, red, green, yellow, blue,
+# magenta, cyan, white, and bright-red and the like. Text on the accent
+# and warn colours is black, and what is typed on a bar is white: choose
+# colours those can be read on. The hints bar keeps its own dark grey.
+accent = "75"      # the session's name, the current tab, what is chosen in a list, the focused pane's lines
+bar = "236"        # the bars
+bar_text = "250"   # the text on them
+tab = "239"        # behind the current tab
+warn = "221"       # messages, marks on tabs, what a search found
+dim = "245"        # notes and defaults
+line = "240"       # the lines between panes
 
 [keys]
 # Added to the default table (see `prefix ?`). Commands are tmux's.

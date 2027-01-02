@@ -10,7 +10,7 @@ pub const PROTO_VERSION: u32 = 2;
 /// What a server says of itself in its `Hello`. A client sends the requests
 /// added since `PROTO_VERSION` (`InputTo`, `MoveDivider`) only to a server
 /// that says at least this: an older one would hang up on them.
-pub const SERVER_LEVEL: u32 = 9;
+pub const SERVER_LEVEL: u32 = 11;
 /// From this level a server knows `InputTo` and `MoveDivider`.
 pub const LEVEL_MOUSE: u32 = 3;
 /// From this one, `Command::KillWindowAt`.
@@ -29,10 +29,21 @@ pub const LEVEL_RESTART: u32 = 8;
 pub const LEVEL_CONFIG: u32 = 8;
 /// From this one, `Command::RenumberWindows`.
 pub const LEVEL_RENUMBER: u32 = 9;
+/// The first level that says what happened in tabs that are not shown.
+pub const LEVEL_MARKS: u32 = 10;
+/// From this one: typing into every pane of a tab (`Command::SyncPanes`),
+/// layouts that are saved and opened, the copies the server keeps
+/// (`C2S::Copied`, `S2C::Buffers`), and recording what a pane prints.
+pub const LEVEL_SYNC: u32 = 11;
 /// What the holder of local panes speaks: the agent's frames, with
 /// `PaneReq::SpawnWith` and `PaneEvt::Cwd`. In its socket's name, so one
 /// of another version is never spoken to.
 pub const HOLD_VERSION: u32 = 1;
+/// Among what a pane's program is told when the holder starts it
+/// (`PaneReq::SpawnWith`): not for the program, but for the holder, how
+/// many lines of what scrolls off the pane to keep. Said this way so that
+/// a holder from before it was said still understands the rest.
+pub const SCROLLBACK_ENV: &str = "PEERMUX_SCROLLBACK";
 const MAX_FRAME: usize = 64 << 20;
 
 pub type PaneId = u64;
@@ -224,6 +235,23 @@ pub enum C2S {
         proto: u32,
         load: Option<Option<String>>,
     },
+    /// From an attached client, once it knows the server would understand:
+    /// what it understands itself, as `SERVER_LEVEL` says for a server.
+    Level(u32),
+    /// From an attached client: text that was copied there, for the
+    /// server to keep and paste again.
+    Copied(String),
+    /// One-shot: open a saved layout as a new session. Answered with
+    /// `OpenResult`, which names the session.
+    Layout {
+        proto: u32,
+        name: String,
+    },
+    /// One-shot: how the server is, for `peermux doctor`. Answered with
+    /// `S2C::Doctor`.
+    Doctor {
+        proto: u32,
+    },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -238,12 +266,23 @@ pub enum ControlOp {
     /// Name the tab the pane is in; an empty name is the tab's own again.
     /// (Last, as new ones are: an older server does not know it.)
     Rename(String),
+    /// Write down what the pane prints from now on: as a cast that can be
+    /// played again, or (`text`) as the text alone; in this file, or in one
+    /// the server names. Answered with `ControlOut::File`.
+    Record {
+        text: bool,
+        file: Option<String>,
+    },
+    /// No longer. Answered with the file it was.
+    RecordStop,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub enum ControlOut {
     Done,
     Screen(Captured),
+    /// The file a recording is written to.
+    File(String),
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -332,7 +371,38 @@ pub enum S2C {
     /// The settings were read again; from this file, if it is not the
     /// usual one. A client reads them too.
     Config(Option<String>),
+    /// What there is to say of the tabs of the client's session, by their
+    /// numbers, and of panes: `MARK_OUTPUT` and the like, added up. Only
+    /// the ones with something to say; only to a client that said it
+    /// understands (`C2S::Level`).
+    Marks {
+        tabs: Vec<(usize, u8)>,
+        panes: Vec<(PaneId, u8)>,
+    },
+    /// The copies the server keeps, newest first: to choose from.
+    Buffers(Vec<BufInfo>),
+    /// How the server is, as JSON: more can be said in it later.
+    Doctor(String),
 }
+
+/// One copy the server keeps: what it is known by, how many characters
+/// it has, and how it begins.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct BufInfo {
+    pub id: u64,
+    pub chars: u64,
+    pub preview: String,
+}
+
+/// Something was printed in a tab while it was not shown.
+pub const MARK_OUTPUT: u8 = 1;
+/// A program there rang the bell.
+pub const MARK_BELL: u8 = 2;
+/// A pane there is being recorded. This and the next are said of the tab
+/// that is shown as well.
+pub const MARK_REC: u8 = 4;
+/// What is typed there goes into all its panes.
+pub const MARK_SYNC: u8 = 8;
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Default)]
 pub struct View {

@@ -82,7 +82,7 @@ pub async fn send_keys(name: &str, pane: PaneId, words: &[String], literal: bool
 pub async fn capture(name: &str, pane: PaneId, history: u32) -> Result<Captured> {
     match control(name, pane, ControlOp::Capture { history }).await? {
         ControlOut::Screen(c) => Ok(c),
-        ControlOut::Done => fail!("client.unexpected_answer"),
+        _ => fail!("client.unexpected_answer"),
     }
 }
 
@@ -187,6 +187,44 @@ pub async fn cli_rename(name: &str, pane: Option<String>, to: String) -> Result<
         None => fail!("control.which_pane"),
     };
     rename(name, pane, to).await
+}
+
+/// `peermux record`: start writing down what a pane prints, or stop; the
+/// pane given, or the one this runs in. Prints the file.
+pub async fn cli_record(name: &str, pane: Option<String>, text: bool, stop: bool, file: Option<String>) -> Result<()> {
+    let pane = match pane.or_else(|| std::env::var("PEERMUX_PANE").ok()) {
+        Some(p) => parse_pane(&p)?,
+        None => fail!("record.which_pane"),
+    };
+    let op = if stop { ControlOp::RecordStop } else { ControlOp::Record { text, file: file.map(|f| crate::client::full_path(&f)) } };
+    match control(name, pane, op).await? {
+        ControlOut::File(path) => println!("{path}"),
+        _ => fail!("client.unexpected_answer"),
+    }
+    Ok(())
+}
+
+/// `peermux layout`: the layouts there are; or one of them opened as a
+/// new session, which is then attached to.
+pub async fn cli_layout(name: &str, layout: Option<String>, nest: bool) -> Result<()> {
+    let Some(layout) = layout else {
+        for l in crate::layouts::list() {
+            println!("{l}");
+        }
+        return Ok(());
+    };
+    crate::layouts::check_name(&layout)?;
+    // Not a session that nobody then looks at.
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        fail!("client.needs_terminal");
+    }
+    let session = match ask(name, true, C2S::Layout { proto: PROTO_VERSION, name: layout }).await? {
+        S2C::OpenResult(Ok(session)) => session,
+        S2C::OpenResult(Err(e)) => anyhow::bail!("{e}"),
+        _ => fail!("client.unexpected_answer"),
+    };
+    crate::client::attach(name, nest, SessionReq::Named(session)).await
 }
 
 /// `peermux wait-for`: returns the exit status for this process.

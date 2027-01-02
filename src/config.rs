@@ -25,6 +25,11 @@ pub struct Config {
     /// The wheel over the tab bar the other way round: up is the next tab
     /// and down the one before.
     pub tab_wheel_reversed: bool,
+    /// Say on a tab that something was printed in it, or the bell rung,
+    /// while it was not shown.
+    pub activity: bool,
+    /// Ring this terminal's bell when one is rung in a tab not shown.
+    pub bell: bool,
     /// Where the tabs are: "bottom", on the status line; "top", on a line
     /// of their own there; "left" or "right", one to a line in a column
     /// of `tabs_width` at that side.
@@ -45,6 +50,7 @@ pub struct Config {
     pub osc: Osc,
     pub control: Control,
     pub web: Web,
+    pub theme: Theme,
     /// Additions to the default table; an empty command unbinds the key.
     pub keys: BTreeMap<String, String>,
     /// The keys the hints bar shows, for each level (`ui::Level`) where
@@ -73,6 +79,123 @@ pub struct Osc {
     /// Routes (as shown in the status line, or `*`) whose panes may open tabs
     /// without confirmation.
     pub allow: Vec<String>,
+}
+
+/// A colour of the terminal's 256, or one of its own.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Colour {
+    Index(u8),
+    Rgb(u8, u8, u8),
+}
+
+/// A colour as the settings name it: a number from 0 to 255, `#rrggbb`, or
+/// one of the terminal's sixteen by name (`red`, `bright-blue`…).
+pub fn colour(text: &str) -> Option<Colour> {
+    const NAMES: [&str; 8] = ["black", "red", "green", "yellow", "blue", "magenta", "cyan", "white"];
+    let text = text.trim().to_ascii_lowercase();
+    if let Some(hex) = text.strip_prefix('#') {
+        let part = |at: usize| hex.get(at..at + 2).and_then(|h| u8::from_str_radix(h, 16).ok());
+        return (hex.len() == 6 && hex.chars().all(|c| c.is_ascii_hexdigit())).then(|| Some(Colour::Rgb(part(0)?, part(2)?, part(4)?))).flatten();
+    }
+    if text.chars().all(|c| c.is_ascii_digit()) {
+        return text.parse::<u8>().ok().map(Colour::Index);
+    }
+    let (name, bright) = match text.strip_prefix("bright-") {
+        Some(name) => (name, 8),
+        None => (text.as_str(), 0),
+    };
+    NAMES.iter().position(|n| *n == name).map(|at| Colour::Index(at as u8 + bright))
+}
+
+/// A colour in the file: its name in quotes, or a bare number.
+fn colour_text<'de, D: serde::Deserializer<'de>>(from: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Written {
+        Number(i64),
+        Text(String),
+    }
+    Ok(match Written::deserialize(from)? {
+        Written::Number(n) => n.to_string(),
+        Written::Text(t) => t,
+    })
+}
+
+/// The colours of peermux's own bars, lines and lists. What a program in a
+/// pane draws has its own.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(default, deny_unknown_fields)]
+pub struct Theme {
+    /// The session's name, the current tab, what is chosen in a list, the
+    /// lines around the focused pane.
+    #[serde(deserialize_with = "colour_text")]
+    pub accent: String,
+    /// The bars, and the text on them.
+    #[serde(deserialize_with = "colour_text")]
+    pub bar: String,
+    #[serde(deserialize_with = "colour_text")]
+    pub bar_text: String,
+    /// Behind the current tab.
+    #[serde(deserialize_with = "colour_text")]
+    pub tab: String,
+    /// Messages, marks on tabs, what was found.
+    #[serde(deserialize_with = "colour_text")]
+    pub warn: String,
+    /// What matters less: a default, a note.
+    #[serde(deserialize_with = "colour_text")]
+    pub dim: String,
+    /// The lines between panes.
+    #[serde(deserialize_with = "colour_text")]
+    pub line: String,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        let s = String::from;
+        Theme { accent: s("75"), bar: s("236"), bar_text: s("250"), tab: s("239"), warn: s("221"), dim: s("245"), line: s("240") }
+    }
+}
+
+/// Those colours, read.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Palette {
+    pub accent: Colour,
+    pub bar: Colour,
+    pub bar_text: Colour,
+    pub tab: Colour,
+    pub warn: Colour,
+    pub dim: Colour,
+    pub line: Colour,
+}
+
+impl Theme {
+    fn each(&self) -> [(&'static str, &str); 7] {
+        [
+            ("accent", &self.accent),
+            ("bar", &self.bar),
+            ("bar_text", &self.bar_text),
+            ("tab", &self.tab),
+            ("warn", &self.warn),
+            ("dim", &self.dim),
+            ("line", &self.line),
+        ]
+    }
+
+    /// One that cannot be read is the one peermux has by itself: `parse`
+    /// has refused such a file before this is asked.
+    pub fn palette(&self) -> Palette {
+        let default = Theme::default();
+        let read = |mine: &str, usual: &str| colour(mine).or_else(|| colour(usual)).unwrap_or(Colour::Index(7));
+        Palette {
+            accent: read(&self.accent, &default.accent),
+            bar: read(&self.bar, &default.bar),
+            bar_text: read(&self.bar_text, &default.bar_text),
+            tab: read(&self.tab, &default.tab),
+            warn: read(&self.warn, &default.warn),
+            dim: read(&self.dim, &default.dim),
+            line: read(&self.line, &default.line),
+        }
+    }
 }
 
 /// What programs other than the attached terminal may do.
@@ -125,6 +248,8 @@ impl Default for Config {
             split_inherits_route: true,
             mouse: true,
             tab_wheel_reversed: false,
+            activity: true,
+            bell: false,
             tabs: "bottom".into(),
             tabs_width: 24,
             repeat: ["C-Up", "C-Down", "C-Left", "C-Right", "M-Up", "M-Down", "M-Left", "M-Right"].map(String::from).to_vec(),
@@ -136,6 +261,7 @@ impl Default for Config {
             osc: Osc::default(),
             control: Control::default(),
             web: Web::default(),
+            theme: Theme::default(),
             keys: BTreeMap::new(),
             hint_keys: BTreeMap::new(),
         }
@@ -199,6 +325,10 @@ pub fn ssh_hosts() -> Vec<String> {
     hosts
 }
 
+/// The most lines of what scrolls off a pane that a holder keeps,
+/// whatever it is told.
+pub const MAX_SCROLLBACK: usize = 1_000_000;
+
 /// Another file than the usual one, that the server was told to take the
 /// settings from (`load-config`): for as long as this process runs.
 static OTHER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
@@ -237,6 +367,11 @@ impl Config {
         }
         if !(8..=60).contains(&cfg.tabs_width) {
             fail!("config.bad_tabs_width", value = cfg.tabs_width);
+        }
+        for (name, value) in cfg.theme.each() {
+            if colour(value).is_none() {
+                fail!("config.bad_colour", name = name, value = value);
+            }
         }
         for (k, v) in &cfg.keys {
             if !v.trim().is_empty() {
@@ -412,12 +547,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn colours_by_number_hex_and_name() {
+        assert_eq!(colour("75"), Some(Colour::Index(75)));
+        assert_eq!(colour(" #1020Ff "), Some(Colour::Rgb(16, 32, 255)));
+        assert_eq!(
+            (colour("Red"), colour("bright-blue"), colour("white")),
+            (Some(Colour::Index(1)), Some(Colour::Index(12)), Some(Colour::Index(7)))
+        );
+        for bad in ["", "256", "-1", "#12345", "#1234567", "#12345g", "#é2345", "#+1+2+3", "+5", "bright-", "bright-bright-red", "mauve"] {
+            assert_eq!(colour(bad), None, "{bad}");
+        }
+        // Said when the file is read, with its name; what is not named is as it is by itself.
+        let e = Config::parse("[theme]\nwarn = \"mauve\"\n").unwrap_err().to_string();
+        assert!(e.contains("theme.warn") && e.contains("mauve"), "{e}");
+        let p = Config::parse("[theme]\nwarn = \"9\"\nline = 3\n").unwrap().theme.palette();
+        assert_eq!((p.warn, p.accent, p.line), (Colour::Index(9), Colour::Index(75), Colour::Index(3)));
+        assert!(Config::parse("[theme]\nline = 300\n").is_err() && Config::parse("[theme]\nline = -3\n").is_err());
+        assert!(Config::parse("[theme]\nglow = \"9\"\n").is_err());
+    }
+
+    #[test]
     fn the_example_is_the_defaults() {
         let c = Config::parse(include_str!("../config.example.toml")).unwrap();
         let d = Config::default();
         assert_eq!(c.bindings(), d.bindings());
         assert_eq!((c.prefix, c.scrollback, c.split_inherits_route, c.mouse), (d.prefix, d.scrollback, d.split_inherits_route, d.mouse));
         assert_eq!((c.hints, c.welcome), (d.hints, d.welcome));
+        assert_eq!(c.theme.palette(), d.theme.palette());
         assert_eq!((c.repeat, c.repeat_time), (d.repeat, d.repeat_time));
         assert_eq!((c.ssh.command, c.ssh.control_persist, c.ssh.agent), (d.ssh.command, d.ssh.control_persist, d.ssh.agent));
         assert_eq!((c.ssh.reconnect, c.ssh.retry_first, c.ssh.retry_max), (d.ssh.reconnect, d.ssh.retry_first, d.ssh.retry_max));

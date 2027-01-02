@@ -62,6 +62,8 @@ const ITEMS: &[Item] = &[
     Item { table: "", name: "split_inherits_route", get: |c| Value::Bool(c.split_inherits_route) },
     Item { table: "", name: "mouse", get: |c| Value::Bool(c.mouse) },
     Item { table: "", name: "tab_wheel_reversed", get: |c| Value::Bool(c.tab_wheel_reversed) },
+    Item { table: "", name: "activity", get: |c| Value::Bool(c.activity) },
+    Item { table: "", name: "bell", get: |c| Value::Bool(c.bell) },
     Item { table: "", name: "tabs", get: |c| Value::Text(c.tabs.clone()) },
     Item { table: "", name: "tabs_width", get: |c| Value::Number(c.tabs_width as u64) },
     Item { table: "", name: "hints", get: |c| Value::Bool(c.hints) },
@@ -83,6 +85,13 @@ const ITEMS: &[Item] = &[
     Item { table: "web", name: "passphrase_hours", get: |c| Value::Number(c.web.passphrase_hours) },
     Item { table: "control", name: "session", get: |c| Value::Text(c.control.session.clone()) },
     Item { table: "control", name: "all_panes", get: |c| Value::Bool(c.control.all_panes) },
+    Item { table: "theme", name: "accent", get: |c| Value::Text(c.theme.accent.clone()) },
+    Item { table: "theme", name: "bar", get: |c| Value::Text(c.theme.bar.clone()) },
+    Item { table: "theme", name: "bar_text", get: |c| Value::Text(c.theme.bar_text.clone()) },
+    Item { table: "theme", name: "tab", get: |c| Value::Text(c.theme.tab.clone()) },
+    Item { table: "theme", name: "warn", get: |c| Value::Text(c.theme.warn.clone()) },
+    Item { table: "theme", name: "dim", get: |c| Value::Text(c.theme.dim.clone()) },
+    Item { table: "theme", name: "line", get: |c| Value::Text(c.theme.line.clone()) },
 ];
 
 /// What a setting is for, in a line.
@@ -93,6 +102,8 @@ fn about(table: &str, name: &str) -> String {
         ("", "split_inherits_route") => msg!("settings.about.split_inherits_route"),
         ("", "mouse") => msg!("settings.about.mouse"),
         ("", "tab_wheel_reversed") => msg!("settings.about.tab_wheel_reversed"),
+        ("", "activity") => msg!("settings.about.activity"),
+        ("", "bell") => msg!("settings.about.bell"),
         ("", "tabs") => msg!("settings.about.tabs"),
         ("", "tabs_width") => msg!("settings.about.tabs_width"),
         ("", "hints") => msg!("settings.about.hints"),
@@ -114,6 +125,13 @@ fn about(table: &str, name: &str) -> String {
         ("web", "passphrase_hours") => msg!("settings.about.web.passphrase_hours"),
         ("control", "session") => msg!("settings.about.control.session"),
         ("control", "all_panes") => msg!("settings.about.control.all_panes"),
+        ("theme", "accent") => msg!("settings.about.theme.accent"),
+        ("theme", "bar") => msg!("settings.about.theme.bar"),
+        ("theme", "bar_text") => msg!("settings.about.theme.bar_text"),
+        ("theme", "tab") => msg!("settings.about.theme.tab"),
+        ("theme", "warn") => msg!("settings.about.theme.warn"),
+        ("theme", "dim") => msg!("settings.about.theme.dim"),
+        ("theme", "line") => msg!("settings.about.theme.line"),
         _ => String::new(),
     }
 }
@@ -708,7 +726,7 @@ mod tests {
         assert_eq!(s.shown(s.sel).0, "prefix");
         keys(&mut s, &["Up", "k"]);
         assert_eq!(s.shown(s.sel).0, "prefix");
-        for _ in 0..12 {
+        for _ in 0..14 {
             keys(&mut s, &["Down"]);
         }
         assert_eq!(s.shown(s.sel).0, "command");

@@ -342,6 +342,9 @@ pub fn default_bindings() -> BTreeMap<String, String> {
     b("d", "detach-client");
     b("[", "copy-mode");
     b("PPage", "copy-mode -u");
+    b("/", "copy-mode -s");
+    b("]", "paste-buffer");
+    b("=", "choose-buffer");
     b(":", "command-prompt");
     b(",", &format!("command-prompt -p '{}' \"rename-window '%%'\"", label(msg!("prompt.rename_window"))));
     b("'", &format!("command-prompt -p '{}' \"select-window -t '%%'\"", label(msg!("prompt.index"))));
