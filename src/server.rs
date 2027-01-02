@@ -192,6 +192,10 @@ struct SavedWindow {
     /// Where the shells of local panes were last seen.
     #[serde(default)]
     cwd: Vec<(PaneId, String)>,
+    /// The titles their programs gave their terminals: a program that is
+    /// still there next time does not say its title again.
+    #[serde(default)]
+    titles: Vec<(PaneId, String)>,
     /// The panes among them that are being recorded: the file, whether
     /// as text alone, and when the recording began.
     #[serde(default)]
@@ -416,6 +420,11 @@ pub async fn run(name: &str) -> Result<()> {
         }
     }
     let restart = s.restart && !keep_remote;
+    if keep_remote || restart {
+        // As things are at the very end, for the next server: what was
+        // last written down may be from before a title changed.
+        s.save_state();
+    }
     if !keep_remote && !restart {
         // What is held elsewhere for this server is ended, and not left
         // until that has been heard of: a request still on its way when
@@ -1403,6 +1412,7 @@ impl Server {
                         outside: ids.iter().copied().filter(|id| pane(id).outside).collect(),
                         held: Some(ids.iter().copied().filter(|id| pane(id).agent_spawned).collect()),
                         cwd: ids.iter().filter_map(|id| Some((*id, pane(id).cwd.clone()?))).collect(),
+                        titles: ids.iter().filter_map(|id| Some((*id, pane(id).title.clone()?))).collect(),
                         // Not of another file than the usual one: the
                         // next server reads the usual one.
                         editing: ids.iter().copied().filter(|id| self.editing.contains(id) && crate::config::other_path().is_none()).collect(),
@@ -1469,6 +1479,10 @@ impl Server {
                     (p.agent_spawned, p.agent_live) = (held, held && !p.route.is_local());
                     p.outside = w.outside.contains(id);
                     p.cwd = w.cwd.iter().find(|(i, _)| i == id).map(|(_, d)| d.clone()).filter(|_| p.route.is_local());
+                    // Of the program that is still held; a new one names
+                    // itself (the title is taken away where one is started).
+                    p.title =
+                        w.titles.iter().find(|(i, _)| i == id).map(|(_, t)| crate::term::clean_title(t.as_bytes())).filter(|t| held && !t.is_empty());
                     // The file of the settings is still open in it: what
                     // is saved there still counts. (Only where the editor
                     // itself is still there: a new shell is not one.)

@@ -3597,3 +3597,33 @@ fn an_upgrade_keeps_what_runs() {
     c.wait_exit();
     assert_eq!(run_plain(&env, &["kill-server"]).0, 0);
 }
+
+#[test]
+fn a_title_a_program_gave_is_kept_when_the_server_starts_again() {
+    let env = Env::new("");
+    let mut c = env.attach();
+    c.wait_for(" 0 ▸0 sh ");
+    c.send("printf '\\033]2;my-title\\007'\r");
+    c.wait_for(" 0 ▸0 my-title ");
+    c.send(&format!("{PREFIX}c"));
+    c.wait_for("·0 my-title ▸1 sh ");
+    c.send(&format!("{PREFIX}:restart-server\r"));
+    c.wait_for("the server was started again");
+    c.send("\r");
+    c.wait_for("·0 my-title ▸1 sh ");
+    // A shell started anew in its place (the holder is gone, as after a
+    // reboot) has given none.
+    let pid_of = |file: &str| std::fs::read_to_string(env.dir.join("rt").join(file)).unwrap_or_default().trim().to_string();
+    let (server, holder) = (pid_of("default.pid"), pid_of("hold-1.pid"));
+    std::process::Command::new("kill").args(["-TERM", &server]).status().unwrap();
+    c.wait_exit();
+    std::process::Command::new("kill").args(["-KILL", &holder]).status().unwrap();
+    let end = Instant::now() + Duration::from_secs(10);
+    while std::process::Command::new("kill").args(["-0", &holder]).stderr(std::process::Stdio::null()).status().unwrap().success() {
+        assert!(Instant::now() < end, "the holder is still there");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let c = env.attach();
+    c.wait("no title", |t| t.contains("0 sh ") && t.contains("1 sh ") && !t.contains("my-title "));
+    assert_eq!(run_plain(&env, &["kill-server"]).0, 0);
+}
