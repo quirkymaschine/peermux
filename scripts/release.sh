@@ -9,7 +9,8 @@
 #   1. checks the clone (clean, at origin/next), the tools and the sign-in;
 #   2. wants release-notes/<version>.md, the words for the release page;
 #   3. writes the version into Cargo.toml and Cargo.lock;
-#   4. runs cargo fmt --check, clippy and the tests;
+#   4. runs cargo fmt --check, clippy and the tests, and the upgrade from
+#      the release before (built here from its tag);
 #   5. builds the four binaries with scripts/dist.sh and writes SHA256SUMS;
 #   6. tries the binaries it can run here;
 #   7. commits "Version <version>", pushes it to next and main;
@@ -91,6 +92,24 @@ step "Checks: fmt, clippy, tests"
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
+
+# What runs under the release before goes on under this one. That release
+# is built from its tag, once, beside the other build products.
+step "Upgrading from the release before"
+if [ -n "$tagged" ]; then from=HEAD^; else from=HEAD; fi
+before=$(git describe --tags --abbrev=0 --match 'v*' "$from" 2>/dev/null || true)
+if [ -n "$before" ]; then
+  old=target/upgrade-from/$before
+  if [ ! -x "$old/target/debug/peermux" ]; then
+    rm -rf "$old"
+    mkdir -p "$old"
+    git archive "$before" | tar xf - -C "$old"
+    (cd "$old" && env -u CARGO_TARGET_DIR cargo build --locked)
+  fi
+  PEERMUX_OLD=$PWD/$old/target/debug/peermux cargo test --locked --test e2e an_upgrade_keeps_what_runs -- --ignored
+else
+  echo "no release before this one"
+fi
 
 step "Building"
 rm -rf "$out"
