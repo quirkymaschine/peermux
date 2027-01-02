@@ -3553,7 +3553,12 @@ fn an_upgrade_keeps_what_runs() {
     let mut n = env.attach();
     n.wait_for(&format!("first-kept-{shell}"));
     n.send(&format!("{PREFIX}:sync-panes\r"));
-    n.wait("what to do", |t| t.contains("older than this client: restart it"));
+    // (A release before that already knows the command does it.)
+    n.wait("done, or what to do", |t| {
+        t.contains("older than this client: restart it") || t.contains("what is typed goes into every pane of this tab")
+    });
+    n.send(&format!("{PREFIX}:sync-panes off\r"));
+    n.wait("as it was", |t| !t.contains("what is typed goes into every pane of this tab"));
     n.send(&format!("\r{PREFIX}d"));
     n.wait_exit();
 
